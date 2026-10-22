@@ -1,0 +1,35 @@
+# === Rust build output ===
+/target/
+/dist/
+**/*.rs.bk
+# berserker is a binary app → Cargo.lock SHOULD be committed (do not ignore it)
+
+# === Secrets & local config — NEVER commit (API keys, tokens) ===
+.env
+.env.*
+*.key
+*.pem
+*.token
+config.toml
+config.local.*
+secrets.toml
+
+# === Runtime data — sensitive; a bug-bounty tool's state must not leak ===
+# sessions, captured traffic/evidence, logs, and the local SQLite store
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+/captures/
+/evidence/
+/sessions/
+
+# === OS / editor cruft ===
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
