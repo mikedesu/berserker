@@ -65,12 +65,15 @@ live stream is operator-run — it needs your key.)*
 > registry + dispatch; the drain/attempt loop (concurrent tool execution,
 > max-steps wrap-up); the structural `authorize()` chokepoint (default-allow,
 > deny path wired + tested); the `shell` (zsh) tool; and `berserker run "<task>"`.
-> **Slice 2a landed (56 tests):** `read_file`, `write_file`, `edit_file` (tiered
-> match), `grep`, and central output bounding (cap + spill). **Slice 2b next:**
-> `http_fetch` + the code-enforced scope / ~2 req/s / `X-Bug-Bounty` gates + the
-> `shell` parsed-command gate + the irreversible-local denylist. **Slice 3:**
-> layered prompt + non-removable safety tails, prompt-injection defense,
-> prompted tool-call fallback.
+> **Slice 2a + 2b-i landed (62 tests).** 2a: `read_file`/`write_file`/`edit_file`
+> (tiered match)/`grep` + central output bounding. 2b-i: the enriched
+> `authorize()` chokepoint (`Allow`/`Deny`/`Ask`, now seeing parsed args) with
+> the **write-confinement** policy (workspace-root jail + an operator-approved,
+> per-file, session whitelist via an `Ask` prompt) and the **catastrophic
+> `shell`** argv denylist. **Slice 2b-ii next:** `http_fetch` + the code-enforced
+> scope / ~2 req/s / `X-Bug-Bounty` gates. **Slice 3:** layered prompt +
+> non-removable safety tails, prompt-injection defense, prompted tool-call
+> fallback.
 
 - [x] `Tool` trait + JSON Schema; registry + dispatch. *(Slice 1 — schemas are
       hand-written via `serde_json::json!`; `schemars` deferred until the tool

@@ -7,14 +7,15 @@
 //! authorized and executed — concurrently — and their results appended before
 //! the next step. A plain-text finish ends the run. Every tool call passes the
 //! structural [`authorize`](crate::authorize) chokepoint first; a denial is fed
-//! back to the model as a defect, never surfaced as a human prompt (low friction
-//! is the thesis — see `CLAUDE.md`).
+//! back to the model as a defect (never a human prompt), while the rare `Ask`
+//! hands off to the operator for approval (low friction is the thesis — see
+//! `CLAUDE.md`).
 
 use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 
-use crate::authorize::{Authorizer, Effect, Invocation};
+use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::provider::{
     FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, Usage,
 };
@@ -164,6 +165,7 @@ pub struct Agent<P: Provider> {
     provider: P,
     tools: ToolRegistry,
     authorizer: Box<dyn Authorizer>,
+    approver: Box<dyn Approver>,
     ctx: ToolCtx,
     max_steps: usize,
     output_limits: OutputLimits,
@@ -180,6 +182,9 @@ impl<P: Provider> Agent<P> {
             provider,
             tools,
             authorizer,
+            // Safe default: no interactive operator, so `Ask` auto-denies until a
+            // real approver is wired in with `with_approver`.
+            approver: Box::new(crate::authorize::DenyingApprover),
             ctx,
             max_steps: DEFAULT_MAX_STEPS,
             output_limits: OutputLimits::default(),
@@ -188,6 +193,12 @@ impl<P: Provider> Agent<P> {
 
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps;
+        self
+    }
+
+    /// Supply the operator-approval handler for `Ask` decisions.
+    pub fn with_approver(mut self, approver: Box<dyn Approver>) -> Self {
+        self.approver = approver;
         self
     }
 
@@ -275,11 +286,14 @@ impl<P: Provider> Agent<P> {
 
         for (i, call) in calls.iter().enumerate() {
             sink.on_tool_call(&call.function.name, &call.function.arguments);
+            let parsed: serde_json::Value =
+                serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::Value::Null);
             let inv = Invocation {
                 tool: &call.function.name,
+                args: &parsed,
             };
-            tracing::trace!(tool = inv.tool, "authorize tool call");
             let decision = self.authorizer.authorize(&inv);
+            tracing::trace!(tool = inv.tool, effect = ?decision.effect, "authorize tool call");
             match decision.effect {
                 Effect::Allow => to_run.push(i),
                 Effect::Deny => {
@@ -288,6 +302,21 @@ impl<P: Provider> Agent<P> {
                         .unwrap_or_else(|| "blocked by policy".into());
                     sink.on_blocked(&call.function.name, &reason);
                     resolved[i] = Some(CallOutcome::Denied(reason));
+                }
+                Effect::Ask => {
+                    let reason = decision
+                        .reason
+                        .unwrap_or_else(|| "approval required".into());
+                    if self.approver.approve(&reason).await {
+                        if let Some(key) = &decision.remember {
+                            self.authorizer.remember(key);
+                        }
+                        to_run.push(i);
+                    } else {
+                        let msg = format!("operator did not approve: {reason}");
+                        sink.on_blocked(&call.function.name, &msg);
+                        resolved[i] = Some(CallOutcome::Denied(msg));
+                    }
                 }
             }
         }
@@ -360,7 +389,7 @@ fn add_usage(a: Usage, b: Usage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::{Agent, EventSink, StopReason, TurnBuilder};
-    use crate::authorize::{AllowAll, Authorizer, Decision, Invocation};
+    use crate::authorize::{AllowAll, Approver, Authorizer, Decision, Invocation};
     use crate::provider::{
         EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice,
         ToolSpec,
@@ -610,5 +639,107 @@ mod tests {
         agent.run(&mut messages, &mut NullSink).await.unwrap();
         let tool_msg = messages[2].content.as_deref().unwrap();
         assert!(tool_msg.contains("[output truncated"));
+    }
+
+    #[tokio::test]
+    async fn ask_approved_runs_and_remembers() {
+        struct AskForShell {
+            remembered: Arc<Mutex<Vec<String>>>,
+        }
+        impl Authorizer for AskForShell {
+            fn authorize(&self, call: &Invocation) -> Decision {
+                if call.tool == "shell" {
+                    Decision::ask("approve?", "the-key")
+                } else {
+                    Decision::allow()
+                }
+            }
+            fn remember(&self, key: &str) {
+                self.remembered.lock().unwrap().push(key.to_string());
+            }
+        }
+        struct Yes;
+        #[async_trait]
+        impl Approver for Yes {
+            async fn approve(&self, _prompt: &str) -> bool {
+                true
+            }
+        }
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let remembered = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "ok".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"ls"}"#),
+            vec![
+                StreamEvent::Content("done".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(
+            provider,
+            registry,
+            Box::new(AskForShell {
+                remembered: remembered.clone(),
+            }),
+            test_ctx(),
+        )
+        .with_approver(Box::new(Yes));
+        let mut messages = vec![Message::user("go")];
+        agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(remembered.lock().unwrap().as_slice(), ["the-key"]);
+    }
+
+    #[tokio::test]
+    async fn ask_declined_blocks_and_does_not_run() {
+        struct AskAll;
+        impl Authorizer for AskAll {
+            fn authorize(&self, call: &Invocation) -> Decision {
+                if call.tool == "shell" {
+                    Decision::ask("approve?", "k")
+                } else {
+                    Decision::allow()
+                }
+            }
+        }
+        struct No;
+        #[async_trait]
+        impl Approver for No {
+            async fn approve(&self, _prompt: &str) -> bool {
+                false
+            }
+        }
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "nope".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"ls"}"#),
+            vec![
+                StreamEvent::Content("pivoted".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AskAll), test_ctx())
+            .with_approver(Box::new(No));
+        let mut messages = vec![Message::user("go")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.final_text, "pivoted");
+        let tool_msg = messages[2].content.as_deref().unwrap();
+        assert!(
+            tool_msg.contains("operator did not approve"),
+            "was: {tool_msg}"
+        );
     }
 }

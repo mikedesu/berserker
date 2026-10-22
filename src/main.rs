@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
 use berserker::agent::{Agent, EventSink, StopReason};
-use berserker::authorize::AllowAll;
+use berserker::authorize::{Approver, EngagementPolicy};
 use berserker::config::{self, Config, Overrides};
 use berserker::pricing;
 use berserker::provider::{
@@ -248,12 +248,18 @@ async fn run_agent(
     registry.register(Arc::new(EditFileTool));
     registry.register(Arc::new(GrepTool));
 
+    let workdir = std::env::current_dir()
+        .context("resolving the working directory")?
+        .canonicalize()
+        .context("canonicalizing the working directory")?;
     let ctx = ToolCtx {
-        workdir: std::env::current_dir().context("resolving the working directory")?,
+        workdir: workdir.clone(),
         shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
         default_timeout: Duration::from_secs(120),
     };
-    let agent = Agent::new(provider, registry, Box::new(AllowAll), ctx);
+    let policy = EngagementPolicy::new(workdir);
+    let agent = Agent::new(provider, registry, Box::new(policy), ctx)
+        .with_approver(Box::new(StdinApprover));
 
     let mut messages = vec![Message::user(task)];
     let mut sink = TtySink::new(stream);
@@ -347,5 +353,26 @@ fn one_line(text: &str, max: usize) -> String {
         format!("{kept}…")
     } else {
         flat
+    }
+}
+
+/// Terminal operator-approval handler for `Ask` decisions (today: a write
+/// outside the workspace root). Prompts on stderr, reads yes/no from stdin.
+struct StdinApprover;
+
+#[async_trait::async_trait]
+impl Approver for StdinApprover {
+    async fn approve(&self, prompt: &str) -> bool {
+        eprintln!("\n⚠ berserker needs approval: {prompt}");
+        eprint!("  allow this file for the rest of the session? [y/N] ");
+        let _ = std::io::stderr().flush();
+        let line = tokio::task::spawn_blocking(|| {
+            let mut s = String::new();
+            let _ = std::io::stdin().read_line(&mut s);
+            s
+        })
+        .await
+        .unwrap_or_default();
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
     }
 }
