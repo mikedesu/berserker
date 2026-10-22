@@ -1,12 +1,20 @@
-//! Minimal OpenAI-compatible chat client (Phase 0: non-streaming, one call).
+//! Provider abstraction: the boundary between berserker and any model API.
 //!
-//! This is deliberately a plain struct, not yet the `Provider` trait from the
-//! roadmap — Phase 1 refactors it into a trait + streaming. The wire types here
-//! are the OpenAI Chat Completions contract that DeepSeek, OpenRouter, OpenAI,
-//! and local servers all speak.
+//! Everything targets the OpenAI-compatible chat-completions contract, so one
+//! implementation ([`openai::OpenAiCompatible`]) reaches DeepSeek, OpenRouter,
+//! OpenAI, and local servers — selected by [`profile::Profile`]. Phase 1 is
+//! streaming-first; later phases build the agent loop on top of this trait.
 
-use anyhow::{Context, Result, bail};
+pub mod openai;
+pub mod profile;
+
+use std::pin::Pin;
+
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+
+pub use openai::OpenAiCompatible;
+pub use profile::Profile;
 
 /// One chat message in the OpenAI format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,33 +30,16 @@ impl Message {
             content: content.into(),
         }
     }
-}
-
-/// Request body for `POST /chat/completions`.
-#[derive(Debug, Serialize)]
-pub struct ChatRequest {
-    pub model: String,
-    pub messages: Vec<Message>,
-    pub stream: bool,
-}
-
-/// Response body (only the fields we need; unknown fields are ignored).
-#[derive(Debug, Deserialize)]
-pub struct ChatResponse {
-    #[serde(default)]
-    pub choices: Vec<Choice>,
-    pub usage: Option<Usage>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Choice {
-    pub message: Message,
-    #[serde(default)]
-    pub finish_reason: Option<String>,
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Message {
+            role: "assistant".into(),
+            content: content.into(),
+        }
+    }
 }
 
 /// Token accounting returned by the provider.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct Usage {
     #[serde(default)]
     pub prompt_tokens: u64,
@@ -58,73 +49,48 @@ pub struct Usage {
     pub total_tokens: u64,
 }
 
-/// A configured client for one OpenAI-compatible endpoint.
-pub struct Provider {
-    base_url: String,
-    model: String,
-    api_key: String,
-    http: reqwest::Client,
+/// A single item in a streamed completion.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// A chunk of the model's reasoning/thinking (e.g. deepseek-reasoner), kept
+    /// separate from the answer so it can be shown — and later redacted —
+    /// independently.
+    Reasoning(String),
+    /// A chunk of the answer text.
+    Content(String),
+    /// Final token accounting (arrives once, near the end of the stream).
+    Usage(Usage),
 }
 
-impl Provider {
-    pub fn new(base_url: String, model: String, api_key: String) -> Self {
-        Provider {
-            base_url,
-            model,
-            api_key,
-            http: reqwest::Client::new(),
-        }
-    }
+/// Errors a provider can surface.
+///
+/// `QuotaExhausted` is terminal (real credit exhaustion — don't retry);
+/// `RateLimited` (429) and 5xx `Status` errors are retryable and handled inside
+/// the client before the first event is yielded.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("HTTP transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+    #[error("provider returned HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("rate limited (HTTP 429)")]
+    RateLimited,
+    #[error("quota/credits exhausted (HTTP {status})")]
+    QuotaExhausted { status: u16 },
+    #[error("malformed response: {0}")]
+    Decode(String),
+    #[error("stream error: {0}")]
+    Stream(String),
+}
 
-    /// `{base_url}/chat/completions`, tolerant of a trailing slash on base_url.
-    fn endpoint(&self) -> String {
-        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
-    }
+/// A boxed stream of completion events.
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>;
 
-    /// Send one non-streaming completion and return (content, usage).
-    pub async fn chat_once(&self, messages: Vec<Message>) -> Result<(String, Option<Usage>)> {
-        let req = ChatRequest {
-            model: self.model.clone(),
-            messages,
-            stream: false,
-        };
-
-        let resp = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.api_key)
-            .json(&req)
-            .send()
-            .await
-            .context("sending request to provider")?;
-
-        let status = resp.status();
-        let body = resp.text().await.context("reading response body")?;
-
-        if !status.is_success() {
-            // Body may carry the provider's error detail — surface it, but note
-            // it could echo request content, so this is not stream-safe output.
-            bail!("provider returned HTTP {status}: {body}");
-        }
-
-        let parsed: ChatResponse = serde_json::from_str(&body)
-            .with_context(|| format!("parsing provider response body: {body}"))?;
-
-        let choice = parsed
-            .choices
-            .into_iter()
-            .next()
-            .context("provider returned no choices")?;
-
-        // Anything but "stop" means the reply may be cut off (e.g. "length").
-        if let Some(reason) = &choice.finish_reason
-            && reason != "stop"
-        {
-            tracing::warn!(finish_reason = %reason, "completion did not stop cleanly (possibly truncated)");
-        }
-
-        Ok((choice.message.content, parsed.usage))
-    }
+/// The model-API boundary. One method: stream a chat completion.
+#[allow(async_fn_in_trait)]
+pub trait Provider: Send + Sync {
+    /// Stream a chat completion for `messages` as a sequence of events.
+    async fn chat_stream(&self, messages: &[Message]) -> Result<EventStream, ProviderError>;
 }
 
 #[cfg(test)]
@@ -132,45 +98,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_body_shape() {
-        let req = ChatRequest {
-            model: "deepseek-chat".into(),
-            messages: vec![Message::user("hi")],
-            stream: false,
-        };
-        let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["model"], "deepseek-chat");
-        assert_eq!(v["stream"], false);
-        assert_eq!(v["messages"][0]["role"], "user");
-        assert_eq!(v["messages"][0]["content"], "hi");
-    }
-
-    #[test]
-    fn endpoint_normalizes_trailing_slash() {
-        let p = Provider::new("https://api.deepseek.com/".into(), "m".into(), "k".into());
-        assert_eq!(p.endpoint(), "https://api.deepseek.com/chat/completions");
-        let p2 = Provider::new("https://api.deepseek.com".into(), "m".into(), "k".into());
-        assert_eq!(p2.endpoint(), "https://api.deepseek.com/chat/completions");
-    }
-
-    #[test]
-    fn parse_response_extracts_content_and_usage() {
-        let body = r#"{
-            "choices": [
-                {"message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
-            ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
-        }"#;
-        let parsed: ChatResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.choices[0].message.content, "hello");
-        assert_eq!(parsed.usage.unwrap().total_tokens, 3);
-    }
-
-    #[test]
-    fn parse_response_tolerates_missing_usage() {
-        let body = r#"{"choices":[{"message":{"role":"assistant","content":"x"}}]}"#;
-        let parsed: ChatResponse = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.choices[0].message.content, "x");
-        assert!(parsed.usage.is_none());
+    fn message_constructors_set_roles() {
+        assert_eq!(Message::user("x").role, "user");
+        assert_eq!(Message::assistant("x").role, "assistant");
     }
 }

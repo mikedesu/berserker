@@ -1,4 +1,4 @@
-//! Command-line surface. Kept deliberately small for Phase 0: one subcommand.
+//! Command-line surface.
 
 use clap::{Parser, Subcommand};
 
@@ -9,11 +9,15 @@ use clap::{Parser, Subcommand};
     about = "evildojo autonomous bug-bounty harness (provider-agnostic, DeepSeek-first)"
 )]
 pub struct Cli {
-    /// Override the model (otherwise: config file, then env, then default).
+    /// Provider profile: deepseek | openrouter | openai | local.
+    #[arg(long, global = true)]
+    pub profile: Option<String>,
+
+    /// Override the model (otherwise: config file, then env, then profile default).
     #[arg(long, global = true)]
     pub model: Option<String>,
 
-    /// Override the provider base URL (otherwise: config file, then env, then default).
+    /// Override the provider base URL (otherwise: config, env, profile default).
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
@@ -23,9 +27,11 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Send a single prompt to the model and print the reply.
+    /// Send a single prompt and stream the reply.
     Chat {
         /// The prompt to send.
         prompt: String,
     },
+    /// Start an interactive multi-turn chat (Ctrl-D or /exit to quit).
+    Repl,
 }

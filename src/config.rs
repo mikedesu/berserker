@@ -1,27 +1,24 @@
 //! Configuration resolution.
 //!
 //! Precedence (highest wins): CLI flag > environment variable > config file >
-//! built-in default. The model name and base URL are never hardcoded into the
-//! request path — they always flow through here.
+//! profile default. The provider profile supplies defaults for base URL, model,
+//! and the API-key environment variable, so choosing a provider is one word.
 //!
-//! API keys come from the environment, never from the committed tree. A key in
-//! the config file is honoured as a last resort, but `~/.config/berserker/`
-//! and `config.toml` are git-ignored for exactly this reason.
+//! API keys come from the environment; a key in the config file is a last
+//! resort, and `~/.config/berserker/` + `config.toml` are git-ignored.
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
-/// Default provider endpoint (DeepSeek is OpenAI-compatible; `/v1` is optional).
-pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
-/// Default model. Always overridable — providers rotate aliases.
-pub const DEFAULT_MODEL: &str = "deepseek-chat";
+use crate::provider::Profile;
 
 /// Fully-resolved runtime configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub profile: Profile,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -37,41 +34,62 @@ pub struct FileConfig {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProviderFile {
+    pub profile: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
 }
 
+/// CLI overrides passed into resolution.
+#[derive(Debug, Default)]
+pub struct Overrides {
+    pub profile: Option<String>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+}
+
 impl Config {
     /// Pure resolver — no I/O — so precedence is unit-testable.
-    ///
-    /// `get_env` is the environment accessor (injected for testability).
     pub fn resolve(
         file: FileConfig,
         get_env: impl Fn(&str) -> Option<String>,
-        cli_model: Option<String>,
-        cli_base_url: Option<String>,
-    ) -> Config {
-        let base_url = cli_base_url
+        cli: Overrides,
+    ) -> Result<Config> {
+        let profile_str = cli
+            .profile
+            .or_else(|| get_env("BERSERKER_PROFILE"))
+            .or(file.provider.profile)
+            .unwrap_or_else(|| Profile::default().as_str().to_string());
+        let profile = Profile::parse(&profile_str).ok_or_else(|| {
+            anyhow!(
+                "unknown provider profile '{profile_str}' (expected one of: {})",
+                Profile::ALL.join(", ")
+            )
+        })?;
+
+        let base_url = cli
+            .base_url
             .or_else(|| get_env("BERSERKER_BASE_URL"))
             .or(file.provider.base_url)
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            .unwrap_or_else(|| profile.default_base_url().to_string());
 
-        let model = cli_model
+        let model = cli
+            .model
             .or_else(|| get_env("BERSERKER_MODEL"))
             .or(file.provider.model)
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .unwrap_or_else(|| profile.default_model().to_string());
 
-        // Generic key wins over the provider-specific one; file is last resort.
+        // Generic key wins; then the profile-specific env var(s); file last.
         let api_key = get_env("BERSERKER_API_KEY")
-            .or_else(|| get_env("DEEPSEEK_API_KEY"))
+            .or_else(|| profile.key_env_vars().iter().find_map(|k| get_env(k)))
             .or(file.provider.api_key);
 
-        Config {
+        Ok(Config {
+            profile,
             base_url,
             model,
             api_key,
-        }
+        })
     }
 }
 
@@ -81,12 +99,12 @@ pub fn config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BERSERKER_CONFIG") {
         return Some(PathBuf::from(p));
     }
-    ProjectDirs::from("", "evildojo", "berserker").map(|dirs| dirs.config_dir().join("config.toml"))
+    ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().join("config.toml"))
 }
 
 /// Load and resolve configuration from disk + environment + CLI overrides.
 /// A missing config file is not an error (defaults are used).
-pub fn load(cli_model: Option<String>, cli_base_url: Option<String>) -> Result<Config> {
+pub fn load(cli: Overrides) -> Result<Config> {
     let file = match config_path() {
         Some(path) if path.exists() => {
             let text = std::fs::read_to_string(&path)
@@ -95,12 +113,7 @@ pub fn load(cli_model: Option<String>, cli_base_url: Option<String>) -> Result<C
         }
         _ => FileConfig::default(),
     };
-    Ok(Config::resolve(
-        file,
-        |k| std::env::var(k).ok(),
-        cli_model,
-        cli_base_url,
-    ))
+    Config::resolve(file, |k| std::env::var(k).ok(), cli)
 }
 
 #[cfg(test)]
@@ -116,76 +129,100 @@ mod tests {
         move |k| map.get(k).cloned()
     }
 
+    fn file_with(p: ProviderFile) -> FileConfig {
+        FileConfig { provider: p }
+    }
+
     #[test]
-    fn defaults_when_nothing_set() {
-        let cfg = Config::resolve(FileConfig::default(), |_| None, None, None);
-        assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
-        assert_eq!(cfg.model, DEFAULT_MODEL);
+    fn defaults_to_deepseek_profile() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.profile, Profile::Deepseek);
+        assert_eq!(cfg.base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.model, "deepseek-chat");
         assert!(cfg.api_key.is_none());
     }
 
     #[test]
-    fn file_overrides_default() {
-        let file = FileConfig {
-            provider: ProviderFile {
-                base_url: Some("https://file.example".into()),
+    fn profile_sets_defaults() {
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                profile: Some("openrouter".into()),
                 ..Default::default()
             },
-        };
-        let cfg = Config::resolve(file, |_| None, None, None);
-        assert_eq!(cfg.base_url, "https://file.example");
+        )
+        .unwrap();
+        assert_eq!(cfg.profile, Profile::Openrouter);
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
     }
 
     #[test]
-    fn env_overrides_file() {
-        let file = FileConfig {
-            provider: ProviderFile {
-                model: Some("file-model".into()),
+    fn unknown_profile_errors() {
+        let err = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                profile: Some("bogus".into()),
                 ..Default::default()
             },
-        };
-        let cfg = Config::resolve(
-            file,
-            env_from(&[("BERSERKER_MODEL", "env-model")]),
-            None,
-            None,
         );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn env_overrides_file_model() {
+        let cfg = Config::resolve(
+            file_with(ProviderFile {
+                model: Some("file-model".into()),
+                ..Default::default()
+            }),
+            env_from(&[("BERSERKER_MODEL", "env-model")]),
+            Overrides::default(),
+        )
+        .unwrap();
         assert_eq!(cfg.model, "env-model");
     }
 
     #[test]
-    fn cli_overrides_env() {
+    fn cli_overrides_env_model() {
         let cfg = Config::resolve(
             FileConfig::default(),
             env_from(&[("BERSERKER_MODEL", "env-model")]),
-            Some("cli-model".into()),
-            None,
-        );
+            Overrides {
+                model: Some("cli-model".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(cfg.model, "cli-model");
     }
 
     #[test]
-    fn generic_api_key_beats_provider_specific() {
+    fn profile_specific_key_env_resolved() {
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("OPENROUTER_API_KEY", "or-key")]),
+            Overrides {
+                profile: Some("openrouter".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.api_key.as_deref(), Some("or-key"));
+    }
+
+    #[test]
+    fn generic_key_beats_profile_specific() {
         let cfg = Config::resolve(
             FileConfig::default(),
             env_from(&[
                 ("DEEPSEEK_API_KEY", "dsk"),
                 ("BERSERKER_API_KEY", "generic"),
             ]),
-            None,
-            None,
-        );
+            Overrides::default(),
+        )
+        .unwrap();
         assert_eq!(cfg.api_key.as_deref(), Some("generic"));
-    }
-
-    #[test]
-    fn deepseek_key_used_when_no_generic() {
-        let cfg = Config::resolve(
-            FileConfig::default(),
-            env_from(&[("DEEPSEEK_API_KEY", "dsk")]),
-            None,
-            None,
-        );
-        assert_eq!(cfg.api_key.as_deref(), Some("dsk"));
     }
 }

@@ -37,15 +37,23 @@ your key.)*
 
 **Goal:** a clean provider abstraction with live token streaming and a REPL.
 
-- [ ] `Provider` trait + `OpenAiCompatible` impl (base_url + key + model + extra
-      headers). Profiles: `deepseek` (default), `openrouter`, `openai`, `local`.
-- [ ] SSE streaming to stdout (`reqwest-eventsource` or manual); clean cancel.
-- [ ] Handle `reasoning_content` (deepseek-reasoner) separately from `content`.
-- [ ] Usage + rough cost accounting; retry/backoff on 429/5xx.
-- [ ] Multi-turn `berserker repl` over plain stdout (history in memory).
+- [x] `Provider` trait + `OpenAiCompatible` impl. Named profiles: `deepseek`
+      (default), `openrouter`, `openai`, `local` — each with a default base_url,
+      model, and key env var. (Per-provider extra headers, e.g. OpenRouter's
+      `HTTP-Referer`/`X-Title`, deferred — not needed for basic use.)
+- [x] SSE streaming (`eventsource-stream`): content → stdout; Ctrl-C clean-cancels
+      the in-flight stream (retry only in the safe window, before the 1st event).
+- [x] `reasoning_content` (deepseek-reasoner) surfaced as a distinct
+      `StreamEvent::Reasoning` (→ stderr), kept separate from `content`.
+- [x] Usage (final chunk via `stream_options.include_usage`) + rough `$` estimate;
+      retry/backoff on 429/5xx; terminal `QuotaExhausted` on 402 (ARTEX's 429≠402).
+- [x] Multi-turn `berserker repl` (history in memory; `/exit`, `/reset`, Ctrl-D).
+- [x] 17 unit tests (profiles, config precedence incl. profile-key resolution,
+      request-body shape, stream-chunk parse, pricing). `fmt` + `clippy -D` clean.
 
 **Done when:** a streamed, multi-turn conversation works against DeepSeek, and
-switching to OpenRouter is a config change only.
+switching to OpenRouter is a config change only. *(Code complete and green; the
+live stream is operator-run — it needs your key.)*
 
 ## Phase 2 — Tool system + the agent loop (the heart)
 

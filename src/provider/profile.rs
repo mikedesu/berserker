@@ -1,0 +1,100 @@
+//! Named provider profiles. A profile supplies the default base URL, default
+//! model, and which environment variable holds the API key — so switching
+//! providers is a one-word config change. All target the OpenAI-compatible
+//! contract.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Profile {
+    #[default]
+    Deepseek,
+    Openrouter,
+    Openai,
+    /// A local OpenAI-compatible server (Ollama / vLLM / LM Studio).
+    Local,
+}
+
+impl Profile {
+    pub fn parse(s: &str) -> Option<Profile> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deepseek" => Some(Profile::Deepseek),
+            "openrouter" => Some(Profile::Openrouter),
+            "openai" => Some(Profile::Openai),
+            "local" => Some(Profile::Local),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Profile::Deepseek => "deepseek",
+            Profile::Openrouter => "openrouter",
+            Profile::Openai => "openai",
+            Profile::Local => "local",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Profile::Deepseek => "https://api.deepseek.com",
+            Profile::Openrouter => "https://openrouter.ai/api/v1",
+            Profile::Openai => "https://api.openai.com/v1",
+            Profile::Local => "http://localhost:11434/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Profile::Deepseek => "deepseek-chat",
+            Profile::Openrouter => "deepseek/deepseek-chat",
+            Profile::Openai => "gpt-4o-mini",
+            Profile::Local => "llama3",
+        }
+    }
+
+    /// Environment variables checked (in order) for this profile's API key.
+    /// `BERSERKER_API_KEY` is always checked first, in config resolution.
+    pub fn key_env_vars(self) -> &'static [&'static str] {
+        match self {
+            Profile::Deepseek => &["DEEPSEEK_API_KEY"],
+            Profile::Openrouter => &["OPENROUTER_API_KEY"],
+            Profile::Openai => &["OPENAI_API_KEY"],
+            Profile::Local => &[],
+        }
+    }
+
+    /// Whether a missing key is an error (local servers often need none).
+    pub fn requires_key(self) -> bool {
+        !matches!(self, Profile::Local)
+    }
+
+    /// All profile names, for error messages.
+    pub const ALL: &'static [&'static str] = &["deepseek", "openrouter", "openai", "local"];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_is_case_insensitive_and_trims() {
+        assert_eq!(Profile::parse("DeepSeek"), Some(Profile::Deepseek));
+        assert_eq!(Profile::parse(" openrouter "), Some(Profile::Openrouter));
+        assert_eq!(Profile::parse("nope"), None);
+    }
+
+    #[test]
+    fn default_is_deepseek() {
+        assert_eq!(Profile::default(), Profile::Deepseek);
+        assert_eq!(
+            Profile::default().default_base_url(),
+            "https://api.deepseek.com"
+        );
+    }
+
+    #[test]
+    fn local_needs_no_key() {
+        assert!(!Profile::Local.requires_key());
+        assert!(Profile::Deepseek.requires_key());
+        assert!(Profile::Local.key_env_vars().is_empty());
+    }
+}
