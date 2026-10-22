@@ -18,6 +18,7 @@ use crate::authorize::{Authorizer, Effect, Invocation};
 use crate::provider::{
     FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, Usage,
 };
+use crate::tools::output::{OutputLimits, bound_output};
 use crate::tools::{ToolCtx, ToolRegistry};
 
 /// Default per-run tool-step budget before the loop forces a wrap-up.
@@ -165,6 +166,7 @@ pub struct Agent<P: Provider> {
     authorizer: Box<dyn Authorizer>,
     ctx: ToolCtx,
     max_steps: usize,
+    output_limits: OutputLimits,
 }
 
 impl<P: Provider> Agent<P> {
@@ -180,6 +182,7 @@ impl<P: Provider> Agent<P> {
             authorizer,
             ctx,
             max_steps: DEFAULT_MAX_STEPS,
+            output_limits: OutputLimits::default(),
         }
     }
 
@@ -323,12 +326,13 @@ impl<P: Provider> Agent<P> {
             resolved[i] = Some(outcome);
         }
 
+        let spill_dir = std::env::temp_dir();
         for (i, call) in calls.iter().enumerate() {
             let outcome = resolved[i]
                 .take()
                 .unwrap_or_else(|| CallOutcome::Error("internal: tool call unresolved".into()));
             let (text, ok) = match outcome {
-                CallOutcome::Ok(out) => (out, true),
+                CallOutcome::Ok(out) => (bound_output(&out, &self.output_limits, &spill_dir), true),
                 CallOutcome::Error(e) => (format!("[tool error] {e}"), false),
                 CallOutcome::Denied(reason) => (
                     format!(
@@ -580,5 +584,31 @@ mod tests {
         assert_eq!(outcome.final_text, "final");
         // Exactly one tool step ran before the budget cut in.
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn large_tool_output_is_bounded() {
+        let big = (0..1000)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: Arc::new(AtomicUsize::new(0)),
+            output: big,
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"x"}"#),
+            vec![
+                StreamEvent::Content("ok".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("go")];
+        agent.run(&mut messages, &mut NullSink).await.unwrap();
+        let tool_msg = messages[2].content.as_deref().unwrap();
+        assert!(tool_msg.contains("[output truncated"));
     }
 }

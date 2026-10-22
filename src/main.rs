@@ -29,6 +29,9 @@ use berserker::pricing;
 use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
+use berserker::tools::edit::EditFileTool;
+use berserker::tools::files::{ReadFileTool, WriteFileTool};
+use berserker::tools::grep::GrepTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
 
@@ -240,6 +243,10 @@ async fn run_agent(
 
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ShellTool));
+    registry.register(Arc::new(ReadFileTool));
+    registry.register(Arc::new(WriteFileTool));
+    registry.register(Arc::new(EditFileTool));
+    registry.register(Arc::new(GrepTool));
 
     let ctx = ToolCtx {
         workdir: std::env::current_dir().context("resolving the working directory")?,

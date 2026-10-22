@@ -65,33 +65,38 @@ live stream is operator-run — it needs your key.)*
 > registry + dispatch; the drain/attempt loop (concurrent tool execution,
 > max-steps wrap-up); the structural `authorize()` chokepoint (default-allow,
 > deny path wired + tested); the `shell` (zsh) tool; and `berserker run "<task>"`.
-> **Slice 2 next:** `read/write/edit/grep/http_fetch`, central output bounding,
-> and the code-enforced scope / ~2 req/s / `X-Bug-Bounty` gates. **Slice 3:**
+> **Slice 2a landed (56 tests):** `read_file`, `write_file`, `edit_file` (tiered
+> match), `grep`, and central output bounding (cap + spill). **Slice 2b next:**
+> `http_fetch` + the code-enforced scope / ~2 req/s / `X-Bug-Bounty` gates + the
+> `shell` parsed-command gate + the irreversible-local denylist. **Slice 3:**
 > layered prompt + non-removable safety tails, prompt-injection defense,
 > prompted tool-call fallback.
 
 - [x] `Tool` trait + JSON Schema; registry + dispatch. *(Slice 1 — schemas are
       hand-written via `serde_json::json!`; `schemars` deferred until the tool
       count earns it.)*
-- [ ] Agent loop (opencode shape): an outer "drain" over logical steps, each a
+- [x] Agent loop (opencode shape): an outer "drain" over logical steps, each a
       single provider attempt — stream events, execute tool calls **concurrently**
       as they arrive, await all, append results, continue while a step ran tools;
       stop on a plain-text finish. Widen `StreamEvent` (start/delta/end per block,
       tool-input lifecycle, `tool-call`, `finish{reason}`) + a fold reducer that
       assembles one assistant message. Max-steps: inject a wrap-up instruction
       **and** set `tool_choice=none` for a final text-only turn; output-limit
-      (`finish=length`) → a synthetic continue, capped.
+      (`finish=length`) → a synthetic continue, capped. *(Slice 1 — done; the
+      `finish=length` synthetic-continue is still TODO.)*
 - [ ] **Two tool paths:** native OpenAI `tool_calls` **and** a prompted/parsed
       fallback; choose per model capability flag.
-- [ ] Built-in tools: `shell` (runs **zsh** — the operator's shell; configurable
+- [~] Built-in tools: `shell` (runs **zsh** — the operator's shell; configurable
       via `$SHELL`), `read_file`, `write_file`, `edit_file`, `grep` (ripgrep),
       `http_fetch`. Borrow opencode's `edit` algorithm (three-tier match: exact →
       Unicode-fold → trailing-ws line-block, on an LF view with offset-mapback for
       CRLF; hard-fail on 0 or >1 match). `shell` gates on the **parsed** command
       (binary+args), not the raw string, with a timeout; env injection (`AGENT=1`)
-      is the hook where the `X-Bug-Bounty` header attaches.
-- [ ] Central output bounding in the loop (not per-tool): cap lines + bytes,
-      spill overflow to a file with a `[showing lines 1–N of M]` marker.
+      is the hook where the `X-Bug-Bounty` header attaches. *(Slice 2a: `shell`,
+      `read_file`, `write_file`, `edit_file`, `grep` done; `http_fetch` + the
+      `shell` parsed-command gate land in Slice 2b.)*
+- [x] Central output bounding in the loop (not per-tool): cap lines + bytes,
+      spill overflow to a file with a `[showing lines 1–N of M]` marker. *(Slice 2a.)*
 - [ ] **Authorization chokepoint (LOW-FRICTION by design):** every tool call
       routes through one structural `authorize()` before `execute` (un-bypassable
       — not opencode's per-tool convention). But the **default posture is allow**:
