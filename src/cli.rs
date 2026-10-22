@@ -21,6 +21,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
+    /// Buffer the full reply and print it at once, instead of streaming tokens live.
+    #[arg(long, global = true)]
+    pub no_stream: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }

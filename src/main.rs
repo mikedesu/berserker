@@ -3,8 +3,9 @@
 //! Phase 1 gave us a streaming provider layer, provider profiles, and a REPL.
 //! Phase 2 adds the agent loop: `berserker run "<task>"` lets the model call
 //! tools (starting with `shell`) and act, every call passing the structural
-//! authorization chokepoint. Content streams to stdout; reasoning, tool
-//! activity, and diagnostics go to stderr so the answer channel stays clean.
+//! authorization chokepoint. The answer goes to stdout (streamed live, or
+//! buffered with `--no-stream`); reasoning, tool activity, and diagnostics go to
+//! stderr so the answer channel stays clean.
 //!
 //! The harness itself lives in the `berserker` library crate (`src/lib.rs`);
 //! this binary is a thin shell that wires config → provider → command.
@@ -50,15 +51,16 @@ async fn main() -> Result<()> {
     };
     let cfg = config::load(overrides)?;
     let provider = build_provider(&cfg)?;
+    let stream = !cli.no_stream;
 
     match cli.command {
         Commands::Chat { prompt } => {
-            tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat (stream)");
-            let outcome = stream_turn(&provider, &[Message::user(prompt)]).await?;
+            tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat");
+            let outcome = stream_turn(&provider, &[Message::user(prompt)], stream).await?;
             report_usage(&cfg, outcome.usage);
         }
-        Commands::Repl => run_repl(&provider, &cfg).await?,
-        Commands::Run { task } => run_agent(provider, &cfg, task).await?,
+        Commands::Repl => run_repl(&provider, &cfg, stream).await?,
+        Commands::Run { task } => run_agent(provider, &cfg, task, stream).await?,
     }
 
     Ok(())
@@ -87,11 +89,15 @@ struct TurnOutcome {
     cancelled: bool,
 }
 
-/// Stream one completion to stdout (answer) / stderr (reasoning), cancellable
-/// with Ctrl-C. Returns the accumulated content + usage. Used by `chat`/`repl`,
-/// which advertise no tools.
-async fn stream_turn(provider: &OpenAiCompatible, messages: &[Message]) -> Result<TurnOutcome> {
-    let mut stream = provider
+/// Stream one completion. The answer goes to stdout — live when `stream`, or
+/// buffered and printed once at the end when not. Reasoning goes to stderr.
+/// Cancellable with Ctrl-C. Used by `chat`/`repl`, which advertise no tools.
+async fn stream_turn(
+    provider: &OpenAiCompatible,
+    messages: &[Message],
+    stream: bool,
+) -> Result<TurnOutcome> {
+    let mut events = provider
         .chat_stream(messages, &[], ToolChoice::Auto)
         .await
         .context("starting completion stream")?;
@@ -107,7 +113,7 @@ async fn stream_turn(provider: &OpenAiCompatible, messages: &[Message]) -> Resul
     let mut out = std::io::stdout();
     loop {
         tokio::select! {
-            item = stream.next() => match item {
+            item = events.next() => match item {
                 Some(Ok(StreamEvent::Reasoning(r))) => {
                     if !in_reasoning {
                         eprint!("[thinking] ");
@@ -122,8 +128,10 @@ async fn stream_turn(provider: &OpenAiCompatible, messages: &[Message]) -> Resul
                         in_reasoning = false;
                     }
                     content.push_str(&c);
-                    let _ = write!(out, "{c}");
-                    let _ = out.flush();
+                    if stream {
+                        let _ = write!(out, "{c}");
+                        let _ = out.flush();
+                    }
                 }
                 Some(Ok(StreamEvent::Usage(u))) => usage = Some(u),
                 Some(Ok(StreamEvent::Finish(reason))) => {
@@ -149,7 +157,10 @@ async fn stream_turn(provider: &OpenAiCompatible, messages: &[Message]) -> Resul
     if in_reasoning {
         eprintln!();
     }
-    let _ = writeln!(out); // newline after the streamed answer
+    if !stream && !cancelled {
+        let _ = write!(out, "{content}"); // buffered: print the whole answer at once
+    }
+    let _ = writeln!(out); // newline after the answer
     let _ = out.flush();
 
     Ok(TurnOutcome {
@@ -173,7 +184,7 @@ fn report_usage(cfg: &Config, usage: Option<Usage>) {
 
 /// Interactive multi-turn chat. History lives in memory; Ctrl-C cancels the
 /// current generation; Ctrl-D or `/exit` quits; `/reset` clears history.
-async fn run_repl(provider: &OpenAiCompatible, cfg: &Config) -> Result<()> {
+async fn run_repl(provider: &OpenAiCompatible, cfg: &Config, stream: bool) -> Result<()> {
     eprintln!(
         "berserker repl — profile={} model={}. /exit or Ctrl-D to quit, /reset to clear.",
         cfg.profile.as_str(),
@@ -206,7 +217,7 @@ async fn run_repl(provider: &OpenAiCompatible, cfg: &Config) -> Result<()> {
         }
 
         history.push(Message::user(input.to_string()));
-        let outcome = stream_turn(provider, &history).await?;
+        let outcome = stream_turn(provider, &history, stream).await?;
         if !outcome.cancelled && !outcome.content.is_empty() {
             history.push(Message::assistant(outcome.content.clone()));
         } else {
@@ -219,7 +230,12 @@ async fn run_repl(provider: &OpenAiCompatible, cfg: &Config) -> Result<()> {
 }
 
 /// Run one agentic task: the model may call tools to accomplish it.
-async fn run_agent(provider: OpenAiCompatible, cfg: &Config, task: String) -> Result<()> {
+async fn run_agent(
+    provider: OpenAiCompatible,
+    cfg: &Config,
+    task: String,
+    stream: bool,
+) -> Result<()> {
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
 
     let mut registry = ToolRegistry::new();
@@ -233,7 +249,7 @@ async fn run_agent(provider: OpenAiCompatible, cfg: &Config, task: String) -> Re
     let agent = Agent::new(provider, registry, Box::new(AllowAll), ctx);
 
     let mut messages = vec![Message::user(task)];
-    let mut sink = TtySink::default();
+    let mut sink = TtySink::new(stream);
     let outcome = agent.run(&mut messages, &mut sink).await?;
     sink.finish();
 
@@ -247,14 +263,24 @@ async fn run_agent(provider: OpenAiCompatible, cfg: &Config, task: String) -> Re
     Ok(())
 }
 
-/// Terminal sink for the agent loop: answer → stdout, everything else → stderr.
-#[derive(Default)]
+/// Terminal sink for the agent loop: the answer → stdout (buffered iff
+/// `--no-stream`); reasoning and tool activity → stderr, always live.
 struct TtySink {
     in_reasoning: bool,
     wrote_answer: bool,
+    stream: bool,
+    answer: String,
 }
 
 impl TtySink {
+    fn new(stream: bool) -> Self {
+        TtySink {
+            in_reasoning: false,
+            wrote_answer: false,
+            stream,
+            answer: String::new(),
+        }
+    }
     fn end_reasoning(&mut self) {
         if self.in_reasoning {
             eprintln!();
@@ -263,9 +289,13 @@ impl TtySink {
     }
     fn finish(&mut self) {
         self.end_reasoning();
+        if !self.stream {
+            print!("{}", self.answer); // buffered: emit the whole answer at once
+        }
         if self.wrote_answer {
             println!();
         }
+        let _ = std::io::stdout().flush();
     }
 }
 
@@ -281,8 +311,12 @@ impl EventSink for TtySink {
     fn on_content(&mut self, text: &str) {
         self.end_reasoning();
         self.wrote_answer = true;
-        print!("{text}");
-        let _ = std::io::stdout().flush();
+        if self.stream {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        } else {
+            self.answer.push_str(text);
+        }
     }
     fn on_tool_call(&mut self, name: &str, args: &str) {
         self.end_reasoning();
