@@ -32,6 +32,7 @@ use berserker::provider::{
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
+use berserker::tools::http::HttpFetchTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
 
@@ -51,6 +52,8 @@ async fn main() -> Result<()> {
         profile: cli.profile,
         model: cli.model,
         base_url: cli.base_url,
+        scope: cli.scope,
+        bb_handle: cli.bb_handle,
     };
     let cfg = config::load(overrides)?;
     let provider = build_provider(&cfg)?;
@@ -247,6 +250,10 @@ async fn run_agent(
     registry.register(Arc::new(WriteFileTool));
     registry.register(Arc::new(EditFileTool));
     registry.register(Arc::new(GrepTool));
+    registry.register(Arc::new(HttpFetchTool::new(
+        cfg.bb_header.clone(),
+        cfg.bb_handle.clone(),
+    )));
 
     let workdir = std::env::current_dir()
         .context("resolving the working directory")?
@@ -257,7 +264,7 @@ async fn run_agent(
         shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
         default_timeout: Duration::from_secs(120),
     };
-    let policy = EngagementPolicy::new(workdir);
+    let policy = EngagementPolicy::new(workdir, cfg.scope.clone());
     let agent = Agent::new(provider, registry, Box::new(policy), ctx)
         .with_approver(Box::new(StdinApprover));
 

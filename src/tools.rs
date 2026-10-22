@@ -10,6 +10,7 @@
 pub mod edit;
 pub mod files;
 pub mod grep;
+pub mod http;
 pub mod output;
 pub mod shell;
 

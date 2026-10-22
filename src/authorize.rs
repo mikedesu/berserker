@@ -116,19 +116,23 @@ impl Approver for DenyingApprover {
 ///   entry (per exact file, never a directory), otherwise `Ask`.
 /// * **catastrophic `shell` guard** — a coarse argv denylist refuses a handful
 ///   of unrecoverable commands.
-///
-/// (The networked scope / rate / self-ID gates land in Slice 2b-ii.)
+/// * **scope gate** — `http_fetch` to a host not in `scope` is denied (and an
+///   empty scope denies everything: fail-closed). The self-ID header and
+///   per-host rate limit are enforced inside the `http_fetch` tool itself.
 pub struct EngagementPolicy {
     workspace_root: PathBuf,
     write_whitelist: Mutex<HashSet<PathBuf>>,
+    scope: Vec<String>,
 }
 
 impl EngagementPolicy {
-    /// `workspace_root` should be absolute (ideally canonicalized).
-    pub fn new(workspace_root: PathBuf) -> Self {
+    /// `workspace_root` should be absolute (ideally canonicalized). `scope` is
+    /// the in-scope host list (exact or `*.domain`); empty = fail-closed.
+    pub fn new(workspace_root: PathBuf, scope: Vec<String>) -> Self {
         EngagementPolicy {
             workspace_root,
             write_whitelist: Mutex::new(HashSet::new()),
+            scope,
         }
     }
 
@@ -171,6 +175,20 @@ impl Authorizer for EngagementPolicy {
                     None => Decision::allow(),
                 }
             }
+            "http_fetch" => {
+                let url = call.args.get("url").and_then(Value::as_str).unwrap_or("");
+                match host_of(url) {
+                    None => Decision::deny("http_fetch needs a valid absolute URL with a host"),
+                    Some(host) if self.scope.is_empty() => Decision::deny(format!(
+                        "out of scope: {host} — no scope configured; set engagement.scope or --scope"
+                    )),
+                    Some(host) if host_in_scope(&host, &self.scope) => Decision::allow(),
+                    Some(host) => Decision::deny(format!(
+                        "out of scope: {host} (in scope: {})",
+                        self.scope.join(", ")
+                    )),
+                }
+            }
             _ => Decision::allow(),
         }
     }
@@ -197,6 +215,26 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The host of an absolute URL, if it parses and has one.
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+}
+
+/// Whether `host` matches any scope pattern. Patterns are exact (`example.com`)
+/// or wildcard (`*.example.com`, which also matches the apex `example.com`).
+fn host_in_scope(host: &str, scope: &[String]) -> bool {
+    let host = host.to_ascii_lowercase();
+    scope.iter().any(|pattern| {
+        let pattern = pattern.trim().to_ascii_lowercase();
+        match pattern.strip_prefix("*.") {
+            Some(suffix) => host == suffix || host.ends_with(&format!(".{suffix}")),
+            None => host == pattern,
+        }
+    })
 }
 
 /// A tiny, high-precision denylist of unrecoverable shell commands. Returns the
@@ -252,7 +290,7 @@ mod tests {
     }
 
     fn policy() -> EngagementPolicy {
-        EngagementPolicy::new(PathBuf::from("/work/proj"))
+        EngagementPolicy::new(PathBuf::from("/work/proj"), vec![])
     }
 
     #[test]
@@ -328,5 +366,46 @@ mod tests {
     #[test]
     fn fork_bomb_is_caught() {
         assert!(catastrophic(":(){ :|:& };:").is_some());
+    }
+
+    #[test]
+    fn http_fetch_scope_gate() {
+        let p = EngagementPolicy::new(PathBuf::from("/work/proj"), vec!["*.example.com".into()]);
+        let allow = p.authorize(&Invocation {
+            tool: "http_fetch",
+            args: &json!({"url": "https://api.example.com/x"}),
+        });
+        assert_eq!(allow.effect, Effect::Allow);
+        let apex = p.authorize(&Invocation {
+            tool: "http_fetch",
+            args: &json!({"url": "https://example.com/"}),
+        });
+        assert_eq!(apex.effect, Effect::Allow);
+        let deny = p.authorize(&Invocation {
+            tool: "http_fetch",
+            args: &json!({"url": "https://evil.test/"}),
+        });
+        assert_eq!(deny.effect, Effect::Deny);
+    }
+
+    #[test]
+    fn http_fetch_empty_scope_is_fail_closed() {
+        let d = policy().authorize(&Invocation {
+            tool: "http_fetch",
+            args: &json!({"url": "https://example.com/"}),
+        });
+        assert_eq!(d.effect, Effect::Deny);
+    }
+
+    #[test]
+    fn host_in_scope_matching() {
+        assert!(host_in_scope("example.com", &["example.com".into()]));
+        assert!(host_in_scope("a.example.com", &["*.example.com".into()]));
+        assert!(host_in_scope("example.com", &["*.example.com".into()]));
+        assert!(!host_in_scope("notexample.com", &["example.com".into()]));
+        assert!(!host_in_scope(
+            "example.com.evil.test",
+            &["*.example.com".into()]
+        ));
     }
 }

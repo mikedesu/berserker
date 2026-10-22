@@ -22,6 +22,13 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// In-scope hosts for networked tools (exact or `*.domain`). Empty =
+    /// fail-closed (every host is out of scope).
+    pub scope: Vec<String>,
+    /// Bug-bounty handle sent as the self-ID header; `None` = http_fetch refuses.
+    pub bb_handle: Option<String>,
+    /// Name of the self-ID header (default `X-Bug-Bounty`).
+    pub bb_header: String,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -30,6 +37,8 @@ pub struct Config {
 pub struct FileConfig {
     #[serde(default)]
     pub provider: ProviderFile,
+    #[serde(default)]
+    pub engagement: EngagementFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -40,12 +49,22 @@ pub struct ProviderFile {
     pub api_key: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct EngagementFile {
+    #[serde(default)]
+    pub scope: Vec<String>,
+    pub handle: Option<String>,
+    pub header: Option<String>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
     pub profile: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    pub scope: Vec<String>,
+    pub bb_handle: Option<String>,
 }
 
 impl Config {
@@ -84,11 +103,30 @@ impl Config {
             .or_else(|| profile.key_env_vars().iter().find_map(|k| get_env(k)))
             .or(file.provider.api_key);
 
+        // Engagement: CLI scope (if any) replaces the file list; handle comes
+        // from CLI > env > file; header defaults to X-Bug-Bounty.
+        let scope = if cli.scope.is_empty() {
+            file.engagement.scope
+        } else {
+            cli.scope
+        };
+        let bb_handle = cli
+            .bb_handle
+            .or_else(|| get_env("BERSERKER_BB_HANDLE"))
+            .or(file.engagement.handle);
+        let bb_header = file
+            .engagement
+            .header
+            .unwrap_or_else(|| "X-Bug-Bounty".to_string());
+
         Ok(Config {
             profile,
             base_url,
             model,
             api_key,
+            scope,
+            bb_handle,
+            bb_header,
         })
     }
 }
@@ -130,7 +168,10 @@ mod tests {
     }
 
     fn file_with(p: ProviderFile) -> FileConfig {
-        FileConfig { provider: p }
+        FileConfig {
+            provider: p,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -224,5 +265,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.api_key.as_deref(), Some("generic"));
+    }
+
+    #[test]
+    fn engagement_defaults_are_fail_closed() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert!(cfg.scope.is_empty());
+        assert!(cfg.bb_handle.is_none());
+        assert_eq!(cfg.bb_header, "X-Bug-Bounty");
+    }
+
+    #[test]
+    fn engagement_resolves_from_file_and_env() {
+        let file = FileConfig {
+            engagement: EngagementFile {
+                scope: vec!["example.com".into()],
+                handle: Some("file-handle".into()),
+                header: Some("X-HackerOne-Research".into()),
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(
+            file,
+            env_from(&[("BERSERKER_BB_HANDLE", "env-handle")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.scope, vec!["example.com".to_string()]);
+        assert_eq!(cfg.bb_handle.as_deref(), Some("env-handle")); // env beats file
+        assert_eq!(cfg.bb_header, "X-HackerOne-Research");
+    }
+
+    #[test]
+    fn cli_scope_replaces_file_scope() {
+        let file = FileConfig {
+            engagement: EngagementFile {
+                scope: vec!["file.example".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(
+            file,
+            |_| None,
+            Overrides {
+                scope: vec!["cli.example".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.scope, vec!["cli.example".to_string()]);
     }
 }

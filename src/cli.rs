@@ -25,6 +25,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_stream: bool,
 
+    /// In-scope host for networked tools (repeatable); overrides config `scope`.
+    #[arg(long = "scope", global = true)]
+    pub scope: Vec<String>,
+
+    /// Your bug-bounty handle, sent as the X-Bug-Bounty self-ID header.
+    #[arg(long = "bb-handle", global = true)]
+    pub bb_handle: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
