@@ -14,17 +14,24 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · `(op)` left to operator
 **Goal:** a Rust project that sends one prompt to DeepSeek and prints the reply.
 Proves config + auth + the HTTP contract end to end.
 
-- [ ] `cargo init` (edition 2024); workspace-ready single crate; `Makefile`
-      (`build/test/lint/fmt/run`); `.gitignore` (`/target`, `.env`, tokens).
-- [ ] Deps: `tokio`, `reqwest`, `serde`/`serde_json`, `clap`, `toml`,
-      `directories`, `anyhow`/`thiserror`, `tracing`(+subscriber).
-- [ ] Config load: `~/.config/berserker/config.toml` + env overrides; API key from
-      `DEEPSEEK_API_KEY`. Model + base_url configurable, never hardcoded.
-- [ ] `berserker chat "…"` — one-shot, non-streaming `POST /chat/completions`; print
-      content; print token usage.
-- [ ] Unit tests: config precedence (env > file > default); request body shape.
+- [x] `cargo init` (edition 2024); single crate; `Makefile`
+      (`build/release/run/test/lint/fmt/check/install`); `.gitignore` (Rust +
+      secrets + sensitive runtime data).
+- [x] Deps: `tokio`, `reqwest` (rustls), `serde`/`serde_json`, `clap`, `toml`,
+      `directories`, `anyhow`, `tracing`(+subscriber). (`thiserror` lands in
+      Phase 1 with the first library error enum.)
+- [x] Config load: `~/.config/berserker/config.toml` + env overrides; API key from
+      `BERSERKER_API_KEY` / `DEEPSEEK_API_KEY`. Model + base_url configurable,
+      never hardcoded. Pure `Config::resolve` so precedence is unit-tested.
+- [x] `berserker chat "…"` — one-shot, non-streaming `POST /chat/completions`;
+      prints content (stdout) + token usage (stderr); warns on non-`stop` finish.
+- [x] Unit tests (10): config precedence (CLI > env > file > default) + API-key
+      precedence; request body shape; response parse (incl. missing usage);
+      endpoint normalization. `cargo fmt` + `clippy -D warnings` clean.
 
-**Done when:** `DEEPSEEK_API_KEY=… berserker chat "hello"` prints a real completion.
+**Done when:** `DEEPSEEK_API_KEY=… berserker chat "hello"` prints a real
+completion. *(Code complete and green; the live call is operator-run — it needs
+your key.)*
 
 ## Phase 1 — Provider layer + streaming
 
