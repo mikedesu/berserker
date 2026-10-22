@@ -2,8 +2,9 @@
 //!
 //! Everything targets the OpenAI-compatible chat-completions contract, so one
 //! implementation ([`openai::OpenAiCompatible`]) reaches DeepSeek, OpenRouter,
-//! OpenAI, and local servers — selected by [`profile::Profile`]. Phase 1 is
-//! streaming-first; later phases build the agent loop on top of this trait.
+//! OpenAI, and local servers — selected by [`profile::Profile`]. Phase 1 made it
+//! stream; Phase 2 widens the event stream to the tool-call lifecycle and lets a
+//! request carry tool definitions, so the agent loop can act.
 
 pub mod openai;
 pub mod profile;
@@ -12,6 +13,7 @@ use std::pin::Pin;
 
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use openai::OpenAiCompatible;
 pub use profile::Profile;
@@ -20,22 +22,113 @@ pub use profile::Profile;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
-    pub content: String,
+    /// `None` only on an assistant turn that is purely tool calls (serialized as
+    /// `null`, which the contract allows); every other message carries text.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Present on an assistant turn that calls tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Present on a `role = "tool"` result: which call it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
     pub fn user(content: impl Into<String>) -> Self {
         Message {
             role: "user".into(),
-            content: content.into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
         Message {
             role: "assistant".into(),
-            content: content.into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
+    /// An assistant turn that invoked tools (its text may be empty → `None`).
+    pub fn assistant_tool_calls(content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Message {
+            role: "assistant".into(),
+            content,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+    /// A tool result answering the call with id `tool_call_id`.
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Message {
+            role: "tool".into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+/// A tool call emitted by the model (OpenAI `tool_calls[]` shape).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "function_kind")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+fn function_kind() -> String {
+    "function".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// JSON-encoded arguments — a string on the wire, parsed by the tool.
+    pub arguments: String,
+}
+
+/// A tool definition advertised to the model (OpenAI `tools[]` shape).
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSpec {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunctionSpec,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolFunctionSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolSpec {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> Self {
+        ToolSpec {
+            kind: "function".into(),
+            function: ToolFunctionSpec {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        }
+    }
+}
+
+/// Whether the model may call tools this turn. `None` forces a text-only answer
+/// (used for the loop's wrap-up turn at the step budget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
 }
 
 /// Token accounting returned by the provider.
@@ -55,15 +148,47 @@ pub struct Usage {
     pub prompt_cache_miss_tokens: u64,
 }
 
+/// Why the model stopped generating this turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+    ContentFilter,
+    Other(String),
+}
+
+impl FinishReason {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "stop" => FinishReason::Stop,
+            "tool_calls" => FinishReason::ToolCalls,
+            "length" => FinishReason::Length,
+            "content_filter" => FinishReason::ContentFilter,
+            other => FinishReason::Other(other.to_string()),
+        }
+    }
+}
+
 /// A single item in a streamed completion.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    /// A chunk of the model's reasoning/thinking (e.g. deepseek-reasoner), kept
-    /// separate from the answer so it can be shown — and later redacted —
-    /// independently.
+    /// A chunk of reasoning/thinking (e.g. deepseek-reasoner), kept separate from
+    /// the answer so it can be shown — and later redacted — independently.
     Reasoning(String),
     /// A chunk of the answer text.
     Content(String),
+    /// A streamed fragment of a tool call, keyed by its position in the
+    /// response's `tool_calls` array. `id`/`name` arrive on the first fragment
+    /// for an index; `arguments` accumulates across fragments.
+    ToolCallDelta {
+        index: u32,
+        id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    },
+    /// The model finished this turn.
+    Finish(FinishReason),
     /// Final token accounting (arrives once, near the end of the stream).
     Usage(Usage),
 }
@@ -92,11 +217,16 @@ pub enum ProviderError {
 /// A boxed stream of completion events.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>;
 
-/// The model-API boundary. One method: stream a chat completion.
+/// The model-API boundary: stream a chat completion, optionally advertising
+/// tools the model may call.
 #[allow(async_fn_in_trait)]
 pub trait Provider: Send + Sync {
-    /// Stream a chat completion for `messages` as a sequence of events.
-    async fn chat_stream(&self, messages: &[Message]) -> Result<EventStream, ProviderError>;
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError>;
 }
 
 #[cfg(test)]
@@ -107,5 +237,53 @@ mod tests {
     fn message_constructors_set_roles() {
         assert_eq!(Message::user("x").role, "user");
         assert_eq!(Message::assistant("x").role, "assistant");
+        assert_eq!(Message::tool("id", "out").role, "tool");
+    }
+
+    #[test]
+    fn plain_message_omits_tool_fields() {
+        let v = serde_json::to_value(Message::user("hi")).unwrap();
+        assert_eq!(v["content"], "hi");
+        assert!(v.get("tool_calls").is_none());
+        assert!(v.get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn tool_only_assistant_serializes_null_content() {
+        let m = Message::assistant_tool_calls(
+            None,
+            vec![ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        );
+        let v = serde_json::to_value(&m).unwrap();
+        assert!(v["content"].is_null());
+        assert_eq!(v["tool_calls"][0]["id"], "c1");
+        assert_eq!(v["tool_calls"][0]["type"], "function");
+        assert_eq!(v["tool_calls"][0]["function"]["name"], "shell");
+    }
+
+    #[test]
+    fn tool_result_carries_call_id() {
+        let v = serde_json::to_value(Message::tool("c1", "output")).unwrap();
+        assert_eq!(v["role"], "tool");
+        assert_eq!(v["content"], "output");
+        assert_eq!(v["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn finish_reason_parse() {
+        assert_eq!(FinishReason::parse("stop"), FinishReason::Stop);
+        assert_eq!(FinishReason::parse("tool_calls"), FinishReason::ToolCalls);
+        assert_eq!(FinishReason::parse("length"), FinishReason::Length);
+        assert_eq!(
+            FinishReason::parse("weird"),
+            FinishReason::Other("weird".into())
+        );
     }
 }

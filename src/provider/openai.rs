@@ -10,7 +10,10 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::Serialize;
 
-use super::{EventStream, Message, Provider, ProviderError, StreamEvent, Usage};
+use super::{
+    EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
+    Usage,
+};
 
 /// Max attempts to establish the request (before the first event) on a
 /// retryable failure. Retries happen only in this "safe window".
@@ -88,7 +91,12 @@ impl OpenAiCompatible {
 }
 
 impl Provider for OpenAiCompatible {
-    async fn chat_stream(&self, messages: &[Message]) -> Result<EventStream, ProviderError> {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError> {
         let body = RequestBody {
             model: &self.model,
             messages,
@@ -96,6 +104,12 @@ impl Provider for OpenAiCompatible {
             // Ask the provider to append a final usage chunk to the stream.
             stream_options: StreamOptions {
                 include_usage: true,
+            },
+            tools: if tools.is_empty() { None } else { Some(tools) },
+            tool_choice: match tool_choice {
+                // `auto` is the provider default; omit it rather than send it.
+                ToolChoice::Auto => None,
+                ToolChoice::None => Some("none"),
             },
         };
 
@@ -125,6 +139,23 @@ impl Provider for OpenAiCompatible {
                     {
                         yield StreamEvent::Content(c);
                     }
+                    if let Some(calls) = choice.delta.tool_calls {
+                        for call in calls {
+                            let (name, arguments) = match call.function {
+                                Some(f) => (f.name, f.arguments.unwrap_or_default()),
+                                None => (None, String::new()),
+                            };
+                            yield StreamEvent::ToolCallDelta {
+                                index: call.index,
+                                id: call.id,
+                                name,
+                                arguments,
+                            };
+                        }
+                    }
+                    if let Some(reason) = choice.finish_reason {
+                        yield StreamEvent::Finish(FinishReason::parse(&reason));
+                    }
                 }
             }
         };
@@ -139,6 +170,10 @@ struct RequestBody<'a> {
     messages: &'a [Message],
     stream: bool,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [ToolSpec]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -158,6 +193,8 @@ struct StreamChunk {
 #[derive(serde::Deserialize)]
 struct ChunkChoice {
     delta: Delta,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -166,6 +203,26 @@ struct Delta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCallChunk>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolCallChunk {
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<FunctionChunk>,
+}
+
+#[derive(serde::Deserialize)]
+struct FunctionChunk {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 #[cfg(test)]
@@ -190,6 +247,8 @@ mod tests {
             stream_options: StreamOptions {
                 include_usage: true,
             },
+            tools: None,
+            tool_choice: None,
         };
         let v = serde_json::to_value(&body).unwrap();
         assert_eq!(v["model"], "deepseek-chat");
@@ -197,6 +256,47 @@ mod tests {
         assert_eq!(v["stream_options"]["include_usage"], true);
         assert_eq!(v["messages"][0]["role"], "user");
         assert_eq!(v["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn request_body_omits_tools_when_none() {
+        let body = RequestBody {
+            model: "m",
+            messages: &[],
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            tools: None,
+            tool_choice: None,
+        };
+        let v = serde_json::to_value(&body).unwrap();
+        assert!(v.get("tools").is_none());
+        assert!(v.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn request_body_includes_tools_and_choice() {
+        let specs = vec![ToolSpec::function(
+            "shell",
+            "run a command",
+            serde_json::json!({"type": "object"}),
+        )];
+        let body = RequestBody {
+            model: "m",
+            messages: &[],
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            tools: Some(&specs),
+            tool_choice: Some("none"),
+        };
+        let v = serde_json::to_value(&body).unwrap();
+        assert_eq!(v["tools"][0]["type"], "function");
+        assert_eq!(v["tools"][0]["function"]["name"], "shell");
+        assert_eq!(v["tools"][0]["function"]["parameters"]["type"], "object");
+        assert_eq!(v["tool_choice"], "none");
     }
 
     #[test]
@@ -217,5 +317,19 @@ mod tests {
         let chunk: StreamChunk = serde_json::from_str(data).unwrap();
         assert!(chunk.choices.is_empty());
         assert_eq!(chunk.usage.unwrap().total_tokens, 12);
+    }
+
+    #[test]
+    fn parse_tool_call_delta_chunk() {
+        let data = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let chunk: StreamChunk = serde_json::from_str(data).unwrap();
+        let choice = &chunk.choices[0];
+        assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
+        let tc = &choice.delta.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(tc.index, 0);
+        assert_eq!(tc.id.as_deref(), Some("call_1"));
+        let f = tc.function.as_ref().unwrap();
+        assert_eq!(f.name.as_deref(), Some("shell"));
+        assert_eq!(f.arguments.as_deref(), Some(r#"{"command":"ls"}"#));
     }
 }

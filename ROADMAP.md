@@ -59,7 +59,20 @@ live stream is operator-run — it needs your key.)*
 
 **Goal:** the model can call tools and act. This is the core of "a harness."
 
-- [ ] `Tool` trait + JSON Schema (`schemars`); registry + dispatch.
+> **Progress — Slice 1 (loop + one tool) landed; 39 tests green, `clippy -D` +
+> `fmt` clean.** The crate is now a **library (`src/lib.rs`) + thin CLI**.
+> Shipped: widened `StreamEvent` + the `TurnBuilder` fold reducer; `Tool` trait +
+> registry + dispatch; the drain/attempt loop (concurrent tool execution,
+> max-steps wrap-up); the structural `authorize()` chokepoint (default-allow,
+> deny path wired + tested); the `shell` (zsh) tool; and `berserker run "<task>"`.
+> **Slice 2 next:** `read/write/edit/grep/http_fetch`, central output bounding,
+> and the code-enforced scope / ~2 req/s / `X-Bug-Bounty` gates. **Slice 3:**
+> layered prompt + non-removable safety tails, prompt-injection defense,
+> prompted tool-call fallback.
+
+- [x] `Tool` trait + JSON Schema; registry + dispatch. *(Slice 1 — schemas are
+      hand-written via `serde_json::json!`; `schemars` deferred until the tool
+      count earns it.)*
 - [ ] Agent loop (opencode shape): an outer "drain" over logical steps, each a
       single provider attempt — stream events, execute tool calls **concurrently**
       as they arrive, await all, append results, continue while a step ran tools;

@@ -34,4 +34,9 @@ pub enum Commands {
     },
     /// Start an interactive multi-turn chat (Ctrl-D or /exit to quit).
     Repl,
+    /// Run an agentic task: the model may call tools (shell, …) to accomplish it.
+    Run {
+        /// The task to carry out.
+        task: String,
+    },
 }

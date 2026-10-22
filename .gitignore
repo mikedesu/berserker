@@ -33,3 +33,6 @@ Thumbs.db
 *~
 .idea/
 .vscode/
+
+# === Local scratch notes (not versioned) ===
+HANDOFF.md

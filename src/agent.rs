@@ -1,0 +1,584 @@
+//! The agent loop: stream a turn, run any tool calls, feed the results back,
+//! repeat until the model answers in plain text (or the step budget is hit).
+//!
+//! Shape (after opencode): an outer **drain** over logical steps; each step is
+//! one provider **attempt** whose streamed events are folded into a single
+//! assistant message by [`TurnBuilder`]. If that message called tools, they are
+//! authorized and executed — concurrently — and their results appended before
+//! the next step. A plain-text finish ends the run. Every tool call passes the
+//! structural [`authorize`](crate::authorize) chokepoint first; a denial is fed
+//! back to the model as a defect, never surfaced as a human prompt (low friction
+//! is the thesis — see `CLAUDE.md`).
+
+use std::collections::BTreeMap;
+
+use futures_util::StreamExt;
+
+use crate::authorize::{Authorizer, Effect, Invocation};
+use crate::provider::{
+    FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, Usage,
+};
+use crate::tools::{ToolCtx, ToolRegistry};
+
+/// Default per-run tool-step budget before the loop forces a wrap-up.
+const DEFAULT_MAX_STEPS: usize = 25;
+
+/// Live view of a run so a UI (stderr today, a TUI later) can render streaming
+/// text and tool activity without the loop knowing how it is displayed.
+pub trait EventSink {
+    fn on_reasoning(&mut self, _text: &str) {}
+    fn on_content(&mut self, _text: &str) {}
+    fn on_tool_call(&mut self, _name: &str, _args: &str) {}
+    fn on_tool_result(&mut self, _name: &str, _result: &str, _ok: bool) {}
+    fn on_blocked(&mut self, _name: &str, _reason: &str) {}
+}
+
+/// Accumulates streamed events into one assistant turn (the fold reducer).
+#[derive(Default)]
+pub struct TurnBuilder {
+    content: String,
+    tool_calls: BTreeMap<u32, PartialToolCall>,
+    finish: Option<FinishReason>,
+    usage: Option<Usage>,
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl TurnBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, event: &StreamEvent) {
+        match event {
+            // Reasoning is surfaced live to the sink by the loop; the assembled
+            // turn (what we resend to the API) does not carry it.
+            StreamEvent::Reasoning(_) => {}
+            StreamEvent::Content(text) => self.content.push_str(text),
+            StreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
+                let slot = self.tool_calls.entry(*index).or_default();
+                if let Some(id) = id
+                    && !id.is_empty()
+                {
+                    slot.id = id.clone();
+                }
+                if let Some(name) = name
+                    && !name.is_empty()
+                {
+                    slot.name = name.clone();
+                }
+                slot.arguments.push_str(arguments);
+            }
+            StreamEvent::Finish(reason) => self.finish = Some(reason.clone()),
+            StreamEvent::Usage(usage) => self.usage = Some(*usage),
+        }
+    }
+
+    pub fn build(self) -> AssistantTurn {
+        let tool_calls = self
+            .tool_calls
+            .into_values()
+            .map(|p| ToolCall {
+                id: p.id,
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: p.name,
+                    arguments: p.arguments,
+                },
+            })
+            .collect();
+        AssistantTurn {
+            content: self.content,
+            tool_calls,
+            finish: self.finish.unwrap_or(FinishReason::Stop),
+            usage: self.usage,
+        }
+    }
+}
+
+/// One fully-assembled assistant turn.
+pub struct AssistantTurn {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish: FinishReason,
+    pub usage: Option<Usage>,
+}
+
+impl AssistantTurn {
+    fn to_message(&self) -> Message {
+        if self.tool_calls.is_empty() {
+            Message::assistant(self.content.clone())
+        } else {
+            let content = if self.content.is_empty() {
+                None
+            } else {
+                Some(self.content.clone())
+            };
+            Message::assistant_tool_calls(content, self.tool_calls.clone())
+        }
+    }
+}
+
+/// Why the loop stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Done,
+    MaxSteps,
+}
+
+/// The result of a completed run.
+pub struct RunOutcome {
+    pub final_text: String,
+    pub steps: usize,
+    pub stop: StopReason,
+    pub usage: Usage,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    Provider(#[from] crate::provider::ProviderError),
+}
+
+/// The resolution of a single tool call within a step.
+enum CallOutcome {
+    Ok(String),
+    Error(String),
+    Denied(String),
+}
+
+/// The agent: a provider, a tool registry, the authorization chokepoint, and the
+/// execution context. Generic over the provider, so there is no dynamic dispatch.
+pub struct Agent<P: Provider> {
+    provider: P,
+    tools: ToolRegistry,
+    authorizer: Box<dyn Authorizer>,
+    ctx: ToolCtx,
+    max_steps: usize,
+}
+
+impl<P: Provider> Agent<P> {
+    pub fn new(
+        provider: P,
+        tools: ToolRegistry,
+        authorizer: Box<dyn Authorizer>,
+        ctx: ToolCtx,
+    ) -> Self {
+        Agent {
+            provider,
+            tools,
+            authorizer,
+            ctx,
+            max_steps: DEFAULT_MAX_STEPS,
+        }
+    }
+
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps;
+        self
+    }
+
+    /// Drive the task to completion, appending every message (assistant turns and
+    /// tool results) to `messages` and reporting live activity to `sink`.
+    pub async fn run(
+        &self,
+        messages: &mut Vec<Message>,
+        sink: &mut dyn EventSink,
+    ) -> Result<RunOutcome, AgentError> {
+        let specs = self.tools.specs();
+        let mut steps = 0usize;
+        let mut usage = Usage::default();
+
+        loop {
+            // At the step budget, force a final text-only turn (the wrap-up).
+            let wrap_up = steps >= self.max_steps;
+            if wrap_up {
+                messages.push(Message::user(
+                    "You have reached the tool-step budget. Do not call any more tools; \
+                     give your best final answer now using what you already know.",
+                ));
+            }
+            let choice = if wrap_up {
+                ToolChoice::None
+            } else {
+                ToolChoice::Auto
+            };
+
+            // One attempt: stream and fold into a single assistant turn.
+            let mut stream = self.provider.chat_stream(messages, &specs, choice).await?;
+            let mut builder = TurnBuilder::new();
+            while let Some(event) = stream.next().await {
+                let event = event?;
+                match &event {
+                    StreamEvent::Reasoning(text) => sink.on_reasoning(text),
+                    StreamEvent::Content(text) => sink.on_content(text),
+                    _ => {}
+                }
+                builder.push(&event);
+            }
+            let turn = builder.build();
+            if let Some(u) = turn.usage {
+                usage = add_usage(usage, u);
+            }
+            if turn.finish == FinishReason::Length {
+                tracing::warn!("model output truncated (finish=length)");
+            }
+
+            messages.push(turn.to_message());
+
+            if wrap_up {
+                return Ok(RunOutcome {
+                    final_text: turn.content,
+                    steps,
+                    stop: StopReason::MaxSteps,
+                    usage,
+                });
+            }
+            if turn.tool_calls.is_empty() {
+                return Ok(RunOutcome {
+                    final_text: turn.content,
+                    steps,
+                    stop: StopReason::Done,
+                    usage,
+                });
+            }
+
+            self.run_tool_calls(&turn.tool_calls, messages, sink).await;
+            steps += 1;
+        }
+    }
+
+    /// Authorize (synchronously, deterministically), execute the allowed calls
+    /// concurrently, then append their results to `messages` in call order.
+    async fn run_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        messages: &mut Vec<Message>,
+        sink: &mut dyn EventSink,
+    ) {
+        let mut resolved: Vec<Option<CallOutcome>> = Vec::new();
+        resolved.resize_with(calls.len(), || None);
+        let mut to_run: Vec<usize> = Vec::new();
+
+        for (i, call) in calls.iter().enumerate() {
+            sink.on_tool_call(&call.function.name, &call.function.arguments);
+            let inv = Invocation {
+                tool: &call.function.name,
+            };
+            tracing::trace!(tool = inv.tool, "authorize tool call");
+            let decision = self.authorizer.authorize(&inv);
+            match decision.effect {
+                Effect::Allow => to_run.push(i),
+                Effect::Deny => {
+                    let reason = decision
+                        .reason
+                        .unwrap_or_else(|| "blocked by policy".into());
+                    sink.on_blocked(&call.function.name, &reason);
+                    resolved[i] = Some(CallOutcome::Denied(reason));
+                }
+            }
+        }
+
+        let futures = to_run
+            .iter()
+            .map(|&i| {
+                let call = &calls[i];
+                let tool = self.tools.get(&call.function.name);
+                let ctx = &self.ctx;
+                async move {
+                    let outcome = match tool {
+                        None => {
+                            CallOutcome::Error(format!("unknown tool '{}'", call.function.name))
+                        }
+                        Some(tool) => {
+                            match serde_json::from_str::<serde_json::Value>(
+                                &call.function.arguments,
+                            ) {
+                                Err(e) => CallOutcome::Error(format!(
+                                    "arguments were not valid JSON: {e}"
+                                )),
+                                Ok(args) => match tool.execute(args, ctx).await {
+                                    Ok(out) => CallOutcome::Ok(out),
+                                    Err(e) => CallOutcome::Error(e.to_string()),
+                                },
+                            }
+                        }
+                    };
+                    (i, outcome)
+                }
+            })
+            .collect::<Vec<_>>();
+
+        for (i, outcome) in futures_util::future::join_all(futures).await {
+            resolved[i] = Some(outcome);
+        }
+
+        for (i, call) in calls.iter().enumerate() {
+            let outcome = resolved[i]
+                .take()
+                .unwrap_or_else(|| CallOutcome::Error("internal: tool call unresolved".into()));
+            let (text, ok) = match outcome {
+                CallOutcome::Ok(out) => (out, true),
+                CallOutcome::Error(e) => (format!("[tool error] {e}"), false),
+                CallOutcome::Denied(reason) => (
+                    format!(
+                        "[blocked by policy] {reason}. Do not retry this; choose a different action."
+                    ),
+                    false,
+                ),
+            };
+            sink.on_tool_result(&call.function.name, &text, ok);
+            messages.push(Message::tool(call.id.as_str(), text));
+        }
+    }
+}
+
+fn add_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        total_tokens: a.total_tokens + b.total_tokens,
+        prompt_cache_hit_tokens: a.prompt_cache_hit_tokens + b.prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens: a.prompt_cache_miss_tokens + b.prompt_cache_miss_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Agent, EventSink, StopReason, TurnBuilder};
+    use crate::authorize::{AllowAll, Authorizer, Decision, Invocation};
+    use crate::provider::{
+        EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice,
+        ToolSpec,
+    };
+    use crate::tools::{Tool, ToolCtx, ToolError, ToolRegistry};
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct NullSink;
+    impl EventSink for NullSink {}
+
+    /// A provider that replays one scripted event sequence per `chat_stream` call.
+    struct FakeProvider {
+        scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+    impl FakeProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+            FakeProvider {
+                scripts: Mutex::new(scripts.into()),
+            }
+        }
+    }
+    impl Provider for FakeProvider {
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _choice: ToolChoice,
+        ) -> Result<EventStream, ProviderError> {
+            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(Box::pin(futures_util::stream::iter(
+                script.into_iter().map(Ok::<_, ProviderError>),
+            )))
+        }
+    }
+
+    /// A tool that records how many times it ran and returns a fixed string.
+    struct RecordingTool {
+        name: String,
+        ran: Arc<AtomicUsize>,
+        output: String,
+    }
+    #[async_trait]
+    impl Tool for RecordingTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "records that it ran"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolCtx,
+        ) -> Result<String, ToolError> {
+            self.ran.fetch_add(1, Ordering::SeqCst);
+            Ok(self.output.clone())
+        }
+    }
+
+    fn test_ctx() -> ToolCtx {
+        ToolCtx {
+            workdir: std::env::temp_dir(),
+            shell: "sh".into(),
+            default_timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn tool_call_events(id: &str, name: &str, args: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some(id.into()),
+                name: Some(name.into()),
+                arguments: args.into(),
+            },
+            StreamEvent::Finish(FinishReason::ToolCalls),
+        ]
+    }
+
+    #[test]
+    fn turn_builder_folds_tool_call_fragments() {
+        let mut b = TurnBuilder::new();
+        b.push(&StreamEvent::Content("hi".into()));
+        b.push(&StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("c1".into()),
+            name: Some("shell".into()),
+            arguments: "{\"command\":".into(),
+        });
+        b.push(&StreamEvent::ToolCallDelta {
+            index: 0,
+            id: None,
+            name: None,
+            arguments: "\"ls\"}".into(),
+        });
+        b.push(&StreamEvent::Finish(FinishReason::ToolCalls));
+        let turn = b.build();
+        assert_eq!(turn.content, "hi");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "c1");
+        assert_eq!(turn.tool_calls[0].function.name, "shell");
+        assert_eq!(turn.tool_calls[0].function.arguments, r#"{"command":"ls"}"#);
+        assert_eq!(turn.finish, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
+    async fn loop_returns_on_plain_text() {
+        let provider = FakeProvider::new(vec![vec![
+            StreamEvent::Content("the answer".into()),
+            StreamEvent::Finish(FinishReason::Stop),
+        ]]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("q")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.final_text, "the answer");
+        assert_eq!(outcome.stop, StopReason::Done);
+        assert_eq!(outcome.steps, 0);
+    }
+
+    #[tokio::test]
+    async fn loop_executes_tool_then_finishes() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "files: a b".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"ls"}"#),
+            vec![
+                StreamEvent::Content("done".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("list files")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.final_text, "done");
+        assert_eq!(outcome.steps, 1);
+        // user, assistant(tool_calls), tool(result), assistant(done)
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].content.as_deref(), Some("files: a b"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[tokio::test]
+    async fn denied_tool_does_not_execute() {
+        struct DenyShell;
+        impl Authorizer for DenyShell {
+            fn authorize(&self, call: &Invocation) -> Decision {
+                if call.tool == "shell" {
+                    Decision::deny("out of scope")
+                } else {
+                    Decision::allow()
+                }
+            }
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "should not run".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"rm -rf /"}"#),
+            vec![
+                StreamEvent::Content("ok, pivoting".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(DenyShell), test_ctx());
+        let mut messages = vec![Message::user("do the thing")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.final_text, "ok, pivoting");
+        let tool_msg = messages[2].content.as_deref().unwrap();
+        assert!(tool_msg.contains("[blocked by policy]"), "was: {tool_msg}");
+        assert!(tool_msg.contains("out of scope"), "was: {tool_msg}");
+    }
+
+    #[tokio::test]
+    async fn step_budget_forces_wrap_up() {
+        // Step 0 calls a tool; at steps==1 the budget forces a text-only turn,
+        // so the wrap-up (2nd) provider call supplies the final answer.
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"ls"}"#),
+            vec![
+                StreamEvent::Content("final".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "out".into(),
+        }));
+        let agent =
+            Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_max_steps(1);
+        let mut messages = vec![Message::user("loop")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::MaxSteps);
+        assert_eq!(outcome.final_text, "final");
+        // Exactly one tool step ran before the budget cut in.
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+}

@@ -1,15 +1,19 @@
-//! berserker — evildojo autonomous bug-bounty harness.
+//! berserker — evildojo autonomous bug-bounty harness (CLI entry point).
 //!
-//! Phase 1: a provider abstraction with SSE streaming, named provider profiles,
-//! retry/backoff, and a multi-turn REPL. Content streams to stdout; reasoning
-//! and diagnostics go to stderr so the answer channel stays clean.
+//! Phase 1 gave us a streaming provider layer, provider profiles, and a REPL.
+//! Phase 2 adds the agent loop: `berserker run "<task>"` lets the model call
+//! tools (starting with `shell`) and act, every call passing the structural
+//! authorization chokepoint. Content streams to stdout; reasoning, tool
+//! activity, and diagnostics go to stderr so the answer channel stays clean.
+//!
+//! The harness itself lives in the `berserker` library crate (`src/lib.rs`);
+//! this binary is a thin shell that wires config → provider → command.
 
 mod cli;
-mod config;
-mod pricing;
-mod provider;
 
 use std::io::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -17,9 +21,17 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
+use berserker::agent::{Agent, EventSink, StopReason};
+use berserker::authorize::AllowAll;
+use berserker::config::{self, Config, Overrides};
+use berserker::pricing;
+use berserker::provider::{
+    FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
+};
+use berserker::tools::shell::ShellTool;
+use berserker::tools::{ToolCtx, ToolRegistry};
+
 use crate::cli::{Cli, Commands};
-use crate::config::{Config, Overrides};
-use crate::provider::{Message, OpenAiCompatible, Provider, StreamEvent, Usage};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -46,6 +58,7 @@ async fn main() -> Result<()> {
             report_usage(&cfg, outcome.usage);
         }
         Commands::Repl => run_repl(&provider, &cfg).await?,
+        Commands::Run { task } => run_agent(provider, &cfg, task).await?,
     }
 
     Ok(())
@@ -75,10 +88,11 @@ struct TurnOutcome {
 }
 
 /// Stream one completion to stdout (answer) / stderr (reasoning), cancellable
-/// with Ctrl-C. Returns the accumulated content + usage.
+/// with Ctrl-C. Returns the accumulated content + usage. Used by `chat`/`repl`,
+/// which advertise no tools.
 async fn stream_turn(provider: &OpenAiCompatible, messages: &[Message]) -> Result<TurnOutcome> {
     let mut stream = provider
-        .chat_stream(messages)
+        .chat_stream(messages, &[], ToolChoice::Auto)
         .await
         .context("starting completion stream")?;
 
@@ -112,6 +126,13 @@ async fn stream_turn(provider: &OpenAiCompatible, messages: &[Message]) -> Resul
                     let _ = out.flush();
                 }
                 Some(Ok(StreamEvent::Usage(u))) => usage = Some(u),
+                Some(Ok(StreamEvent::Finish(reason))) => {
+                    if reason == FinishReason::Length {
+                        tracing::warn!("response truncated (finish=length)");
+                    }
+                }
+                // No tools are advertised on this path; ignore any stray call.
+                Some(Ok(StreamEvent::ToolCallDelta { .. })) => {}
                 Some(Err(e)) => {
                     let _ = writeln!(out);
                     return Err(anyhow::Error::new(e)).context("while streaming completion");
@@ -195,4 +216,95 @@ async fn run_repl(provider: &OpenAiCompatible, cfg: &Config) -> Result<()> {
         report_usage(cfg, outcome.usage);
     }
     Ok(())
+}
+
+/// Run one agentic task: the model may call tools to accomplish it.
+async fn run_agent(provider: OpenAiCompatible, cfg: &Config, task: String) -> Result<()> {
+    tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(ShellTool));
+
+    let ctx = ToolCtx {
+        workdir: std::env::current_dir().context("resolving the working directory")?,
+        shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
+        default_timeout: Duration::from_secs(120),
+    };
+    let agent = Agent::new(provider, registry, Box::new(AllowAll), ctx);
+
+    let mut messages = vec![Message::user(task)];
+    let mut sink = TtySink::default();
+    let outcome = agent.run(&mut messages, &mut sink).await?;
+    sink.finish();
+
+    if outcome.stop == StopReason::MaxSteps {
+        eprintln!(
+            "[stopped] reached the tool-step budget after {} steps",
+            outcome.steps
+        );
+    }
+    report_usage(cfg, Some(outcome.usage));
+    Ok(())
+}
+
+/// Terminal sink for the agent loop: answer → stdout, everything else → stderr.
+#[derive(Default)]
+struct TtySink {
+    in_reasoning: bool,
+    wrote_answer: bool,
+}
+
+impl TtySink {
+    fn end_reasoning(&mut self) {
+        if self.in_reasoning {
+            eprintln!();
+            self.in_reasoning = false;
+        }
+    }
+    fn finish(&mut self) {
+        self.end_reasoning();
+        if self.wrote_answer {
+            println!();
+        }
+    }
+}
+
+impl EventSink for TtySink {
+    fn on_reasoning(&mut self, text: &str) {
+        if !self.in_reasoning {
+            eprint!("[thinking] ");
+            self.in_reasoning = true;
+        }
+        eprint!("{text}");
+        let _ = std::io::stderr().flush();
+    }
+    fn on_content(&mut self, text: &str) {
+        self.end_reasoning();
+        self.wrote_answer = true;
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
+    fn on_tool_call(&mut self, name: &str, args: &str) {
+        self.end_reasoning();
+        eprintln!("↳ {name} {}", one_line(args, 160));
+    }
+    fn on_tool_result(&mut self, name: &str, result: &str, ok: bool) {
+        let tag = if ok { "ok" } else { "error" };
+        eprintln!("  [{name}: {tag}] {}", one_line(result, 200));
+    }
+    fn on_blocked(&mut self, name: &str, reason: &str) {
+        eprintln!("  [{name}: blocked] {reason}");
+    }
+}
+
+/// Collapse whitespace and truncate, for a one-line activity preview. The full
+/// text still goes to the model; this is only what the operator sees scroll by.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let kept: String = flat.chars().take(max).collect();
+        format!("{kept}…")
+    } else {
+        flat
+    }
 }
