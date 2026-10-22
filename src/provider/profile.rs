@@ -44,7 +44,7 @@ impl Profile {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Profile::Deepseek => "deepseek-chat",
+            Profile::Deepseek => "deepseek-flash",
             Profile::Openrouter => "deepseek/deepseek-chat",
             Profile::Openai => "gpt-4o-mini",
             Profile::Local => "llama3",

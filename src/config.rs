@@ -138,7 +138,7 @@ mod tests {
         let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
         assert_eq!(cfg.profile, Profile::Deepseek);
         assert_eq!(cfg.base_url, "https://api.deepseek.com");
-        assert_eq!(cfg.model, "deepseek-chat");
+        assert_eq!(cfg.model, "deepseek-flash");
         assert!(cfg.api_key.is_none());
     }
 

@@ -27,6 +27,15 @@ not bolted on:
    cleanly distinguishing normal output from filtered output, so the operator
    can stream live hacking safely.
 
+**Design principle — low friction is the point.** Claude Code's cyber-blocks and
+Codex's/opencode's constant permission-asks are exactly what this project exists
+to avoid. berserker assumes **authorized use** (the operator asserts scope) and
+runs **without nagging**: ordinary local tool use (shell, file edits) is never
+gated by a prompt. The §4 gates are the *only* interruptions, and they are
+automatic and deterministic — in-scope work proceeds silently; the harness blocks
+(and pivots) only on out-of-scope / rate / missing self-ID, and hands off to the
+operator (PARK) only for irreversible outward actions.
+
 ## 2. Non-negotiable decisions (locked)
 
 | Decision | Choice | Why |
@@ -34,7 +43,7 @@ not bolted on:
 | Language | **Rust**, edition 2024, stable | Own the stack; single fast binary for a long-running autonomous process; matches the modern-agent mainstream. |
 | Foundation | **From scratch** | No Agent SDK, no wrapping any CLI/subscription (TOS). We build the loop, tools, context, sessions ourselves — that is the point. |
 | Provider model | **Provider-agnostic**, targeting the **OpenAI-compatible chat-completions contract** | One client + a `Provider` trait reaches DeepSeek, OpenRouter, OpenAI, and local servers. |
-| Default provider | **DeepSeek** (`deepseek-chat`), OpenRouter as the easy second | Cost. Claude/Codex API tokens are too expensive for daily/expected usage. |
+| Default provider | **DeepSeek** (`deepseek-flash` = V4.1 Flash), OpenRouter as the easy second | Cost. Claude/Codex API tokens are too expensive for daily/expected usage. |
 | Model identity | Always configurable; **never hardcode a model name** | Providers rotate aliases; DeepSeek has off-peak + context-cache pricing. |
 | Purpose | **Authorized** bug-bounty / security research only | See §4. The harness enforces the operator's engagement rules. |
 
@@ -48,7 +57,7 @@ earned it (target split noted in parentheses).
 |---|---|---|
 | **provider** | Talk to the model API: OpenAI-compatible client, SSE streaming, `tool_calls`, `reasoning_content`, usage/cost accounting, retries. `Provider` trait for per-vendor quirks. | `bsk-provider` |
 | **agent** | The loop: messages → tool calls → execute → feed results → repeat → stop. Native-tool-call path **and** a prompted/parsed fallback. | `bsk-core` |
-| **tools** | `Tool` trait + JSON Schema, dispatch, a fail-closed `allow/ask/deny` permission chokepoint (one pre-execution hook); built-ins (exec/bash, read, write, edit, grep, http-fetch); a runner that shells out to the Python hunt-skills. | `bsk-tools` |
+| **tools** | `Tool` trait + JSON Schema, dispatch, a structural low-friction permission chokepoint (default-allow; fail-closed only on scope/rate/auth); built-ins (`shell` (zsh), read, write, edit, grep, http-fetch); a runner that shells out to the Python hunt-skills. | `bsk-tools` |
 | **safety** | The un-bypassable layer: engagement-rule gates in the request pipeline (scope · ~2 req/s · self-ID header · one-host · WAF-cooldown · no autonomous outward actions) — fail-closed, code-enforced; prompt-injection defense (target output is DATA, never instructions); code-owned prompt tails pinned by tests. | `bsk-guard` |
 | **context** | History store, token budgeting vs the model's window, compaction/summarization, persistent memory files. | `bsk-context` |
 | **session** | Persist + resume + checkpoint every step (a cyber-block mid-hunt must lose nothing). | `bsk-session` |
@@ -181,6 +190,10 @@ katana/shuriken spinner. Final palette and logo are the operator's call.
 - `docs/prior-art-artex.md` — deep study of ARTEX (Go autonomous-pentest
   platform) with a borrow/adapt/skip matrix; the basis of our safety-gate,
   stop-condition, and redaction design. AGPL-3.0 — ideas only, clean-room Rust.
+- `docs/prior-art-opencode.md` — study of opencode (MIT TS agent CLI): tool
+  system, permission model, the from-scratch agent loop, and prompt layering.
+  Basis of our structural permission chokepoint, `edit` algorithm, loop shape,
+  and non-removable safety tails.
 - Reference-only prior art (do not depend on): `../agent-bbs` (ratatui TUI, SSE,
   SQLite, the redaction design), `../skills/` (the Python hunt-skills this harness
   will drive), `your engagement workspace` (the operating doctrine this harness enforces).

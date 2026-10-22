@@ -47,6 +47,12 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// DeepSeek-specific: prompt tokens served from the context cache (cheap).
+    #[serde(default)]
+    pub prompt_cache_hit_tokens: u64,
+    /// DeepSeek-specific: prompt tokens not in cache (full price).
+    #[serde(default)]
+    pub prompt_cache_miss_tokens: u64,
 }
 
 /// A single item in a streamed completion.
