@@ -447,17 +447,32 @@ on today's CLI):** ✅ **DONE (uncommitted; 151 lib + 10 bin tests, `clippy -D` 
 > unmasked by design.
 
 **Slice 4b — sticky activation + dual channel + pseudonyms (runnable:
-`--redacted` output is consistent + one-way):**
-- [ ] `RedactionState`: **sticky one-way** — `--redacted` (or a runtime key) turns
-      it ON and it cannot be turned off until exit; fail-closed on uncertainty.
-- [ ] Dual channel: full-fidelity path (session store, model context) stays bare;
-      the presentation path masks. One chokepoint function every display/export
-      call routes through.
-- [ ] Optional entity-consistent pseudonyms (`HOST-1`, `IP-2`) so the stream stays
-      followable across a run; a **new program name seeds immediately** (no leak
-      before the first mask).
-- [ ] Tests: stickiness (no transition to off); no unredacted first frame; a new
-      seed masks on its first appearance; pseudonym assignment is stable + consistent.
+`--redacted` output is consistent + one-way):** ✅ **DONE (uncommitted; 157 lib +
+10 bin tests, `clippy -D` + `fmt` clean).**
+- [x] `RedactionState`: **sticky one-way** — `activate()` turns it ON and there is
+      deliberately *no* method to turn it off (pinned by `activation_is_sticky_one_way`).
+      `--redacted` seeds it on; the runtime-key activation path (TUI) rides the same
+      `activate()` in 4c/4d. Fail-closed by construction.
+- [x] Dual channel realized as `RedactionChannel` — the **one chokepoint** every
+      display sink routes through (`render()`): full-fidelity path (session store,
+      model context) bypasses it entirely; the presentation path always calls it
+      (a no-op when off). `TtySink`/`stream_turn` hold the channel, not an `Option`.
+- [x] Entity-consistent pseudonyms (`RedactStyle::Pseudonym`, `--redact-style
+      pseudonym`): typed detector passes + a per-run `Pseudonymizer` behind a mutex
+      give stable `HOST-1`/`IP-2`/`EMAIL-1`/… labels (IPv4+IPv6 pooled under `IP`;
+      hosts canonicalized across `:port`/`/path`). Default stays `mask` (equal-length).
+- [x] Detector tightening (from a live redacted run): the IPv6 `::` detector no
+      longer fires inside identifiers (`Error::Exec`, `std::collections`, `foo::bar`)
+      — it captures its non-hex-letter neighbors and validates the span via
+      `std::net::Ipv6Addr`; and the host detector spares code/config/doc filenames
+      (`main.rs`, `Cargo.toml`, `README.md`, …) via a tunable `CODE_EXTENSIONS`
+      denylist (in-scope programs are still masked by their seed / `--redact-words`).
+- [x] Tests: sticky state (no off transition) + channel stickiness; dual-channel
+      pass-through-vs-redact; pseudonym consistency + typing + content-leak check;
+      `--redact-style` parse + invalid-value error; IPv6-vs-code-path and
+      host-vs-code-file. (CLI redaction is active from process start, so "no
+      unredacted first frame" is satisfied by construction; the TUI golden-frame
+      assert lands in 4d.)
 
 **Slice 4c — ratatui/crossterm TUI shell (runnable: `berserker` renders the loop
 in a TUI, no redacted pane yet):**

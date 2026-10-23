@@ -1,24 +1,34 @@
-//! Fail-closed redaction for the stream-safe output surface (Phase 4, Slice 4a).
+//! Fail-closed redaction for the stream-safe output surface (Phase 4).
 //!
-//! Masks, with equal-length [`REDACT_GLYPH`], every match of the structural
-//! patterns (URL, email, JWT, known API-key shapes, high-entropy secrets,
-//! IPv4/IPv6, hostname), the **program-name seed** alternation (derived from the
-//! engagement scope), and an optional operator word list that tolerates
+//! Detects, in every string bound for a display/stream/export sink, the
+//! structural patterns (URL, email, JWT, known API-key shapes, high-entropy
+//! secrets, IPv4/IPv6, hostname), the **program-name seed** alternation (derived
+//! from the engagement scope), and an optional operator word list that tolerates
 //! case/leet/separator mangling.
 //!
 //! This is an **output** guard only. The model and the local session store
 //! always see full fidelity (see the Phase 4 invariant in `ROADMAP.md`);
 //! redaction runs at the display / stream / export boundary. Fail-closed: when a
-//! classifier is unsure it masks, and masks preserve char length so a token
-//! clipped at a pane edge can never leak — callers mask **before** any
-//! width-truncation.
+//! classifier is unsure it redacts.
 //!
-//! The structural detectors are a clean-room port of agent-bbs's proven
-//! `bbs-dashboard` redactor (URL/email/IPv4/IPv6/host + the seed alternation and
-//! the mangle-tolerant word list); the JWT, API-key, and high-entropy secret
-//! detectors are new here (agent-bbs has none).
+//! Two render styles (Slice 4b):
+//! - [`RedactStyle::Mask`] — equal-length [`REDACT_GLYPH`] runs; preserves column
+//!   widths, so a token clipped at a pane edge can never leak (callers redact
+//!   **before** any width-truncation). The conservative default.
+//! - [`RedactStyle::Pseudonym`] — entity-consistent labels (`HOST-1`, `IP-2`) so
+//!   a redacted stream stays *followable*; stable within a run.
+//!
+//! [`RedactionChannel`] is the single chokepoint every sink routes through; its
+//! [`RedactionState`] is **sticky one-way** — once activated it cannot be turned
+//! off until exit (pinned by a test). The structural detectors are a clean-room
+//! port of agent-bbs's proven `bbs-dashboard` redactor (URL/email/IPv4/IPv6/host,
+//! plus the seed alternation and the mangle-tolerant word list); the JWT and
+//! API-key and high-entropy secret detectors, the pseudonyms, and the sticky
+//! channel are all new here.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::{Captures, Regex};
 
@@ -54,14 +64,29 @@ const KEY_PATTERN: &str = r"(?x)
     )";
 // IPv4: four dotted 1–3 digit octets (broad; a 4-part version string masks too).
 const IPV4_PATTERN: &str = r"\b\d{1,3}(?:\.\d{1,3}){3}\b";
-// IPv6: the full 8-group form, OR any `::`-compressed form. Requiring `::` or 7
-// colons keeps an `HH:MM:SS` clock (2 colons, no `::`) from matching.
-const IPV6_PATTERN: &str = r"(?i)(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?";
+// IPv6: the full 8-group form, OR any `::`-compressed form, with its immediate
+// non-hex-letter neighbors captured (groups 1 and 3) so `Error::Exec`,
+// `std::collections`, `foo::bar` and the like — where the `::` abuts an ordinary
+// (non-hex) identifier letter — are rejected in the closure, which also validates
+// the candidate as a real address via `std::net::Ipv6Addr`. The neighbor class is
+// deliberately `[g-zG-Z_]` only: hex letters (a–f) and digits belong to the
+// address, so a maximal run never leaves one stranded as a neighbor.
+const IPV6_PATTERN: &str = r"([g-zG-Z_]?)((?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?::(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?)([g-zG-Z_]?)";
 // Hostname: one-or-more DNS labels then a 2+ letter TLD (so multi-label TLDs like
 // `.co.jp` fall out naturally), plus any attached `:port` and `/path`. Deliberately
-// broad — in a live-stream guard, over-redaction beats a leak.
+// broad — in a live-stream guard, over-redaction beats a leak — but the closure
+// spares tokens whose final label is a code/config/doc extension (`main.rs`,
+// `Cargo.toml`, `README.md`), which are chatter about the harness, not targets.
 const HOST_PATTERN: &str =
     r"(?i)\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/\S*)?";
+// Final labels that mark a filename, not a hostname, so the host pass leaves them
+// be. `rs`/`md` are also real ccTLDs — included deliberately (the operator asked
+// for readable code references); an in-scope program is still masked by its seed,
+// and `--redact-words` force-masks anything this spares. Tunable.
+const CODE_EXTENSIONS: &[&str] = &[
+    "rs", "toml", "lock", "json", "yaml", "yml", "md", "txt", "log", "cfg", "ini", "conf", "py",
+    "js", "ts", "go", "rb", "cpp", "hpp", "rlib", "rmeta",
+];
 // High-entropy candidate: a long run of secret-ish chars. Whether it is actually
 // masked is decided by [`looks_secret`] in the replacement closure.
 const SECRET_PATTERN: &str = r"[A-Za-z0-9+/_=-]{20,}";
@@ -76,9 +101,107 @@ fn fill(matched: &str) -> String {
     REDACT_GLYPH.repeat(matched.chars().count())
 }
 
-/// Replacement closure for the whole-match detectors.
-fn redact_fill(caps: &Captures) -> String {
-    fill(&caps[0])
+/// The kind of entity a detector pass matched — carried so the pseudonym style
+/// can label by type (`HOST-1`, `IP-2`, …).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Url,
+    Email,
+    Jwt,
+    Key,
+    Ipv4,
+    Ipv6,
+    Host,
+    Secret,
+    Program,
+}
+
+impl Kind {
+    /// Pseudonym label prefix. IPv4 and IPv6 share `IP` (one address space to a
+    /// viewer), so their counters must be pooled by this prefix, not by `Kind`.
+    fn prefix(self) -> &'static str {
+        match self {
+            Kind::Url => "URL",
+            Kind::Email => "EMAIL",
+            Kind::Jwt => "JWT",
+            Kind::Key => "KEY",
+            Kind::Ipv4 | Kind::Ipv6 => "IP",
+            Kind::Host => "HOST",
+            Kind::Secret => "SECRET",
+            Kind::Program => "NAME",
+        }
+    }
+}
+
+/// Whether a candidate parses as a real IPv6 address — the final gate on the
+/// `::`-compressed form, which is otherwise shape-permissive.
+fn is_ipv6(s: &str) -> bool {
+    s.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// Whether a host-pattern match is really a filename (its final label is a known
+/// code/config/doc extension), in which case the host pass leaves it unmasked.
+fn is_code_file(host_match: &str) -> bool {
+    // Trim any `:port` / `/path` to isolate the host, then take its last label.
+    let host = host_match.split(['/', ':']).next().unwrap_or(host_match);
+    match host.rsplit('.').next() {
+        Some(ext) => CODE_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)),
+        None => false,
+    }
+}
+
+/// How a detected span is rewritten. [`Redactor::apply`] walks the detector
+/// passes and asks the policy for each match's replacement, so the equal-length
+/// mask and the entity-consistent pseudonymizer share one detection engine.
+trait Replace {
+    fn replace(&mut self, kind: Kind, matched: &str) -> String;
+}
+
+/// Equal-length `*` masking — stateless, layout-preserving.
+struct MaskReplace;
+impl Replace for MaskReplace {
+    fn replace(&mut self, _kind: Kind, matched: &str) -> String {
+        fill(matched)
+    }
+}
+
+/// Entity-consistent pseudonyms (`HOST-1`, `IP-2`). Stable within a run: the same
+/// normalized entity always maps to the same label, and labels are numbered per
+/// prefix in first-seen order. State, so it lives behind the channel's mutex.
+#[derive(Default)]
+struct Pseudonymizer {
+    table: HashMap<(&'static str, String), String>,
+    counts: HashMap<&'static str, u32>,
+}
+
+impl Replace for Pseudonymizer {
+    fn replace(&mut self, kind: Kind, matched: &str) -> String {
+        let prefix = kind.prefix();
+        let key = (prefix, normalize_entity(kind, matched));
+        if let Some(label) = self.table.get(&key) {
+            return label.clone();
+        }
+        let n = self.counts.entry(prefix).or_insert(0);
+        *n += 1;
+        let label = format!("{prefix}-{n}");
+        self.table.insert(key, label.clone());
+        label
+    }
+}
+
+/// Canonicalize a matched entity so trivially-different spans collapse to one
+/// label: hosts drop any `:port`/`/path` (so `acme.com`, `acme.com:443`, and
+/// `acme.com/login` share `HOST-1`); everything else is lowercased + trimmed.
+fn normalize_entity(kind: Kind, matched: &str) -> String {
+    let s = matched.trim();
+    match kind {
+        Kind::Host => {
+            let s = s.split('/').next().unwrap_or(s);
+            let s = s.split(':').next().unwrap_or(s);
+            s.to_ascii_lowercase()
+        }
+        _ => s.to_ascii_lowercase(),
+    }
 }
 
 /// Shannon entropy in bits per character — low for repetitive or natural-language
@@ -121,42 +244,84 @@ fn looks_secret(tok: &str) -> bool {
     mixed && shannon_entropy(tok) >= SECRET_MIN_ENTROPY
 }
 
-/// Replacement closure for the entropy-gated secret pass: mask only when the
-/// candidate clears [`looks_secret`], otherwise leave it untouched.
-fn mask_secret(caps: &Captures) -> String {
-    let tok = &caps[0];
-    if looks_secret(tok) {
-        fill(tok)
-    } else {
-        tok.to_string()
-    }
-}
-
-/// Compiled matchers for redacted mode. The structural detectors are always
-/// present; `secret` is entropy-gated; `seeds` is the program-name alternation
-/// (absent until a program is in scope); `extra` is the operator word-list
-/// mangle alternation (absent unless a list was supplied). Applied in order, each
-/// replacing matches with equal-length [`REDACT_GLYPH`].
+/// Compiled matchers for redacted mode. The simple whole-match detectors
+/// (`passes`: URL, email, JWT, key, IPv4) carry their [`Kind`]; `ipv6` and `host`
+/// get validated closures (neighbor/identifier rejection, code-file sparing);
+/// `secret` is entropy-gated; `seeds` is the program-name alternation (absent
+/// until a program is in scope); `extra` is the operator word-list mangle
+/// alternation (absent unless a list was supplied). Applied in order, each handing
+/// matches to a [`Replace`] policy.
 pub struct Redactor {
-    structural: Vec<Regex>,
+    passes: Vec<(Kind, Regex)>,
+    ipv6: Regex,
+    host: Regex,
     secret: Regex,
     seeds: Option<Regex>,
     extra: Option<Regex>,
 }
 
 impl Redactor {
-    /// Mask every detected token in `s`, preserving the string's char length.
+    /// Mask every detected token in `s` with equal-length [`REDACT_GLYPH`],
+    /// preserving the string's char length.
     pub fn mask(&self, s: &str) -> String {
+        self.apply(s, &mut MaskReplace)
+    }
+
+    /// Walk the detector passes in order, rewriting each match through `rep`.
+    fn apply(&self, s: &str, rep: &mut dyn Replace) -> String {
         let mut out = s.to_string();
-        for re in &self.structural {
-            out = re.replace_all(&out, redact_fill).into_owned();
+        for (kind, re) in &self.passes {
+            let kind = *kind;
+            out = re
+                .replace_all(&out, |c: &Captures| rep.replace(kind, &c[0]))
+                .into_owned();
         }
-        out = self.secret.replace_all(&out, mask_secret).into_owned();
+        // IPv6: reject identifier context (captured neighbors) and non-addresses;
+        // preserve the neighbor chars, redact only the validated address.
+        out = self
+            .ipv6
+            .replace_all(&out, |c: &Captures| {
+                let before = &c[1];
+                let addr = &c[2];
+                let after = &c[3];
+                if before.is_empty() && after.is_empty() && is_ipv6(addr) {
+                    rep.replace(Kind::Ipv6, addr)
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned();
+        // Host: spare code/config/doc filenames (`main.rs`, `Cargo.toml`).
+        out = self
+            .host
+            .replace_all(&out, |c: &Captures| {
+                let m = &c[0];
+                if is_code_file(m) {
+                    m.to_string()
+                } else {
+                    rep.replace(Kind::Host, m)
+                }
+            })
+            .into_owned();
+        // Secret: entropy-gated long runs.
+        out = self
+            .secret
+            .replace_all(&out, |c: &Captures| {
+                let tok = &c[0];
+                if looks_secret(tok) {
+                    rep.replace(Kind::Secret, tok)
+                } else {
+                    tok.to_string()
+                }
+            })
+            .into_owned();
         for re in [self.seeds.as_ref(), self.extra.as_ref()]
             .into_iter()
             .flatten()
         {
-            out = re.replace_all(&out, redact_fill).into_owned();
+            out = re
+                .replace_all(&out, |c: &Captures| rep.replace(Kind::Program, &c[0]))
+                .into_owned();
         }
         out
     }
@@ -259,20 +424,25 @@ fn build_extra_regex(words: &[String]) -> Option<Regex> {
 /// Build a redactor from explicit program-name seeds and an operator word list.
 /// The structural detectors are always compiled; `seeds`/`extra` are optional.
 pub fn build(seeds: &BTreeSet<String>, extra_words: &[String]) -> Redactor {
-    let structural = [
-        URL_PATTERN,
-        EMAIL_PATTERN,
-        JWT_PATTERN,
-        KEY_PATTERN,
-        IPV4_PATTERN,
-        IPV6_PATTERN,
-        HOST_PATTERN,
+    let passes = [
+        (Kind::Url, URL_PATTERN),
+        (Kind::Email, EMAIL_PATTERN),
+        (Kind::Jwt, JWT_PATTERN),
+        (Kind::Key, KEY_PATTERN),
+        (Kind::Ipv4, IPV4_PATTERN),
     ]
     .iter()
-    .map(|p| Regex::new(p).expect("static structural pattern is valid"))
+    .map(|(k, p)| {
+        (
+            *k,
+            Regex::new(p).expect("static structural pattern is valid"),
+        )
+    })
     .collect();
     Redactor {
-        structural,
+        passes,
+        ipv6: Regex::new(IPV6_PATTERN).expect("static IPv6 pattern is valid"),
+        host: Regex::new(HOST_PATTERN).expect("static host pattern is valid"),
         secret: Regex::new(SECRET_PATTERN).expect("static secret pattern is valid"),
         seeds: build_seed_regex(seeds),
         extra: build_extra_regex(extra_words),
@@ -329,6 +499,101 @@ pub fn parse_wordlist(contents: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// How a redacted span is rewritten. Operator-selectable (`--redact-style`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RedactStyle {
+    /// Equal-length `*` runs. Conservative, layout-preserving. The default.
+    #[default]
+    Mask,
+    /// Entity-consistent labels (`HOST-1`, `IP-2`) so the stream stays followable.
+    Pseudonym,
+}
+
+impl RedactStyle {
+    /// Parse the `--redact-style` value; `None` if unrecognized.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mask" | "masked" => Some(Self::Mask),
+            "pseudonym" | "pseudonyms" | "alias" => Some(Self::Pseudonym),
+            _ => None,
+        }
+    }
+}
+
+/// **Sticky one-way** activation. Once [`activate`](Self::activate)d, redaction
+/// cannot be turned back off until the process exits — there is deliberately no
+/// method that clears it. This is a code-owned safety surface (see `CLAUDE.md`
+/// §4): a runtime key or a prompt-injected instruction can turn redaction *on*,
+/// never off. Pinned by `activation_is_sticky_one_way`.
+#[derive(Debug)]
+pub struct RedactionState {
+    on: AtomicBool,
+}
+
+impl RedactionState {
+    /// Start in the given state (`true` = already redacting, e.g. `--redacted`).
+    pub fn new(on: bool) -> Self {
+        Self {
+            on: AtomicBool::new(on),
+        }
+    }
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+    /// Turn redaction ON. Idempotent, and irreversible by design.
+    pub fn activate(&self) {
+        self.on.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The single chokepoint every display/stream/export sink routes through. Holds
+/// the sticky [`RedactionState`], the detector [`Redactor`], the render
+/// [`RedactStyle`], and (for pseudonyms) the per-run entity table behind a mutex
+/// so it can be shared across the async loop. [`render`](Self::render) masks only
+/// while redaction is on; otherwise it passes text through unchanged — that
+/// difference is the dual channel (full-fidelity local data vs the redacted
+/// presentation surface).
+pub struct RedactionChannel {
+    state: RedactionState,
+    redactor: Redactor,
+    style: RedactStyle,
+    pseudonyms: Mutex<Pseudonymizer>,
+}
+
+impl RedactionChannel {
+    /// Build a channel. `on` seeds the sticky state (`--redacted`).
+    pub fn new(redactor: Redactor, style: RedactStyle, on: bool) -> Self {
+        Self {
+            state: RedactionState::new(on),
+            redactor,
+            style,
+            pseudonyms: Mutex::new(Pseudonymizer::default()),
+        }
+    }
+    pub fn is_on(&self) -> bool {
+        self.state.is_on()
+    }
+    /// Activate redaction (sticky — never turns back off).
+    pub fn activate(&self) {
+        self.state.activate();
+    }
+    /// Render `s` for the presentation channel: redact when on, pass through when
+    /// off. Callers route **every** displayed/exported string through this and
+    /// redact **before** any width-truncation.
+    pub fn render(&self, s: &str) -> String {
+        if !self.state.is_on() {
+            return s.to_string();
+        }
+        match self.style {
+            RedactStyle::Mask => self.redactor.mask(s),
+            RedactStyle::Pseudonym => {
+                let mut p = self.pseudonyms.lock().expect("pseudonym mutex poisoned");
+                self.redactor.apply(s, &mut *p)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +668,44 @@ mod tests {
         assert_fully_masked(&r, "2001:db8::ff00:42:8329");
         assert_eq!(r.mask("17:26:26"), "17:26:26");
         assert_eq!(r.mask("at 09:05:59 done"), "at 09:05:59 done");
+    }
+
+    #[test]
+    fn ipv6_detector_ignores_code_paths() {
+        let r = redactor_for(&[]);
+        // Rust/C++ path separators `::` abut non-hex identifier letters → spared.
+        for src in [
+            "ToolError::Exec refused",
+            "use std::collections::HashMap;",
+            "call foo::bar() now",
+            "self::engagement::check",
+        ] {
+            assert_eq!(r.mask(src), src, "code path masked: {src:?}");
+        }
+        // Real addresses still mask.
+        assert_fully_masked(&r, "fe80::1");
+        assert_fully_masked(&r, "::1");
+        let s = "peer 2001:db8::1 up";
+        let m = r.mask(s);
+        assert!(!m.contains("2001"), "ipv6 leaked: {m}");
+        assert!(m.starts_with("peer ") && m.ends_with(" up"));
+    }
+
+    #[test]
+    fn host_detector_spares_code_file_extensions() {
+        let r = redactor_for(&[]);
+        for src in [
+            "edit main.rs now",
+            "see Cargo.toml and Cargo.lock",
+            "the README.md file",
+            "src/config.rs:126",
+            "load settings.json",
+        ] {
+            assert_eq!(r.mask(src), src, "code file masked: {src:?}");
+        }
+        // Real hostnames (non-code TLDs) still mask.
+        assert_fully_masked(&r, "api.acme.com");
+        assert_fully_masked(&r, "evil.net");
     }
 
     #[test]
@@ -594,5 +897,84 @@ mod tests {
         assert!(shannon_entropy("aaaaaaaa") < 0.5);
         assert!(shannon_entropy("abcdefgh") > 2.5);
         assert!(shannon_entropy("xK9mPq2wLz7bRt4v") > shannon_entropy("aaaabbbbccccdddd"));
+    }
+
+    // -- Slice 4b: sticky state, dual-channel, pseudonyms -------------------
+
+    #[test]
+    fn activation_is_sticky_one_way() {
+        // Off → activate → on, and it can never go back (no clearing method
+        // exists; this pins the sticky one-way invariant).
+        let s = RedactionState::new(false);
+        assert!(!s.is_on());
+        s.activate();
+        assert!(s.is_on());
+        s.activate(); // idempotent
+        assert!(s.is_on());
+        // A channel starting on cannot be turned off either.
+        let on = RedactionState::new(true);
+        assert!(on.is_on());
+    }
+
+    #[test]
+    fn channel_off_passes_through_on_masks() {
+        let off = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, false);
+        assert_eq!(off.render("https://acme.com"), "https://acme.com");
+        // Full-fidelity (off) vs redacted (on) is the dual channel.
+        let on = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, true);
+        assert_eq!(on.render("https://acme.com"), "****************");
+    }
+
+    #[test]
+    fn channel_activate_is_sticky() {
+        let c = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, false);
+        assert_eq!(c.render("acme.com"), "acme.com");
+        c.activate();
+        assert_eq!(c.render("acme.com"), "********");
+        // No way back: still redacting.
+        assert!(c.is_on());
+    }
+
+    #[test]
+    fn redact_style_parses_known_values() {
+        assert_eq!(RedactStyle::parse("mask"), Some(RedactStyle::Mask));
+        assert_eq!(
+            RedactStyle::parse("Pseudonym"),
+            Some(RedactStyle::Pseudonym)
+        );
+        assert_eq!(RedactStyle::parse("alias"), Some(RedactStyle::Pseudonym));
+        assert_eq!(RedactStyle::parse("nope"), None);
+        assert_eq!(RedactStyle::default(), RedactStyle::Mask);
+    }
+
+    #[test]
+    fn pseudonyms_are_entity_consistent_and_typed() {
+        let c = RedactionChannel::new(
+            build_for(&["*.acme.com".to_string()], &[]),
+            RedactStyle::Pseudonym,
+            true,
+        );
+        // Same host (ignoring port/path) → same label; a different host → a new one.
+        assert_eq!(c.render("GET acme.com/login"), "GET HOST-1");
+        assert_eq!(c.render("GET acme.com:443/logout"), "GET HOST-1");
+        assert_eq!(c.render("then other.org"), "then HOST-2");
+        // IPv4 + IPv6 share the IP space (one counter), numbered in first-seen order.
+        assert_eq!(c.render("10.0.0.1 and fe80::1"), "IP-1 and IP-2");
+        // The same IP again reuses its label.
+        assert_eq!(c.render("back to 10.0.0.1"), "back to IP-1");
+        // The bare program name is a NAME; prose around it survives.
+        assert_eq!(c.render("the acme dashboard"), "the NAME-1 dashboard");
+    }
+
+    #[test]
+    fn pseudonym_leaks_no_sensitive_content() {
+        let c = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Pseudonym, true);
+        let out = c.render("login user@acme.com via https://acme.com/auth");
+        assert!(!out.contains("acme"), "host/email leaked: {out}");
+        assert!(!out.contains("http"), "url leaked: {out}");
+        assert!(
+            out.contains("EMAIL-1") && out.contains("URL-1"),
+            "labels missing: {out}"
+        );
     }
 }

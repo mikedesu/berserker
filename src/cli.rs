@@ -56,10 +56,16 @@ pub struct Cli {
     pub remember: bool,
 
     /// Redact streamed output (URLs, hosts, IPs, emails, tokens, program names)
-    /// for safe livestreaming. Forces buffered output; the model + session store
-    /// keep full fidelity. (Sticky one-way activation lands in Slice 4b.)
+    /// for safe livestreaming. Sticky one-way: cannot be turned off until exit.
+    /// Forces buffered output; the model + session store keep full fidelity.
     #[arg(long, global = true)]
     pub redacted: bool,
+
+    /// How redacted spans are shown: `mask` (equal-length `*`, the default) or
+    /// `pseudonym` (entity-consistent labels like HOST-1, so the stream stays
+    /// followable).
+    #[arg(long = "redact-style", global = true, value_name = "STYLE")]
+    pub redact_style: Option<String>,
 
     /// Extra words/phrases to redact (one per line; `#` comments allowed), on top
     /// of the structural detectors and scope-derived program names.
