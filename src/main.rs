@@ -357,6 +357,13 @@ async fn run_agent(
             .context("marking session running")?;
         let recorder = SqliteRecorder::new(store.clone(), id.clone(), messages.len() as i64);
         agent = agent.with_recorder(Box::new(recorder));
+        // Resume an existing fold: send the saved digest + the raw tail after it,
+        // instead of replaying (and re-summarizing) the folded prefix.
+        if let Some(dg) = store.latest_digest(id).ok().flatten() {
+            let covers = (dg.covers_through + 1).max(0) as usize;
+            let wrapped = Message::user(berserker::prompt::wrap_digest(&dg.text));
+            agent = agent.with_fold(covers, wrapped);
+        }
     }
 
     let mut sink = TtySink::new(stream);
@@ -507,16 +514,34 @@ impl EventSink for TtySink {
         let body = format!("{name} blocked  {reason}");
         eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
-    fn on_context(&mut self, used: u64, ceiling: Option<u64>, window: u64) {
+    fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
         self.end_reasoning();
-        let (ceil, pct) = match ceiling {
-            Some(c) if c > 0 => (fmt_tokens(c), format!(" ({}%)", (used * 100 / c).min(999))),
-            _ => ("?".to_string(), String::new()),
+        // Percent is of the full window (0–100%); the fold marker shows where
+        // compaction kicks in (`threshold` = min(ceiling, compact_at)).
+        let fold = threshold
+            .map(|t| format!(" · fold ≥ {}", fmt_tokens(t)))
+            .unwrap_or_default();
+        let body = if window > 0 {
+            let pct = used
+                .saturating_mul(100)
+                .checked_div(window)
+                .unwrap_or(0)
+                .min(100);
+            format!(
+                "[context] {} / {} ({pct}%){fold}",
+                fmt_tokens(used),
+                fmt_tokens(window)
+            )
+        } else {
+            format!("[context] {} tok{fold}", fmt_tokens(used))
         };
+        eprintln!("{}", style::line(Role::Dim, &body, self.color));
+    }
+    fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
+        self.end_reasoning();
         let body = format!(
-            "[context] {}/{ceil} tok{pct} · window {}",
-            fmt_tokens(used),
-            fmt_tokens(window)
+            "[compacted] folded {folded} message(s) into a ~{}-token summary",
+            fmt_tokens(summary_tokens)
         );
         eprintln!("{}", style::line(Role::Dim, &body, self.color));
     }

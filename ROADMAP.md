@@ -246,20 +246,30 @@ others `0` (unset ⇒ ceiling only). Two steps.
       compact_at with an unknown window); `is_due` on the threshold; config
       precedence.
 
-**Slice 2b-ii — the fold (runnable: long runs compact, don't overflow):**
-- [ ] Tier-2 semantic fold: when due, summarize the settled prefix (older than
-      the newest `keep`≈15k tokens, kept verbatim) into a structured digest via
-      one LLM call (house template: objective / decisions / work-state /
-      next-move / files). Persist in `digests(session_id, covers_through, text,
-      tokens, created)`; **raw messages never dropped** — the assembler sends
-      `digest + messages[covers_through+1..]`.
-- [ ] Tier-1 mechanical trim fallback (summary unavailable / still too long): drop
-      oldest *sent* messages, never the stored transcript.
-- [ ] Loop + resume: assemble each request as system + newest digest + frontier;
-      compact when due; on a provider context-overflow error, compact and retry;
-      resume reconstructs the folded view. `migrate` adds the `digests` table.
-- [ ] Tests: fold keeps the frontier + folds the prefix; digest persists + is
-      reused on resume; raw survives; a too-long request falls back to trim.
+**Slice 2b-ii — the fold (runnable: long runs compact).**
+✅ **CORE DONE (uncommitted; 108 tests, `clippy -D` + `fmt` clean).** Live-found
+fixes folded in: `fold_split` splits at any non-`tool` boundary (user-only would
+never fire in an agentic run); the `[context]` line shows **% of the window** +
+a `fold ≥ <threshold>` marker (not a >100%-of-threshold percent); `keep` is
+capped by the threshold so a fold drops `used` under it; a re-fold uses a
+**consolidating** update instruction so the digest stays bounded.
+- [x] Tier-2 semantic fold: when due, summarize the settled prefix (older than the
+      newest `keep`=15k tokens, kept verbatim, split at a `user` boundary so a
+      tool result is never orphaned from its assistant call) into a structured
+      digest via one LLM call (`prompt::COMPACTION_INSTRUCTION`). Persist in
+      `digests(session_id, covers_through, text, tokens, created)`; **raw messages
+      never dropped** — the loop sends `system + digest + messages[covers..]` and
+      re-anchors the budget after folding.
+- [x] Loop + resume: compact when due before an attempt; resume reconstructs the
+      folded view from the stored digest (`Agent::with_fold`, loaded in
+      `run_agent`). `digests` table lives in `SCHEMA` (`IF NOT EXISTS`).
+- [x] Tests: fold sends `digest + tail`, not the raw prefix; digest persists keyed
+      by `covers_through` (latest wins ⇒ reused on resume); raw survives;
+      `fold_split` picks a `user` boundary.
+- [ ] **Deferred → Slice 2b-iii** (belt-and-suspenders; the normal path folds at
+      `compact_at` < ceiling, so it never overflows): tier-1 mechanical trim when a
+      summary is unavailable / still too long, and provider-overflow-triggered
+      compaction + retry. Today, if a fold fails the loop proceeds unfolded.
 
 **Slice 3 — Persistent memory files + prompt versioning:**
 - [ ] Persistent memory files (facts that survive sessions):

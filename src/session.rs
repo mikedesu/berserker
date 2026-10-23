@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS messages (
   PRIMARY KEY (session_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
+CREATE TABLE IF NOT EXISTS digests (
+  session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  covers_through INTEGER NOT NULL,
+  text           TEXT NOT NULL,
+  tokens         INTEGER NOT NULL DEFAULT 0,
+  created        TEXT NOT NULL,
+  PRIMARY KEY (session_id, covers_through)
+);
 ";
 
 /// Lifecycle of a persisted session. A session stays `Running` while in flight,
@@ -89,6 +97,16 @@ pub struct SessionMeta {
     pub created: String,
     pub updated: String,
     pub last_step: i64,
+}
+
+/// A compaction digest: a summary that stands in for raw messages `0..=covers_through`.
+/// The raw messages are never deleted; the digest only replaces them in what is
+/// *sent* to the model (and on resume).
+#[derive(Debug, Clone)]
+pub struct Digest {
+    pub covers_through: i64,
+    pub text: String,
+    pub tokens: i64,
 }
 
 /// The session store: a cheap, clonable handle to one SQLite database.
@@ -231,6 +249,41 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Record a compaction digest covering raw messages `0..=covers_through`.
+    /// Keyed by `covers_through`, so re-folding to the same point replaces it.
+    pub fn add_digest(
+        &self,
+        id: &str,
+        covers_through: i64,
+        text: &str,
+        tokens: i64,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT OR REPLACE INTO digests (session_id, covers_through, text, tokens, created)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, covers_through, text, tokens, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The newest digest for a session (the one covering the most messages).
+    pub fn latest_digest(&self, id: &str) -> rusqlite::Result<Option<Digest>> {
+        self.lock()
+            .query_row(
+                "SELECT covers_through, text, tokens FROM digests
+                 WHERE session_id = ?1 ORDER BY covers_through DESC LIMIT 1",
+                params![id],
+                |row| {
+                    Ok(Digest {
+                        covers_through: row.get(0)?,
+                        text: row.get(1)?,
+                        tokens: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+    }
 }
 
 fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
@@ -248,7 +301,8 @@ fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
 }
 
 /// Additive, idempotent migrations for databases created by an earlier version.
-/// Empty for now; Slice 2 will add `messages.tokens` + a `digests` table here.
+/// New tables (e.g. `digests`) go in `SCHEMA` with `IF NOT EXISTS` (run on every
+/// open); this seam is for future `ALTER TABLE ... ADD COLUMN` back-fills.
 fn migrate(_conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
@@ -272,6 +326,9 @@ fn now_rfc3339() -> String {
 pub trait Recorder: Send + Sync {
     fn on_message(&self, msg: &Message);
     fn on_checkpoint(&self, step: usize);
+    /// Called when the loop folds raw messages `0..=covers_through` into a digest.
+    /// Default no-op (non-persisting sessions keep nothing).
+    fn on_digest(&self, _covers_through: i64, _text: &str, _tokens: i64) {}
 }
 
 /// The default recorder: persists nothing. Used by chat/one-shot runs and tests.
@@ -313,6 +370,14 @@ impl Recorder for SqliteRecorder {
     fn on_checkpoint(&self, step: usize) {
         if let Err(e) = self.store.set_last_step(&self.session_id, step as i64) {
             tracing::error!(session = %self.session_id, step, error = %e, "failed to checkpoint");
+        }
+    }
+    fn on_digest(&self, covers_through: i64, text: &str, tokens: i64) {
+        if let Err(e) = self
+            .store
+            .add_digest(&self.session_id, covers_through, text, tokens)
+        {
+            tracing::error!(session = %self.session_id, covers_through, error = %e, "failed to persist digest");
         }
     }
 }
@@ -444,5 +509,22 @@ mod tests {
             assert_eq!(SessionStatus::parse(s.as_str()), s);
         }
         assert_eq!(SessionStatus::parse("garbage"), SessionStatus::Running);
+    }
+
+    #[test]
+    fn digests_round_trip_and_latest_wins() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        assert!(store.latest_digest("s1").unwrap().is_none());
+        store.add_digest("s1", 5, "summary A", 120).unwrap();
+        store.add_digest("s1", 12, "summary B", 200).unwrap();
+        let d = store.latest_digest("s1").unwrap().unwrap();
+        assert_eq!(d.covers_through, 12);
+        assert_eq!(d.text, "summary B");
+        assert_eq!(d.tokens, 200);
+        // Re-folding to the same point replaces rather than duplicating.
+        store.add_digest("s1", 12, "summary B2", 210).unwrap();
+        let d = store.latest_digest("s1").unwrap().unwrap();
+        assert_eq!(d.text, "summary B2");
     }
 }

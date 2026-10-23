@@ -71,6 +71,32 @@ pub fn estimate_used(system_tokens: u64, anchor: Option<Usage>, tail: &[Message]
     }
 }
 
+/// Choose where to fold the transcript: the **oldest** boundary strictly after
+/// `covers` whose verbatim tail (`messages[boundary..]`) still fits `keep` tokens
+/// — i.e. keep as close to `keep` tokens of the newest conversation verbatim as
+/// possible, fold everything older. If no tail fits (the final turn alone exceeds
+/// `keep`), the newest boundary (keep only that turn). `None` when there is no
+/// boundary after `covers`, so nothing can be folded safely.
+///
+/// A boundary may sit anywhere **except immediately before a `tool` result**: a
+/// tool result must stay with the assistant tool-call it answers, and forbidding
+/// a split there also guarantees the folded prefix never ends on an unanswered
+/// tool-call (which the API would reject). This splits an agentic transcript —
+/// one user task, then many assistant/tool turns — not just at user messages.
+pub fn fold_split(messages: &[Message], covers: usize, keep: u64) -> Option<usize> {
+    let boundaries: Vec<usize> = (covers + 1..messages.len())
+        .filter(|&i| messages[i].role != "tool")
+        .collect();
+    let newest = *boundaries.last()?;
+    for b in boundaries {
+        let tail: u64 = messages[b..].iter().map(estimate_message).sum();
+        if tail <= keep {
+            return Some(b);
+        }
+    }
+    Some(newest)
+}
+
 /// A token budget derived from a model's context window and an optional operator
 /// fold threshold.
 #[derive(Debug, Clone, Copy)]
@@ -201,6 +227,25 @@ mod tests {
         assert!(b.is_due(200_000));
         // Unknown window never compacts, however large the estimate.
         assert!(!Budget::new(0).is_due(10_000_000));
+    }
+
+    #[test]
+    fn fold_split_splits_anywhere_but_before_a_tool_result() {
+        // user, assistant, tool, assistant — index 2 (tool) is never a boundary.
+        let m = vec![
+            Message::user("the task"),
+            Message::assistant("calling a tool"),
+            Message::tool("c1", "tool output"),
+            Message::assistant("final answer"),
+        ];
+        // Large keep: oldest safe boundary is the assistant at 1 (not 0, not 2).
+        assert_eq!(fold_split(&m, 0, 10_000), Some(1));
+        // Tiny keep: nothing fits → newest safe boundary (3); 2 is a tool result.
+        assert_eq!(fold_split(&m, 0, 1), Some(3));
+        // From covers=1 the only boundary is 3 (2 is a tool result).
+        assert_eq!(fold_split(&m, 1, 10_000), Some(3));
+        // Nothing after the last message → cannot fold.
+        assert_eq!(fold_split(&m, 3, 10_000), None);
     }
 
     #[test]

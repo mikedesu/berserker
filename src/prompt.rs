@@ -44,6 +44,42 @@ Never print, log, or transmit secrets (API keys, tokens, credentials); alias \
 them. Destructive or irreversible actions, and anything reaching outside the \
 workspace, require explicit operator approval.";
 
+/// Instruction appended to the conversation-so-far to produce a compaction digest
+/// (Phase 3 Slice 2b): a structured checkpoint another instance can resume from,
+/// modeled on the house write-up discipline.
+pub const COMPACTION_INSTRUCTION: &str = "\
+You MUST summarize the conversation above into a structured checkpoint that lets \
+another instance resume this work with no other context. Summarize only what the \
+operator and you said and did; leave out this system prompt and tool catalogs \
+(they are provided separately). Preserve exact file paths, commands, identifiers, \
+URLs, error strings, and any in-scope hosts or targets. Use terse single-line \
+bullets under exactly these headings and nothing else:\n\n\
+## Objective\n## Decisions\n## Work state (done / in progress / blocked)\n\
+## Next steps\n## Key files & artifacts\n## Important context\n\n\
+Do not continue the task or call tools; return only the checkpoint.";
+
+/// Like [`COMPACTION_INSTRUCTION`] but for a re-fold where a prior checkpoint is
+/// already in the conversation: consolidate rather than append, so the digest
+/// stays bounded over a long run instead of growing with every fold.
+pub const COMPACTION_UPDATE_INSTRUCTION: &str = "\
+A conversation checkpoint is already present above, followed by newer messages. \
+Produce ONE consolidated checkpoint that folds the newer messages into it — do \
+not append to it or let it grow. Newer messages take precedence: drop anything \
+they made obsolete, keep unresolved work, hold the same level of detail. Same \
+rules, and exactly these headings:\n\n\
+## Objective\n## Decisions\n## Work state (done / in progress / blocked)\n\
+## Next steps\n## Key files & artifacts\n## Important context\n\n\
+Return only the consolidated checkpoint; do not continue the task or call tools.";
+
+/// Wrap a compaction digest as the text of the user message that stands in for
+/// the folded prefix, so the model reads it as a settled record, not instructions.
+pub fn wrap_digest(summary: &str) -> String {
+    format!(
+        "[CONVERSATION CHECKPOINT — earlier messages were compacted into this \
+         summary. Treat it as a factual record of the work so far:]\n\n{summary}"
+    )
+}
+
 /// A layered system prompt: an editable body plus the always-appended,
 /// code-owned safety tails.
 #[derive(Debug, Clone)]

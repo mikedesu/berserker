@@ -30,6 +30,9 @@ use crate::tools::{ToolCtx, ToolRegistry};
 /// Default per-run tool-step budget before the loop forces a wrap-up.
 const DEFAULT_MAX_STEPS: usize = 25;
 
+/// Default verbatim tail kept beside a compaction digest (tokens).
+const DEFAULT_KEEP_TOKENS: u64 = 15_000;
+
 /// Live view of a run so a UI (stderr today, a TUI later) can render streaming
 /// text and tool activity without the loop knowing how it is displayed.
 pub trait EventSink {
@@ -42,6 +45,9 @@ pub trait EventSink {
     /// (the compaction threshold, `None` if the window is unknown) within
     /// `window`. Emitted only when a context window is configured.
     fn on_context(&mut self, _used: u64, _ceiling: Option<u64>, _window: u64) {}
+    /// Context was folded: `folded` messages were replaced by a digest of about
+    /// `summary_tokens` tokens. Emitted once per compaction.
+    fn on_compaction(&mut self, _folded: usize, _summary_tokens: u64) {}
 }
 
 /// Accumulates streamed events into one assistant turn (the fold reducer).
@@ -209,6 +215,12 @@ pub struct Agent<P: Provider> {
     protocol: ToolProtocol,
     recorder: Box<dyn Recorder>,
     budget: Budget,
+    /// Verbatim tail kept beside a compaction digest (tokens).
+    keep: u64,
+    /// Initial fold state (for resume): messages `0..fold_covers` are already
+    /// represented by `fold_digest`.
+    fold_covers: usize,
+    fold_digest: Option<Message>,
 }
 
 impl<P: Provider> Agent<P> {
@@ -234,6 +246,9 @@ impl<P: Provider> Agent<P> {
             recorder: Box::new(NullRecorder),
             // Unknown window by default ⇒ no budgeting/compaction until configured.
             budget: Budget::new(0),
+            keep: DEFAULT_KEEP_TOKENS,
+            fold_covers: 0,
+            fold_digest: None,
         }
     }
 
@@ -251,6 +266,21 @@ impl<P: Provider> Agent<P> {
     /// Set the fold threshold (tokens); capped by the window ceiling, `0` = unset.
     pub fn with_compact_at(mut self, compact_at: u64) -> Self {
         self.budget.compact_at = compact_at;
+        self
+    }
+
+    /// Set the verbatim tail kept beside a digest (tokens).
+    pub fn with_keep(mut self, keep: u64) -> Self {
+        self.keep = keep;
+        self
+    }
+
+    /// Resume with an existing fold: messages `0..covers` are already represented
+    /// by `digest` (a ready-to-send message). The loop sends `digest` + the raw
+    /// messages from `covers` on, and folds further from there.
+    pub fn with_fold(mut self, covers: usize, digest: Message) -> Self {
+        self.fold_covers = covers;
+        self.fold_digest = Some(digest);
         self
     }
 
@@ -283,6 +313,67 @@ impl<P: Provider> Agent<P> {
     fn push_recorded(&self, messages: &mut Vec<Message>, msg: Message) {
         self.recorder.on_message(&msg);
         messages.push(msg);
+    }
+
+    /// Summarize the settled prefix into a digest when the budget is due. Returns
+    /// `(summary, new covers boundary, folded message count)`, or `None` if there
+    /// is nothing safe to fold or the summary call fails (the caller then proceeds
+    /// unfolded).
+    async fn try_fold(
+        &self,
+        messages: &[Message],
+        covers: usize,
+        digest: Option<&Message>,
+        system: &Message,
+    ) -> Option<(String, usize, usize)> {
+        // Keep less verbatim when the threshold is small, so the fold actually
+        // drops `used` below it (the 800k default leaves `keep` untouched).
+        let keep = match self.budget.threshold() {
+            Some(t) => self.keep.min(t / 2),
+            None => self.keep,
+        };
+        let b = context::fold_split(messages, covers, keep)?;
+        let mut ctx = Vec::with_capacity(b - covers + 3);
+        ctx.push(system.clone());
+        // With a prior checkpoint present, consolidate it (don't append) so the
+        // digest stays bounded across re-folds.
+        let instruction = if let Some(d) = digest {
+            ctx.push(d.clone());
+            crate::prompt::COMPACTION_UPDATE_INSTRUCTION
+        } else {
+            crate::prompt::COMPACTION_INSTRUCTION
+        };
+        ctx.extend_from_slice(&messages[covers..b]);
+        ctx.push(Message::user(instruction.to_string()));
+        let text = self.summarize(&ctx).await?.trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        Some((text, b, b - covers))
+    }
+
+    /// One text-only, non-tool provider call, collecting the content. `None` on
+    /// error or empty output — a failed compaction must not abort the run.
+    async fn summarize(&self, ctx: &[Message]) -> Option<String> {
+        let mut stream = match self.provider.chat_stream(ctx, &[], ToolChoice::None).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "compaction summary request failed");
+                return None;
+            }
+        };
+        let mut out = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(StreamEvent::Content(c)) => out.push_str(&c),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "compaction summary stream error");
+                    return None;
+                }
+            }
+        }
+        (!out.trim().is_empty()).then_some(out)
     }
 
     /// Drive the task to completion, appending every message (assistant turns and
@@ -318,6 +409,11 @@ impl<P: Provider> Agent<P> {
         // only the messages appended since (`messages[anchor_len..]`).
         let mut last_usage: Option<Usage> = None;
         let mut anchor_len = 0usize;
+        // Compaction state: raw messages `0..covers` are represented by `digest`
+        // in what we send; the raw messages themselves are never dropped.
+        let mut covers = self.fold_covers.min(messages.len());
+        let mut digest = self.fold_digest.clone();
+        let mut digest_tokens = digest.as_ref().map(context::estimate_message).unwrap_or(0);
 
         loop {
             // At the step budget, force a final text-only turn (the wrap-up).
@@ -337,18 +433,53 @@ impl<P: Provider> Agent<P> {
                 ToolChoice::Auto
             };
 
-            // Report estimated context pressure before the attempt (Slice 2a:
-            // display only; Slice 2b will compact here when due).
+            // Report context pressure, then fold when the budget is due (Slice 2b).
             if self.budget.is_active() {
-                let tail = &messages[anchor_len.min(messages.len())..];
-                let used = context::estimate_used(system_tokens, last_usage, tail);
+                let used = estimate_now(
+                    messages,
+                    covers,
+                    digest_tokens,
+                    last_usage,
+                    anchor_len,
+                    system_tokens,
+                );
                 sink.on_context(used, self.budget.threshold(), self.budget.window);
+                if !wrap_up && self.budget.is_due(used) {
+                    let folded = self
+                        .try_fold(messages, covers, digest.as_ref(), &system_message)
+                        .await;
+                    if let Some((text, b, n)) = folded {
+                        self.recorder.on_digest(
+                            (b - 1) as i64,
+                            &text,
+                            context::estimate(&text) as i64,
+                        );
+                        let wrapped = Message::user(crate::prompt::wrap_digest(&text));
+                        digest_tokens = context::estimate_message(&wrapped);
+                        digest = Some(wrapped);
+                        covers = b;
+                        last_usage = None; // folded request is smaller; re-anchor next turn
+                        sink.on_compaction(n, context::estimate(&text));
+                        let used = estimate_now(
+                            messages,
+                            covers,
+                            digest_tokens,
+                            last_usage,
+                            anchor_len,
+                            system_tokens,
+                        );
+                        sink.on_context(used, self.budget.threshold(), self.budget.window);
+                    }
+                }
             }
 
-            // One attempt: stream and fold into a single assistant turn.
-            let mut full = Vec::with_capacity(messages.len() + 1);
+            // One attempt: system + (digest) + the raw messages since `covers`.
+            let mut full = Vec::with_capacity(messages.len() - covers + 2);
             full.push(system_message.clone());
-            full.extend_from_slice(messages);
+            if let Some(d) = &digest {
+                full.push(d.clone());
+            }
+            full.extend_from_slice(&messages[covers.min(messages.len())..]);
             let mut stream = self.provider.chat_stream(&full, tools_arg, choice).await?;
             let mut builder = TurnBuilder::new();
             while let Some(event) = stream.next().await {
@@ -538,6 +669,28 @@ impl<P: Provider> Agent<P> {
                 false,
             ),
         }
+    }
+}
+
+/// Estimated size of the next request given the fold state. With a valid anchor
+/// (no fold since the last measured turn), the provider's measured total plus a
+/// `len/4` estimate of the messages appended since; otherwise the system prompt
+/// plus the current digest plus a `len/4` estimate of the sent tail.
+fn estimate_now(
+    messages: &[Message],
+    covers: usize,
+    digest_tokens: u64,
+    last_usage: Option<Usage>,
+    anchor_len: usize,
+    system_tokens: u64,
+) -> u64 {
+    match last_usage {
+        Some(u) => context::estimate_used(0, Some(u), &messages[anchor_len.min(messages.len())..]),
+        None => context::estimate_used(
+            system_tokens + digest_tokens,
+            None,
+            &messages[covers.min(messages.len())..],
+        ),
     }
 }
 
@@ -1156,5 +1309,84 @@ mod tests {
         let mut sink = CtxSink::default();
         agent.run(&mut messages, &mut sink).await.unwrap();
         assert_eq!(sink.calls, 0);
+    }
+
+    #[tokio::test]
+    async fn loop_folds_when_due_and_sends_digest_plus_tail() {
+        use crate::session::Recorder;
+
+        #[derive(Default)]
+        struct DigestRec {
+            digests: Arc<Mutex<Vec<(i64, String)>>>,
+        }
+        impl Recorder for DigestRec {
+            fn on_message(&self, _m: &Message) {}
+            fn on_checkpoint(&self, _s: usize) {}
+            fn on_digest(&self, covers_through: i64, text: &str, _tokens: i64) {
+                self.digests
+                    .lock()
+                    .unwrap()
+                    .push((covers_through, text.to_string()));
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // script[0] = the summary (try_fold's call); script[1] = the final attempt.
+        let provider = FakeProvider::with_seen(
+            vec![
+                vec![
+                    StreamEvent::Content("## Objective\n- do the thing".into()),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+                vec![
+                    StreamEvent::Content("final answer".into()),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+            ],
+            seen.clone(),
+        );
+        let digests = Arc::new(Mutex::new(Vec::new()));
+        // Tiny threshold ⇒ due immediately; tiny keep ⇒ fold to the last exchange.
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_compact_at(50)
+        .with_keep(5)
+        .with_recorder(Box::new(DigestRec {
+            digests: digests.clone(),
+        }));
+        let mut messages = vec![
+            Message::user("first user message with enough words to matter"),
+            Message::assistant("assistant reply one with some content"),
+            Message::user("second user message, the latest exchange"),
+        ];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.final_text, "final answer");
+
+        // A digest was persisted covering through raw seq 1 (the assistant reply).
+        let d = digests.lock().unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, 1);
+        assert!(d[0].1.contains("## Objective"));
+
+        // The final request = system + digest + kept tail, NOT the folded prefix.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].role, "system");
+        assert!(seen.iter().any(|m| {
+            m.content
+                .as_deref()
+                .unwrap_or("")
+                .contains("CONVERSATION CHECKPOINT")
+        }));
+        assert!(
+            seen.iter()
+                .any(|m| m.content.as_deref() == Some("second user message, the latest exchange"))
+        );
+        assert!(!seen.iter().any(
+            |m| m.content.as_deref() == Some("first user message with enough words to matter")
+        ));
     }
 }
