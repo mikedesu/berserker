@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS digests (
   created        TEXT NOT NULL,
   PRIMARY KEY (session_id, covers_through)
 );
+CREATE TABLE IF NOT EXISTS prompt_versions (
+  version INTEGER PRIMARY KEY AUTOINCREMENT,
+  body    TEXT NOT NULL,
+  note    TEXT,
+  created TEXT NOT NULL
+);
 ";
 
 /// Lifecycle of a persisted session. A session stays `Running` while in flight,
@@ -107,6 +113,17 @@ pub struct Digest {
     pub covers_through: i64,
     pub text: String,
     pub tokens: i64,
+}
+
+/// One saved revision of the editable system-prompt body (`BERSERKER.md`).
+/// Append-only history: `revert` records a new version rather than deleting, so
+/// nothing is ever lost (the gap both Codex and Goose have).
+#[derive(Debug, Clone)]
+pub struct PromptVersion {
+    pub version: i64,
+    pub body: String,
+    pub note: Option<String>,
+    pub created: String,
 }
 
 /// The session store: a cheap, clonable handle to one SQLite database.
@@ -284,6 +301,69 @@ impl Store {
             )
             .optional()
     }
+
+    /// Record a new prompt-body version, unless it is identical to the latest
+    /// one (dedup). Returns the new version number, or `None` if unchanged.
+    pub fn snapshot_body(&self, body: &str, note: Option<&str>) -> rusqlite::Result<Option<i64>> {
+        let conn = self.lock();
+        let latest: Option<String> = conn
+            .query_row(
+                "SELECT body FROM prompt_versions ORDER BY version DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if latest.as_deref() == Some(body) {
+            return Ok(None);
+        }
+        conn.execute(
+            "INSERT INTO prompt_versions (body, note, created) VALUES (?1, ?2, ?3)",
+            params![body, note, now_rfc3339()],
+        )?;
+        Ok(Some(conn.last_insert_rowid()))
+    }
+
+    /// All prompt-body versions, oldest first.
+    pub fn list_prompt_versions(&self) -> rusqlite::Result<Vec<PromptVersion>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT version, body, note, created FROM prompt_versions ORDER BY version ASC",
+        )?;
+        let rows = stmt.query_map([], prompt_version_from_row)?;
+        rows.collect()
+    }
+
+    /// One prompt-body version by number, if it exists.
+    pub fn get_prompt_version(&self, version: i64) -> rusqlite::Result<Option<PromptVersion>> {
+        self.lock()
+            .query_row(
+                "SELECT version, body, note, created FROM prompt_versions WHERE version = ?1",
+                params![version],
+                prompt_version_from_row,
+            )
+            .optional()
+    }
+
+    /// The newest prompt-body version, if any.
+    pub fn latest_prompt_version(&self) -> rusqlite::Result<Option<PromptVersion>> {
+        self.lock()
+            .query_row(
+                "SELECT version, body, note, created FROM prompt_versions
+                 ORDER BY version DESC LIMIT 1",
+                [],
+                prompt_version_from_row,
+            )
+            .optional()
+    }
+}
+
+fn prompt_version_from_row(row: &rusqlite::Row) -> rusqlite::Result<PromptVersion> {
+    Ok(PromptVersion {
+        version: row.get(0)?,
+        body: row.get(1)?,
+        note: row.get(2)?,
+        created: row.get(3)?,
+    })
 }
 
 fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
@@ -526,5 +606,40 @@ mod tests {
         store.add_digest("s1", 12, "summary B2", 210).unwrap();
         let d = store.latest_digest("s1").unwrap().unwrap();
         assert_eq!(d.text, "summary B2");
+    }
+
+    #[test]
+    fn prompt_versions_snapshot_dedup_and_history() {
+        let store = Store::open_memory().unwrap();
+        assert!(store.latest_prompt_version().unwrap().is_none());
+
+        // First snapshot = v1.
+        assert_eq!(store.snapshot_body("body one", None).unwrap(), Some(1));
+        // Unchanged body does not create a new version.
+        assert_eq!(store.snapshot_body("body one", None).unwrap(), None);
+        // A changed body = v2, with a note.
+        assert_eq!(
+            store.snapshot_body("body two", Some("edit")).unwrap(),
+            Some(2)
+        );
+
+        let latest = store.latest_prompt_version().unwrap().unwrap();
+        assert_eq!(latest.version, 2);
+        assert_eq!(latest.body, "body two");
+        assert_eq!(latest.note.as_deref(), Some("edit"));
+
+        // History is ordered and append-only; a "revert" is just a new version.
+        store
+            .snapshot_body("body one", Some("revert to v1"))
+            .unwrap();
+        let all = store.list_prompt_versions().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].version, 1);
+        assert_eq!(all[2].body, "body one");
+        assert_eq!(
+            store.get_prompt_version(1).unwrap().unwrap().body,
+            "body one"
+        );
+        assert!(store.get_prompt_version(99).unwrap().is_none());
     }
 }

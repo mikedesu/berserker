@@ -283,7 +283,7 @@ capped by the threshold so a fold drops `used` under it; a re-fold uses a
       the last turn; overflow detection; the loop retries after an overflow error.
 
 **Phase 3 Slice 2 (context: token budgeting + two-tier compaction) is COMPLETE.**
-Next: **Slice 3 — persistent memory files + prompt versioning.**
+**Slice 3 (memory files + prompt versioning) is COMPLETE — Phase 3 done.**
 
 **Slice 3 — Persistent memory files + prompt versioning.** Design validated
 against **Codex** (`codex-rs/`) and **Goose** (`crates/`) — both Rust agent
@@ -340,17 +340,29 @@ fact, next run sees it):** ✅ **DONE (uncommitted; 128 lib + 8 bin tests,
       stays in-dir; empty fact rejected.
 
 **Slice 3c — prompt versioning in SQLite (runnable: edit `BERSERKER.md` →
-snapshot; revert restores):**
-- [ ] `session.rs`: `prompt_versions(version INTEGER PK AUTOINCREMENT, body, note,
+snapshot; revert restores):** ✅ **DONE (uncommitted; 131 lib + 8 bin tests,
+`clippy -D` + `fmt` clean, live-smoke-tested offline).** Git-like model
+(operator-confirmed 2026-10-23): `BERSERKER.md` is the *working copy*, SQLite
+versions are *committed snapshots*; a `save` verb was added for explicit capture.
+- [x] `session.rs`: `prompt_versions(version INTEGER PK AUTOINCREMENT, body, note,
       created)` in `SCHEMA` (`IF NOT EXISTS`, like `digests`); `snapshot_body(body,
-      note)` (no-op if unchanged from latest), `list_prompt_versions`,
-      `get_prompt_version`.
-- [ ] CLI `prompt` subcommand: `log`, `show [v]`, `diff [a] [b]` (hand-rolled line
-      diff, no new dep), `revert <v>` (writes the old body back to `BERSERKER.md` +
-      snapshots), `path`. Snapshot captured when a session runs or on a `prompt`
-      command (throwaway `run` stays DB-free — it only reads the file).
-- [ ] Tests: first snapshot = v1; a changed body = v2; `revert 1` = v3 with v1's
-      body; `log` ordering; `diff` marks added/removed lines.
+      note)` (dedups — no-op if identical to the latest), `list_prompt_versions`
+      (oldest first), `get_prompt_version`, `latest_prompt_version`. Append-only:
+      `revert` records a new version, never deletes (the gap Codex + Goose both have).
+- [x] CLI `prompt` subcommand: `log` (marks the current version + flags an unsaved
+      working copy), `show [v]` (default: current body), `diff [a] [b]` (default:
+      latest version vs working copy; hand-rolled LCS line diff in `prompt.rs`, no
+      new dep), `save [note]`, `revert <v>` (writes the body back to `BERSERKER.md`
+      + records it), `path`. No provider/key needed. A **persisted run** also
+      snapshots the body in effect (dedup, non-fatal) so versions correlate with
+      sessions; read commands never snapshot, so `diff` still shows working edits.
+- [x] Tests: snapshot/dedup/history + get/list/latest ordering (`session.rs`);
+      `prompt_diff` context/added/removed/changed markers (`prompt.rs`).
+
+**Phase 3 (Context & session management) is COMPLETE** — Slice 1 (sessions/resume
++ checkpoint), Slice 2 (context budgeting + two-tier compaction), Slice 3
+(`BERSERKER.md` body + `memory/*.md` layer + opt-in `remember` tool + SQLite
+prompt versioning). 131 lib + 8 bin tests; `clippy -D warnings` + `fmt` clean.
 
 **Deferred (noted by the prior-art studies; not Slice 3):** project-local
 `./BERSERKER.md` hierarchy (root→cwd, as both tools do), `@import` includes

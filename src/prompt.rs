@@ -90,6 +90,51 @@ pub fn wrap_digest(summary: &str) -> String {
     )
 }
 
+/// A line-oriented diff of two prompt-body versions, for `berserker prompt diff`.
+/// Context lines are prefixed with a space, removals with `-`, additions with
+/// `+` (unified-diff flavor). A small hand-rolled LCS — bodies are short, so no
+/// diff dependency is warranted.
+pub fn prompt_diff(a: &str, b: &str) -> String {
+    let al: Vec<&str> = a.lines().collect();
+    let bl: Vec<&str> = b.lines().collect();
+    let (n, m) = (al.len(), bl.len());
+
+    // dp[i][j] = LCS length of al[i..] and bl[j..].
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if al[i] == bl[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if al[i] == bl[j] {
+            out.push_str(&format!(" {}\n", al[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push_str(&format!("-{}\n", al[i]));
+            i += 1;
+        } else {
+            out.push_str(&format!("+{}\n", bl[j]));
+            j += 1;
+        }
+    }
+    for line in &al[i..] {
+        out.push_str(&format!("-{line}\n"));
+    }
+    for line in &bl[j..] {
+        out.push_str(&format!("+{line}\n"));
+    }
+    out
+}
+
 /// A layered system prompt: an editable body, an optional persistent-memory
 /// layer, and the always-appended, code-owned safety tails.
 #[derive(Debug, Clone)]
@@ -318,5 +363,30 @@ mod tests {
     #[test]
     fn parse_returns_none_for_plain_text() {
         assert!(parse_prompted_call("Here is my final answer, no tools needed.").is_none());
+    }
+
+    #[test]
+    fn diff_of_identical_bodies_is_all_context() {
+        let d = prompt_diff("a\nb\nc", "a\nb\nc");
+        assert_eq!(d, " a\n b\n c\n");
+        assert!(!d.lines().any(|l| l.starts_with('+') || l.starts_with('-')));
+    }
+
+    #[test]
+    fn diff_marks_changed_added_and_removed_lines() {
+        // middle line changed
+        let d = prompt_diff("keep\nold\ntail", "keep\nnew\ntail");
+        assert!(d.contains("-old"));
+        assert!(d.contains("+new"));
+        assert!(d.contains(" keep"));
+        assert!(d.contains(" tail"));
+        // pure addition
+        let add = prompt_diff("a", "a\nb");
+        assert!(add.contains(" a"));
+        assert!(add.contains("+b"));
+        // pure removal
+        let rm = prompt_diff("a\nb", "a");
+        assert!(rm.contains(" a"));
+        assert!(rm.contains("-b"));
     }
 }

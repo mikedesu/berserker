@@ -91,4 +91,25 @@ pub enum Commands {
     },
     /// List persisted sessions (most recently updated first).
     Sessions,
+    /// Inspect and manage system-prompt (BERSERKER.md body) versions.
+    Prompt {
+        #[command(subcommand)]
+        action: PromptCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PromptCmd {
+    /// List saved prompt-body versions (oldest first).
+    Log,
+    /// Print a version's body, or the current BERSERKER.md body if omitted.
+    Show { version: Option<i64> },
+    /// Diff two versions, or the latest saved version vs the current body.
+    Diff { a: Option<i64>, b: Option<i64> },
+    /// Save the current BERSERKER.md body as a new version (no-op if unchanged).
+    Save { note: Option<String> },
+    /// Restore an earlier version's body to BERSERKER.md (records it as a new version).
+    Revert { version: i64 },
+    /// Print the path to the BERSERKER.md body file.
+    Path,
 }

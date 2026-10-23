@@ -42,7 +42,7 @@ use berserker::tools::shell::ShellTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
 use uuid::Uuid;
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{Cli, Commands, PromptCmd};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Sessions => print_sessions(&open_store()?)?,
+        Commands::Prompt { action } => run_prompt(action)?,
     }
 
     Ok(())
@@ -382,6 +383,13 @@ async fn run_agent(
             .context("marking session running")?;
         let recorder = SqliteRecorder::new(store.clone(), id.clone(), messages.len() as i64);
         agent = agent.with_recorder(Box::new(recorder));
+        // Capture the prompt body in effect for this run into version history
+        // (dedups; non-fatal), so versions correlate with the sessions that used
+        // them. Read commands never auto-snapshot, so `prompt diff` still shows
+        // working-copy edits.
+        if let Err(e) = store.snapshot_body(&effective_body(), None) {
+            tracing::warn!(error = %e, "failed to snapshot prompt body");
+        }
         // Resume an existing fold: send the saved digest + the raw tail after it,
         // instead of replaying (and re-summarizing) the folded prefix.
         if let Some(dg) = store.latest_digest(id).ok().flatten() {
@@ -503,6 +511,132 @@ struct DisplayOpts {
     quiet: bool,
     no_thinking: bool,
     no_tools: bool,
+}
+
+/// The current editable body: the raw `BERSERKER.md` contents if present and
+/// non-empty, otherwise the built-in default. Raw — versioning tracks the source
+/// file, while the per-run prompt uses the sanitized/capped load in
+/// [`load_prompt_layers`].
+fn effective_body() -> String {
+    memory::body_path()
+        .and_then(|p| std::fs::read(&p).ok())
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| berserker::prompt::DEFAULT_BODY.to_string())
+}
+
+/// `berserker prompt …` — inspect and manage versions of the editable prompt
+/// body. Needs no provider/key (local SQLite + the BERSERKER.md file only).
+fn run_prompt(action: PromptCmd) -> Result<()> {
+    let store = open_store()?;
+    let current = effective_body();
+
+    match action {
+        PromptCmd::Log => {
+            let versions = store
+                .list_prompt_versions()
+                .context("listing prompt versions")?;
+            if versions.is_empty() {
+                let has_file = memory::body_path().map(|p| p.exists()).unwrap_or(false);
+                let src = if has_file {
+                    "BERSERKER.md"
+                } else {
+                    "the built-in default"
+                };
+                eprintln!("no saved prompt versions yet (current body: {src})");
+                eprintln!("save one with: berserker prompt save");
+                return Ok(());
+            }
+            let latest = versions.last().map(|v| v.version).unwrap_or(0);
+            for v in &versions {
+                let marker = if v.version == latest { "*" } else { " " };
+                let note = v
+                    .note
+                    .as_deref()
+                    .map(|n| format!("  ({n})"))
+                    .unwrap_or_default();
+                println!(
+                    "{marker} v{:<3} {}  {}{note}",
+                    v.version,
+                    v.created,
+                    one_line(&v.body, 56)
+                );
+            }
+            if versions.last().is_some_and(|v| v.body != current) {
+                eprintln!(
+                    "\nworking copy (BERSERKER.md) has unsaved changes vs v{latest} — `berserker prompt diff` to view, `prompt save` to keep"
+                );
+            }
+        }
+        PromptCmd::Show { version } => {
+            let body = match version {
+                Some(v) => version_body(&store, v)?,
+                None => current,
+            };
+            print!("{body}");
+            if !body.ends_with('\n') {
+                println!();
+            }
+        }
+        PromptCmd::Diff { a, b } => {
+            let (left, right) = match (a, b) {
+                (None, None) => {
+                    let base = store
+                        .latest_prompt_version()
+                        .context("loading latest version")?
+                        .map(|v| v.body)
+                        .unwrap_or_else(|| berserker::prompt::DEFAULT_BODY.to_string());
+                    (base, current)
+                }
+                (Some(a), None) => (version_body(&store, a)?, current),
+                (Some(a), Some(b)) => (version_body(&store, a)?, version_body(&store, b)?),
+                (None, Some(b)) => (current, version_body(&store, b)?),
+            };
+            if left == right {
+                eprintln!("(no differences)");
+            } else {
+                print!("{}", berserker::prompt::prompt_diff(&left, &right));
+            }
+        }
+        PromptCmd::Save { note } => match store
+            .snapshot_body(&current, note.as_deref())
+            .context("saving prompt version")?
+        {
+            Some(v) => eprintln!("[prompt] saved v{v}"),
+            None => eprintln!("[prompt] no change since the latest version"),
+        },
+        PromptCmd::Revert { version } => {
+            let body = version_body(&store, version)?;
+            let path = memory::body_path()
+                .ok_or_else(|| anyhow::anyhow!("no config directory for BERSERKER.md"))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            std::fs::write(&path, &body).with_context(|| format!("writing {}", path.display()))?;
+            store
+                .snapshot_body(&body, Some(&format!("revert to v{version}")))
+                .context("recording revert")?;
+            eprintln!(
+                "[prompt] reverted BERSERKER.md to v{version} ({})",
+                path.display()
+            );
+        }
+        PromptCmd::Path => match memory::body_path() {
+            Some(p) => println!("{}", p.display()),
+            None => eprintln!("no config directory available"),
+        },
+    }
+    Ok(())
+}
+
+/// Load a specific prompt version's body, or a helpful error if it is absent.
+fn version_body(store: &Store, version: i64) -> Result<String> {
+    store
+        .get_prompt_version(version)
+        .context("loading prompt version")?
+        .map(|v| v.body)
+        .ok_or_else(|| anyhow::anyhow!("no prompt version v{version} (see: berserker prompt log)"))
 }
 
 /// Terminal sink for the agent loop. stdout carries only the model's final
