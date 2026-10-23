@@ -240,8 +240,14 @@ program and banks a draft finding without crossing a doctrine line.
 
 **Goal:** it looks and feels like evildojo, and installs clean.
 
+> **Seed already landed** (`src/style.rs`): role-based, **glyph-first** colored
+> CLI activity (ok/error/blocked/approval/thinking), accessible by design (glyph
+> + word primary, color redundant — operator is red/green colorblind). This
+> phase makes it **data-driven**: swap the hardcoded palette for `theme.toml`
+> (add a colorblind-friendly palette) and extend the same `Role` set to the TUI.
+
 - [ ] Theme system: `~/.config/berserker/theme.toml` → ratatui `Style`s; evildojo
-      default palette; ASCII banner; `redacted_glyph`.
+      default palette + a colorblind-friendly palette; ASCII banner; `redacted_glyph`.
 - [ ] Startup banner, themed prompt glyph, katana/shuriken spinner, optional
       (toggleable) cursed-blade / dojo-flavored status lines.
 - [ ] `make install` (→ `~/.local/bin/berserker`, + `bsk` symlink), release build, `--help`, README.
