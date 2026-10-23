@@ -26,6 +26,7 @@ use tracing_subscriber::EnvFilter;
 use berserker::agent::{Agent, EventSink, StopReason, ToolProtocol};
 use berserker::authorize::{Approver, EngagementPolicy};
 use berserker::config::{self, Config, Overrides};
+use berserker::memory;
 use berserker::pricing;
 use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
@@ -63,6 +64,12 @@ async fn main() -> Result<()> {
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
+    let display = DisplayOpts {
+        stream,
+        quiet: cli.quiet,
+        no_thinking: cli.no_thinking,
+        no_tools: cli.no_tools,
+    };
 
     match cli.command {
         Commands::Chat { prompt } => {
@@ -94,7 +101,7 @@ async fn main() -> Result<()> {
                 provider,
                 &cfg,
                 vec![Message::user(task)],
-                stream,
+                display,
                 cli.prompted,
                 persist,
             )
@@ -125,7 +132,7 @@ async fn main() -> Result<()> {
                 provider,
                 &cfg,
                 messages,
-                stream,
+                display,
                 cli.prompted,
                 Some((store, id, persisted)),
             )
@@ -309,7 +316,7 @@ async fn run_agent(
     provider: OpenAiCompatible,
     cfg: &Config,
     mut messages: Vec<Message>,
-    stream: bool,
+    display: DisplayOpts,
     prompted: bool,
     persist: Option<(Store, String, usize)>,
 ) -> Result<()> {
@@ -344,6 +351,11 @@ async fn run_agent(
         agent = agent.with_protocol(ToolProtocol::Prompted);
     }
 
+    // Editable body (BERSERKER.md) + persistent memory (memory/*.md), read fresh
+    // each run and injected between the body and the code-owned safety tails.
+    let (body, mem) = load_prompt_layers();
+    agent = agent.with_system(berserker::prompt::SystemPrompt::new(body).with_memory(mem));
+
     // Persist the seed transcript (anything not already stored) and attach the
     // recorder, so every message the loop appends lands in the session DB.
     if let Some((store, id, persisted)) = &persist {
@@ -366,7 +378,7 @@ async fn run_agent(
         }
     }
 
-    let mut sink = TtySink::new(stream);
+    let mut sink = TtySink::new(display);
     let outcome = agent.run(&mut messages, &mut sink).await?;
     sink.finish();
 
@@ -394,6 +406,38 @@ async fn run_agent(
     }
     report_usage(cfg, Some(outcome.usage));
     Ok(())
+}
+
+/// Load the editable system-prompt body and the persistent-memory layer from
+/// disk (fresh each run). Falls back to the built-in default body; a load error
+/// or truncation is a warning, never fatal.
+fn load_prompt_layers() -> (String, Option<String>) {
+    let body = memory::body_path()
+        .and_then(|p| warn_layer("BERSERKER.md", memory::load_body(&p)))
+        .map(|l| l.text)
+        .unwrap_or_else(|| berserker::prompt::DEFAULT_BODY.to_string());
+    let mem = memory::memory_dir()
+        .and_then(|d| warn_layer("memory", memory::load_memory(&d)))
+        .map(|l| l.text);
+    (body, mem)
+}
+
+/// Surface a truncation warning / load error for a prompt layer, mapping it to
+/// the loaded value (or `None`).
+fn warn_layer(label: &str, r: std::io::Result<Option<memory::Loaded>>) -> Option<memory::Loaded> {
+    match r {
+        Ok(Some(loaded)) => {
+            if loaded.truncated {
+                eprintln!("[{label}] truncated to fit the prompt byte budget");
+            }
+            Some(loaded)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(layer = label, error = %e, "failed to load prompt layer");
+            None
+        }
+    }
 }
 
 /// Open (creating the parent dir if needed) the session database.
@@ -437,35 +481,84 @@ fn print_sessions(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Terminal sink for the agent loop: the answer → stdout (buffered iff
-/// `--no-stream`); reasoning and tool activity → stderr, always live.
+/// What to show while a task runs: streaming vs buffered, and which parts of the
+/// stderr activity log are visible. `quiet` hides the whole log (answer only);
+/// `no_thinking`/`no_tools` hide those channels individually. They compose.
+#[derive(Debug, Clone, Copy)]
+struct DisplayOpts {
+    stream: bool,
+    quiet: bool,
+    no_thinking: bool,
+    no_tools: bool,
+}
+
+/// Terminal sink for the agent loop. stdout carries only the model's final
+/// answer (raw, no marker — streamed live, or buffered with `--no-stream`); stderr
+/// carries the activity log (reasoning, tool calls/results, context). Reasoning is
+/// wrapped in explicit `[thinking]` / `[/thinking]` tags, so the answer that
+/// follows — outside those tags — is unmistakable without decorating it. With
+/// `--no-stream` there is no live model-token streaming: each thinking block is
+/// emitted whole (not token by token) and the answer is buffered to the end.
+///
+/// Visibility is gated per channel: `--quiet` shows only the answer;
+/// `--no-thinking` and `--no-tools` hide those channels. The answer is never
+/// hidden — it is the deliverable.
 struct TtySink {
+    /// Streaming only: inside an open `[thinking]` block (tokens printing live).
     in_reasoning: bool,
     wrote_answer: bool,
     stream: bool,
+    quiet: bool,
+    show_thinking: bool,
+    show_tools: bool,
     color: bool,
     answer: String,
+    /// `--no-stream` only: the current thinking block, buffered then emitted whole.
+    reasoning: String,
 }
 
 impl TtySink {
-    fn new(stream: bool) -> Self {
+    fn new(d: DisplayOpts) -> Self {
         TtySink {
             in_reasoning: false,
             wrote_answer: false,
-            stream,
+            stream: d.stream,
+            quiet: d.quiet,
+            show_thinking: !d.quiet && !d.no_thinking,
+            show_tools: !d.quiet && !d.no_tools,
             color: stderr_color(),
             answer: String::new(),
+            reasoning: String::new(),
         }
     }
+    fn open_tag(&self) -> String {
+        style::paint(Role::Dim, "[thinking]", self.color)
+    }
+    fn close_tag(&self) -> String {
+        style::paint(Role::Dim, "[/thinking]", self.color)
+    }
+    /// Close the current thinking block (if any) before non-thinking output, so
+    /// `[/thinking]` always precedes the answer / a tool line / a context line.
     fn end_reasoning(&mut self) {
-        if self.in_reasoning {
-            eprintln!();
-            self.in_reasoning = false;
+        if self.stream {
+            if self.in_reasoning {
+                eprintln!("\n{}", self.close_tag());
+                self.in_reasoning = false;
+            }
+        } else if !self.reasoning.is_empty() {
+            // No-stream: emit the buffered block as one `[thinking] … [/thinking]`.
+            eprintln!(
+                "{}\n{}\n{}",
+                self.open_tag(),
+                self.reasoning.trim_end(),
+                self.close_tag()
+            );
+            self.reasoning.clear();
         }
     }
     fn finish(&mut self) {
         self.end_reasoning();
-        if !self.stream {
+        if !self.stream && !self.answer.is_empty() {
             print!("{}", self.answer); // buffered: emit the whole answer at once
         }
         if self.wrote_answer {
@@ -477,12 +570,20 @@ impl TtySink {
 
 impl EventSink for TtySink {
     fn on_reasoning(&mut self, text: &str) {
-        if !self.in_reasoning {
-            eprint!("{} ", style::paint(Role::Dim, "· [thinking]", self.color));
-            self.in_reasoning = true;
+        if !self.show_thinking {
+            return;
         }
-        eprint!("{text}");
-        let _ = std::io::stderr().flush();
+        if self.stream {
+            if !self.in_reasoning {
+                eprintln!("{}", self.open_tag());
+                self.in_reasoning = true;
+            }
+            eprint!("{text}");
+            let _ = std::io::stderr().flush();
+        } else {
+            // No-stream: buffer; emitted whole by `end_reasoning` when the block ends.
+            self.reasoning.push_str(text);
+        }
     }
     fn on_content(&mut self, text: &str) {
         self.end_reasoning();
@@ -496,26 +597,44 @@ impl EventSink for TtySink {
     }
     fn on_tool_call(&mut self, name: &str, args: &str) {
         self.end_reasoning();
-        let body = format!("{name} {}", one_line(args, 160));
+        if !self.show_tools {
+            return;
+        }
+        let body = format!("{name} {}", one_line(args, 100));
         eprintln!("{}", style::line(Role::ToolCall, &body, self.color));
     }
     fn on_tool_result(&mut self, name: &str, result: &str, ok: bool) {
+        if !self.show_tools {
+            return;
+        }
+        // Keep the activity log scannable: summarize a large/multi-line result
+        // (size · lines) instead of splatting it; show short output inline. A
+        // failure shows its (bounded) text — the operator needs to see why.
         let (role, body) = if ok {
-            (Role::Ok, format!("{name}  {}", one_line(result, 200)))
+            (Role::Ok, format!("{name}  {}", summarize_result(result)))
         } else {
             (
                 Role::Error,
-                format!("{name} failed  {}", one_line(result, 200)),
+                format!("{name} failed  {}", one_line(result.trim(), 200)),
             )
         };
         eprintln!("{}", style::line(role, &body, self.color));
     }
     fn on_blocked(&mut self, name: &str, reason: &str) {
+        self.end_reasoning();
+        // A gate block is a safety signal, shown unless fully quiet (not tied to
+        // --no-tools, which only hides routine tool chatter).
+        if self.quiet {
+            return;
+        }
         let body = format!("{name} blocked  {reason}");
         eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
     fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
         self.end_reasoning();
+        if self.quiet {
+            return;
+        }
         // Percent is of the full window (0–100%); the fold marker shows where
         // compaction kicks in (`threshold` = min(ceiling, compact_at)).
         let fold = threshold
@@ -539,6 +658,9 @@ impl EventSink for TtySink {
     }
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.end_reasoning();
+        if self.quiet {
+            return;
+        }
         let body = format!(
             "[compacted] folded {folded} message(s) into a ~{}-token summary",
             fmt_tokens(summary_tokens)
@@ -547,6 +669,9 @@ impl EventSink for TtySink {
     }
     fn on_trim(&mut self, dropped: usize) {
         self.end_reasoning();
+        if self.quiet {
+            return;
+        }
         // Lossy last resort — surface it more prominently than a fold.
         let body = format!("[trimmed] dropped {dropped} oldest message(s) to fit the window");
         eprintln!("{}", style::line(Role::Error, &body, self.color));
@@ -567,6 +692,34 @@ fn one_line(text: &str, max: usize) -> String {
         format!("{kept}…")
     } else {
         flat
+    }
+}
+
+/// A scannable one-line summary of a tool result for the activity log. Short,
+/// single-line output is shown inline; anything larger collapses to `size · N
+/// lines` so many tool calls don't flood the console. The full result still goes
+/// to the model — this is only what the operator sees scroll by.
+fn summarize_result(result: &str) -> String {
+    let trimmed = result.trim();
+    if trimmed.is_empty() {
+        return "(no output)".to_string();
+    }
+    let lines = trimmed.lines().count();
+    if lines <= 1 && trimmed.len() <= 120 {
+        one_line(trimmed, 120)
+    } else {
+        format!("({} · {lines} lines)", fmt_bytes(trimmed.len()))
+    }
+}
+
+/// Human-readable byte count: `512`→"512 B", `2048`→"2.0 KB", `3145728`→"3.0 MB".
+fn fmt_bytes(n: usize) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -601,5 +754,75 @@ impl Approver for StdinApprover {
         .await
         .unwrap_or_default();
         matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_short_single_line_is_inline() {
+        assert_eq!(summarize_result("a.rs b.rs c.rs"), "a.rs b.rs c.rs");
+    }
+
+    #[test]
+    fn summarize_empty_is_labelled() {
+        assert_eq!(summarize_result("   \n  "), "(no output)");
+    }
+
+    #[test]
+    fn summarize_multiline_collapses_to_size_and_lines() {
+        let out = "line1\nline2\nline3\nline4";
+        let s = summarize_result(out);
+        assert!(s.starts_with('('), "{s}");
+        assert!(s.contains("4 lines"), "{s}");
+        assert!(!s.contains("line2"), "large output must not splat: {s}");
+    }
+
+    #[test]
+    fn summarize_long_single_line_collapses() {
+        // A single very long line (no newlines) still collapses rather than
+        // flooding the activity log.
+        let out = "x".repeat(500);
+        let s = summarize_result(&out);
+        assert!(s.starts_with('('), "{s}");
+        assert!(s.contains("1 lines"), "{s}");
+    }
+
+    #[test]
+    fn fmt_bytes_scales() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2.0 KB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    fn opts(quiet: bool, no_thinking: bool, no_tools: bool) -> DisplayOpts {
+        DisplayOpts {
+            stream: true,
+            quiet,
+            no_thinking,
+            no_tools,
+        }
+    }
+
+    #[test]
+    fn default_shows_thinking_and_tools() {
+        let s = TtySink::new(opts(false, false, false));
+        assert!(s.show_thinking && s.show_tools && !s.quiet);
+    }
+
+    #[test]
+    fn quiet_hides_both_channels() {
+        let s = TtySink::new(opts(true, false, false));
+        assert!(!s.show_thinking && !s.show_tools && s.quiet);
+    }
+
+    #[test]
+    fn no_thinking_keeps_tools_and_vice_versa() {
+        let t = TtySink::new(opts(false, true, false));
+        assert!(!t.show_thinking && t.show_tools);
+        let u = TtySink::new(opts(false, false, true));
+        assert!(u.show_thinking && !u.show_tools);
     }
 }

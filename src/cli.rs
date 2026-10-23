@@ -25,6 +25,18 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_stream: bool,
 
+    /// Suppress the whole activity log; print only the final answer.
+    #[arg(long, short = 'q', global = true)]
+    pub quiet: bool,
+
+    /// Hide [thinking] reasoning blocks (tool activity still shows).
+    #[arg(long = "no-thinking", global = true)]
+    pub no_thinking: bool,
+
+    /// Hide tool call/result activity lines (reasoning still shows).
+    #[arg(long = "no-tools", global = true)]
+    pub no_tools: bool,
+
     /// In-scope host for networked tools (repeatable); overrides config `scope`.
     #[arg(long = "scope", global = true)]
     pub scope: Vec<String>,
