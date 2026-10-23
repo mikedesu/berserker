@@ -69,6 +69,15 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
         }
     }
+    /// A system message (the layered prompt is rendered into one of these).
+    pub fn system(content: impl Into<String>) -> Self {
+        Message {
+            role: "system".into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
 }
 
 /// A tool call emitted by the model (OpenAI `tool_calls[]` shape).

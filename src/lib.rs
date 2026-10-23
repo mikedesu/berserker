@@ -11,5 +11,6 @@ pub mod agent;
 pub mod authorize;
 pub mod config;
 pub mod pricing;
+pub mod prompt;
 pub mod provider;
 pub mod tools;
