@@ -54,5 +54,17 @@ pub enum Commands {
     Run {
         /// The task to carry out.
         task: String,
+        /// Persist this run as a resumable session (prints the new session id).
+        #[arg(long)]
+        session: bool,
     },
+    /// Resume a persisted session, reloading its full transcript and continuing.
+    Resume {
+        /// The session id to resume (see `berserker sessions`).
+        id: String,
+        /// An optional new instruction to append before continuing.
+        instruction: Option<String>,
+    },
+    /// List persisted sessions (most recently updated first).
+    Sessions,
 }

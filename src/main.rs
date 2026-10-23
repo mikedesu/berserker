@@ -13,6 +13,7 @@
 mod cli;
 
 use std::io::{IsTerminal, Write as _};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use berserker::pricing;
 use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
+use berserker::session::{SessionStatus, SqliteRecorder, Store};
 use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
@@ -36,6 +38,7 @@ use berserker::tools::grep::GrepTool;
 use berserker::tools::http::HttpFetchTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
+use uuid::Uuid;
 
 use crate::cli::{Cli, Commands};
 
@@ -57,17 +60,76 @@ async fn main() -> Result<()> {
         bb_handle: cli.bb_handle,
     };
     let cfg = config::load(overrides)?;
-    let provider = build_provider(&cfg)?;
     let stream = !cli.no_stream;
 
     match cli.command {
         Commands::Chat { prompt } => {
             tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat");
+            let provider = build_provider(&cfg)?;
             let outcome = stream_turn(&provider, &[Message::user(prompt)], stream).await?;
             report_usage(&cfg, outcome.usage);
         }
-        Commands::Repl => run_repl(&provider, &cfg, stream).await?,
-        Commands::Run { task } => run_agent(provider, &cfg, task, stream, cli.prompted).await?,
+        Commands::Repl => {
+            let provider = build_provider(&cfg)?;
+            run_repl(&provider, &cfg, stream).await?;
+        }
+        Commands::Run { task, session } => {
+            let provider = build_provider(&cfg)?;
+            // `--session` persists the run: create the row up front and print the
+            // id now, so even a crash on the first step leaves a resumable session.
+            let persist = if session {
+                let store = open_store()?;
+                let id = Uuid::new_v4().to_string();
+                store
+                    .create_session(&id, &task, &cfg.model, cfg.profile.as_str())
+                    .context("creating session")?;
+                eprintln!("[session] {id} — resume with: berserker resume {id}");
+                Some((store, id, 0usize))
+            } else {
+                None
+            };
+            run_agent(
+                provider,
+                &cfg,
+                vec![Message::user(task)],
+                stream,
+                cli.prompted,
+                persist,
+            )
+            .await?;
+        }
+        Commands::Resume { id, instruction } => {
+            // Validate the session before building the provider, so a bad id (or a
+            // read-only `sessions`-style mistake) fails helpfully without a key.
+            let store = open_store()?;
+            let meta = store
+                .load_meta(&id)
+                .context("loading session")?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no session with id '{id}' (see: berserker sessions)")
+                })?;
+            let mut messages = store.load_messages(&id).context("loading transcript")?;
+            let persisted = messages.len();
+            eprintln!(
+                "[session] resuming {id} — {persisted} message(s), last step {}, status {}",
+                meta.last_step,
+                meta.status.as_str()
+            );
+            if let Some(instr) = instruction {
+                messages.push(Message::user(instr));
+            }
+            let provider = build_provider(&cfg)?;
+            run_agent(
+                provider,
+                &cfg,
+                messages,
+                stream,
+                cli.prompted,
+                Some((store, id, persisted)),
+            )
+            .await?;
+        }
+        Commands::Sessions => print_sessions(&open_store()?)?,
     }
 
     Ok(())
@@ -236,13 +298,18 @@ async fn run_repl(provider: &OpenAiCompatible, cfg: &Config, stream: bool) -> Re
     Ok(())
 }
 
-/// Run one agentic task: the model may call tools to accomplish it.
+/// Run one agentic task: the model may call tools to accomplish it. `messages` is
+/// the starting transcript (a fresh task, or a resumed session's history). When
+/// `persist` is `Some((store, id, persisted))`, the run is saved: any seed
+/// messages past `persisted` are written, then a recorder persists every message
+/// and checkpoint, and the final status is recorded.
 async fn run_agent(
     provider: OpenAiCompatible,
     cfg: &Config,
-    task: String,
+    mut messages: Vec<Message>,
     stream: bool,
     prompted: bool,
+    persist: Option<(Store, String, usize)>,
 ) -> Result<()> {
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
 
@@ -273,10 +340,37 @@ async fn run_agent(
         agent = agent.with_protocol(ToolProtocol::Prompted);
     }
 
-    let mut messages = vec![Message::user(task)];
+    // Persist the seed transcript (anything not already stored) and attach the
+    // recorder, so every message the loop appends lands in the session DB.
+    if let Some((store, id, persisted)) = &persist {
+        for (i, m) in messages.iter().enumerate().skip(*persisted) {
+            store
+                .append_message(id, i as i64, m)
+                .with_context(|| format!("persisting seed message {i}"))?;
+        }
+        store
+            .set_status(id, SessionStatus::Running)
+            .context("marking session running")?;
+        let recorder = SqliteRecorder::new(store.clone(), id.clone(), messages.len() as i64);
+        agent = agent.with_recorder(Box::new(recorder));
+    }
+
     let mut sink = TtySink::new(stream);
     let outcome = agent.run(&mut messages, &mut sink).await?;
     sink.finish();
+
+    if let Some((store, id, _)) = &persist {
+        let status = match outcome.stop {
+            StopReason::Done => SessionStatus::Done,
+            StopReason::MaxSteps => SessionStatus::MaxSteps,
+        };
+        store
+            .set_status(id, status)
+            .context("finalizing session status")?;
+        store
+            .set_last_step(id, outcome.steps as i64)
+            .context("finalizing session step")?;
+    }
 
     if outcome.stop == StopReason::MaxSteps {
         eprintln!(
@@ -284,7 +378,51 @@ async fn run_agent(
             outcome.steps
         );
     }
+    if let Some((_, id, _)) = &persist {
+        eprintln!("[session] {id} saved — resume with: berserker resume {id}");
+    }
     report_usage(cfg, Some(outcome.usage));
+    Ok(())
+}
+
+/// Open (creating the parent dir if needed) the session database.
+fn open_store() -> Result<Store> {
+    let path = sessions_db_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating data dir {}", parent.display()))?;
+    }
+    Store::open(&path).with_context(|| format!("opening session store {}", path.display()))
+}
+
+/// `$BERSERKER_DATA_DIR/sessions.db` if set, else the XDG data dir
+/// (`~/.local/share/berserker/sessions.db`).
+fn sessions_db_path() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("BERSERKER_DATA_DIR") {
+        return Ok(PathBuf::from(dir).join("sessions.db"));
+    }
+    let dirs = directories::ProjectDirs::from("", "evildojo", "berserker")
+        .context("resolving the data directory")?;
+    Ok(dirs.data_dir().join("sessions.db"))
+}
+
+/// Print all saved sessions (most recently updated first) to stdout.
+fn print_sessions(store: &Store) -> Result<()> {
+    let sessions = store.list_sessions().context("listing sessions")?;
+    if sessions.is_empty() {
+        eprintln!("no saved sessions");
+        return Ok(());
+    }
+    for s in sessions {
+        println!(
+            "{}  {:<9} step {:<4} {}  {}",
+            s.id,
+            s.status.as_str(),
+            s.last_step,
+            s.updated,
+            one_line(&s.task, 60),
+        );
+    }
     Ok(())
 }
 

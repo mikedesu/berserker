@@ -158,16 +158,73 @@ reads unrestricted; `http_fetch` scope/rate/self-ID gated, fail-closed.
 
 **Goal:** long runs don't overflow the window or lose state on a crash.
 
-- [ ] History store with token budgeting against the configured context window.
-- [ ] **Two-tier compaction:** token-window trim of the raw transcript **plus**
-      lean semantic compaction (summarize settled/old context into a digest, keep
-      the live frontier hot, cache digests by signature; **never drop, only fold**).
-- [ ] Persistent memory files (facts that survive sessions).
-- [ ] **Prompt versioning in SQLite:** every system-prompt edit is a new version
-      (diff/revert) — cheap and valuable while iterating on autonomous prompts solo.
-- [ ] Session persistence (`rusqlite`): save/resume; **checkpoint after every
-      step** so a mid-hunt disconnect resumes cleanly.
-- [ ] `berserker resume <session>`; tests on resume integrity + compaction.
+Build order (operator-confirmed 2026-10-22): **sessions-first**. The SQLite store
+is shared infrastructure — compaction's digest cache and prompt versioning both
+build on it — and the phase's headline capability (resume) lands *and* gets
+tested in the first slice. Three vertical slices, each runnable, tests with code.
+
+**Slice 1 — SQLite session store + checkpoint + `resume` (the backbone):**
+✅ **DONE (uncommitted; 95 tests, `clippy -D` + `fmt` clean).**
+- [x] **DeepSeek thinking-mode fix** (found via a live resume 400): capture
+      `reasoning_content` on assistant turns (`Message.reasoning_content` +
+      `TurnBuilder`) and resend it on every request. DeepSeek's thinking mode
+      rejects a continuation whose prior assistant turn dropped it, so resume (and
+      any multi-turn with deepseek-flash) needs it; it round-trips via the JSON
+      transcript. (Sessions saved *before* this fix can't resume — reasoning was
+      never captured.)
+- [x] `session` module: `Store` over `rusqlite` (bundled), mirroring agent-bbs
+      (`init`→PRAGMA batch→`SCHEMA`→additive `migrate` seam (empty until Slice 2),
+      WAL/`foreign_keys`/`busy_timeout`/`synchronous=NORMAL`, `open_memory()` in
+      tests). `Store` = a clonable `Arc<Mutex<Connection>>` handle (shared by the
+      CLI and the recorder). DB at the XDG data dir (`~/.local/share/berserker/
+      sessions.db`; `$BERSERKER_DATA_DIR` override; already git-ignored). `uuid` ids.
+- [x] Schema: `sessions(id, task, model, profile, status, created, updated,
+      last_step)` + `messages(session_id, seq, role, json)` — each `Message` is
+      stored as serde JSON so `tool_calls`/`tool_call_id` round-trip exactly
+      (`Message`/`ToolCall`/`FunctionCall` gained `PartialEq`/`Eq`).
+      (`messages.tokens` + a `digests` table arrive in Slice 2 via `migrate`.)
+- [x] `Recorder` trait + `NullRecorder` default + `SqliteRecorder`;
+      `Agent::with_recorder`. The loop routes every append through `push_recorded`
+      and calls `on_checkpoint(step)` at each step end, so a crash mid-run loses
+      nothing. `&self` methods (interior mutability) so no existing call site or
+      test changed. A write failure is logged, never propagated.
+- [x] CLI: `run --session` persists to a new session (prints the id up front);
+      `resume <id> [instruction]` reloads full history and continues the loop
+      (id validated before the provider, so a bad id fails without a key);
+      `sessions` lists (no key required).
+- [x] Tests: round-trip integrity (incl. a tool-call/tool-result pair); resume
+      reconstructs an identical `Vec<Message>`; recorder appends from `start_seq`
+      and checkpoints; the loop drives the recorder (3 msgs, 1 checkpoint@step 1).
+
+**Slice 2 — Context: history store + token budgeting + two-tier compaction:**
+- [ ] `context_window` on `Profile`/`Config` (DeepSeek ~64K default; never
+      hardcoded per-model; `--context-window` override).
+- [ ] History store with token budgeting against that window.
+- [ ] **Two-tier compaction:** tier-1 mechanical token-window trim (guaranteed
+      fit) **plus** tier-2 lean semantic fold — summarize the settled span into a
+      digest, cache by span signature, persist to the session DB; **raw messages
+      are never dropped**, only what is *sent to the model* is folded. The loop
+      assembles each request within budget (system + digest(s) + live frontier).
+- [ ] Tests: budgeting math; compaction keeps the frontier and folds the tail; a
+      digest is reused on an identical signature.
+
+**Slice 3 — Persistent memory files + prompt versioning:**
+- [ ] Persistent memory files (facts that survive sessions):
+      `~/.config/berserker/memory/*.md`, injected as a distinct prompt layer
+      between the editable body and the non-removable safety tails; optional
+      `remember` tool so the agent can persist a fact mid-run.
+- [ ] **Prompt versioning in SQLite:** every system-prompt *body* edit is a new
+      version (diff/revert) — cheap and valuable while iterating on autonomous
+      prompts solo. `berserker prompt log|show|diff|revert`.
+- [ ] Tests: memory survives across sessions and reaches the prompt without
+      displacing the safety tails; an edited body creates a new version; `revert`
+      restores a prior one.
+
+**Decisions to confirm before Slice 2** (deferred — they don't affect Slice 1):
+- Token counting: heuristic (usage-calibrated) vs a tokenizer crate. *Leaning
+  heuristic* — no official DeepSeek tokenizer crate; calibrate from real `Usage`.
+- Tier-2 semantic fold now (over-budget-only, cached) vs mechanical trim only
+  this phase. *Leaning include it* — the full two-tier design is the point.
 
 **Done when:** a session can be killed mid-task and resumed with full state.
 

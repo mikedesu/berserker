@@ -1,0 +1,448 @@
+//! Session persistence: a crash-safe, resumable transcript store.
+//!
+//! The agent loop appends messages and checkpoints after every step; this module
+//! writes them to SQLite so a run killed mid-task (a cyber-block mid-hunt) resumes
+//! with full state. One store, keyed by session id — the shape ARTEX reaches for
+//! (`mainagent.go`'s session-keyed resume), collapsed into a single SQLite file.
+//!
+//! The SQLite idiom (`init` → PRAGMA batch → `SCHEMA` → additive `migrate`,
+//! `open`/`open_memory`, `PRAGMA user_version`) mirrors the sibling agent-bbs
+//! store. Each [`Message`] is stored as its serde JSON, so the assistant
+//! `tool_calls` ↔ `tool` result pairing round-trips exactly.
+//!
+//! [`Recorder`] is the loop's write hook: a [`NullRecorder`] default persists
+//! nothing (chat/one-shot runs and every existing test), while [`SqliteRecorder`]
+//! writes each appended message and advances the checkpoint — so nothing is lost
+//! between the last step and a crash.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::Arc;
+
+use crate::provider::Message;
+
+/// Schema. `messages.tokens` and a `digests` table are added by Phase 3 Slice 2
+/// via [`migrate`]; `CREATE TABLE IF NOT EXISTS` never alters an existing table.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+  id         TEXT PRIMARY KEY NOT NULL,
+  task       TEXT NOT NULL,
+  model      TEXT NOT NULL,
+  profile    TEXT NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'running',
+  created    TEXT NOT NULL,
+  updated    TEXT NOT NULL,
+  last_step  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  role       TEXT NOT NULL,
+  json       TEXT NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
+";
+
+/// Lifecycle of a persisted session. A session stays `Running` while in flight,
+/// so a reload can tell an interrupted run (resume it) from a finished one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// In flight (or interrupted mid-run) — resumable.
+    Running,
+    /// The loop reached a plain-text answer.
+    Done,
+    /// The loop stopped at the tool-step budget.
+    MaxSteps,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionStatus::Running => "running",
+            SessionStatus::Done => "done",
+            SessionStatus::MaxSteps => "max_steps",
+        }
+    }
+    /// Parse a stored status; anything unrecognized is treated as `Running`
+    /// (fail-safe: an unknown state is still offered for resume, never dropped).
+    pub fn parse(s: &str) -> SessionStatus {
+        match s {
+            "done" => SessionStatus::Done,
+            "max_steps" => SessionStatus::MaxSteps,
+            _ => SessionStatus::Running,
+        }
+    }
+}
+
+/// Metadata for one session row (no transcript).
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    pub id: String,
+    pub task: String,
+    pub model: String,
+    pub profile: String,
+    pub status: SessionStatus,
+    pub created: String,
+    pub updated: String,
+    pub last_step: i64,
+}
+
+/// The session store: a cheap, clonable handle to one SQLite database.
+///
+/// The connection sits behind an `Arc<Mutex<..>>` so the store is `Send + Sync`
+/// and can be shared between the CLI (create/list/finalize) and the loop's
+/// [`SqliteRecorder`] (per-message writes) — the same connection, which also lets
+/// an in-memory test DB be observed through both handles.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    /// Open (or create) the database file and ensure the schema exists.
+    pub fn open<P: AsRef<Path>>(path: P) -> rusqlite::Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    /// Open an in-memory database (tests).
+    pub fn open_memory() -> rusqlite::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
+        // WAL + foreign keys (for the messages→sessions cascade) + a busy timeout,
+        // with `synchronous=NORMAL` (crash-safe under WAL: only a final checkpoint
+        // can be lost, never the DB). Per-connection; harmless on :memory: (tests).
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA busy_timeout=5000;
+             PRAGMA synchronous=NORMAL;",
+        )?;
+        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        // Poisoning only happens if a holder panicked mid-write; recover the guard
+        // rather than cascade the panic — a persistence layer should not take the
+        // process down.
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Create a new session row (status `running`, step 0, timestamps = now).
+    pub fn create_session(
+        &self,
+        id: &str,
+        task: &str,
+        model: &str,
+        profile: &str,
+    ) -> rusqlite::Result<()> {
+        let now = now_rfc3339();
+        self.lock().execute(
+            "INSERT INTO sessions (id, task, model, profile, status, created, updated, last_step)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, 0)",
+            params![id, task, model, profile, now],
+        )?;
+        Ok(())
+    }
+
+    /// Load one session's metadata, if it exists.
+    pub fn load_meta(&self, id: &str) -> rusqlite::Result<Option<SessionMeta>> {
+        self.lock()
+            .query_row(
+                "SELECT id, task, model, profile, status, created, updated, last_step
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                meta_from_row,
+            )
+            .optional()
+    }
+
+    /// All sessions, most-recently-updated first.
+    pub fn list_sessions(&self) -> rusqlite::Result<Vec<SessionMeta>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, task, model, profile, status, created, updated, last_step
+             FROM sessions ORDER BY updated DESC",
+        )?;
+        let rows = stmt.query_map([], meta_from_row)?;
+        rows.collect()
+    }
+
+    /// Append one message at `seq` and bump the session's `updated` timestamp.
+    pub fn append_message(&self, id: &str, seq: i64, msg: &Message) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(msg).map_err(to_sqlite_err)?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO messages (session_id, seq, role, json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, seq, msg.role, json],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET updated = ?2 WHERE id = ?1",
+            params![id, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The full transcript for a session, in order.
+    pub fn load_messages(&self, id: &str) -> rusqlite::Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
+        let rows = stmt.query_map(params![id], |row| {
+            let json: String = row.get(0)?;
+            serde_json::from_str::<Message>(&json).map_err(to_sqlite_err)
+        })?;
+        rows.collect()
+    }
+
+    /// How many messages are stored for a session (the next free `seq`).
+    pub fn message_count(&self, id: &str) -> rusqlite::Result<i64> {
+        self.lock().query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+    }
+
+    /// Record the latest completed step and bump `updated`.
+    pub fn set_last_step(&self, id: &str, step: i64) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE sessions SET last_step = ?2, updated = ?3 WHERE id = ?1",
+            params![id, step, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Set a session's lifecycle status and bump `updated`.
+    pub fn set_status(&self, id: &str, status: SessionStatus) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE sessions SET status = ?2, updated = ?3 WHERE id = ?1",
+            params![id, status.as_str(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+}
+
+fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
+    let status: String = row.get("status")?;
+    Ok(SessionMeta {
+        id: row.get("id")?,
+        task: row.get("task")?,
+        model: row.get("model")?,
+        profile: row.get("profile")?,
+        status: SessionStatus::parse(&status),
+        created: row.get("created")?,
+        updated: row.get("updated")?,
+        last_step: row.get("last_step")?,
+    })
+}
+
+/// Additive, idempotent migrations for databases created by an earlier version.
+/// Empty for now; Slice 2 will add `messages.tokens` + a `digests` table here.
+fn migrate(_conn: &Connection) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+/// Wrap a serde error as a rusqlite error so store methods have one error type.
+fn to_sqlite_err(e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+}
+
+/// Current UTC time as an RFC 3339 string (matches agent-bbs's ISO timestamps).
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// The loop's persistence hook. The agent calls [`Recorder::on_message`] for
+/// every message it appends (in order) and [`Recorder::on_checkpoint`] at the end
+/// of each completed step. Methods take `&self` (interior mutability) so the loop
+/// holds the recorder behind a shared reference without changing `run`'s shape.
+pub trait Recorder: Send + Sync {
+    fn on_message(&self, msg: &Message);
+    fn on_checkpoint(&self, step: usize);
+}
+
+/// The default recorder: persists nothing. Used by chat/one-shot runs and tests.
+pub struct NullRecorder;
+
+impl Recorder for NullRecorder {
+    fn on_message(&self, _msg: &Message) {}
+    fn on_checkpoint(&self, _step: usize) {}
+}
+
+/// Persists the live transcript to a [`Store`] as the loop runs. A write failure
+/// is logged, never propagated — losing a checkpoint must not crash a hunt.
+pub struct SqliteRecorder {
+    store: Store,
+    session_id: String,
+    next_seq: AtomicI64,
+}
+
+impl SqliteRecorder {
+    /// `start_seq` is the sequence number of the next message to write — i.e. the
+    /// count of messages already persisted (0 for a brand-new session, the loaded
+    /// transcript length when resuming).
+    pub fn new(store: Store, session_id: impl Into<String>, start_seq: i64) -> Self {
+        SqliteRecorder {
+            store,
+            session_id: session_id.into(),
+            next_seq: AtomicI64::new(start_seq),
+        }
+    }
+}
+
+impl Recorder for SqliteRecorder {
+    fn on_message(&self, msg: &Message) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.store.append_message(&self.session_id, seq, msg) {
+            tracing::error!(session = %self.session_id, seq, error = %e, "failed to persist message");
+        }
+    }
+    fn on_checkpoint(&self, step: usize) {
+        if let Err(e) = self.store.set_last_step(&self.session_id, step as i64) {
+            tracing::error!(session = %self.session_id, step, error = %e, "failed to checkpoint");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{FunctionCall, ToolCall};
+
+    fn tool_call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+
+    /// A realistic transcript: user → assistant(tool_calls) → tool → assistant.
+    fn sample_transcript() -> Vec<Message> {
+        vec![
+            Message::user("list the files"),
+            Message::assistant_tool_calls(
+                None,
+                vec![tool_call("c1", "shell", r#"{"command":"ls"}"#)],
+            )
+            .with_reasoning(Some("inspect the dir first".into())),
+            Message::tool("c1", "a.rs b.rs"),
+            Message::assistant("There are two files: a.rs and b.rs."),
+        ]
+    }
+
+    #[test]
+    fn messages_round_trip_including_tool_pairing() {
+        let store = Store::open_memory().unwrap();
+        store
+            .create_session("s1", "list the files", "deepseek-flash", "deepseek")
+            .unwrap();
+        let transcript = sample_transcript();
+        for (i, m) in transcript.iter().enumerate() {
+            store.append_message("s1", i as i64, m).unwrap();
+        }
+        let loaded = store.load_messages("s1").unwrap();
+        // Exact fidelity: an interrupted run reconstructs an identical Vec, so the
+        // assistant tool_calls turn and its matching tool result still line up.
+        assert_eq!(loaded, transcript);
+        assert_eq!(loaded[1].tool_calls.as_ref().unwrap()[0].id, "c1");
+        // Thinking-mode reasoning must survive the store (else resume 400s).
+        assert_eq!(
+            loaded[1].reasoning_content.as_deref(),
+            Some("inspect the dir first")
+        );
+        assert_eq!(loaded[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn load_meta_absent_is_none() {
+        let store = Store::open_memory().unwrap();
+        assert!(store.load_meta("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn status_and_step_persist() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        let meta = store.load_meta("s1").unwrap().unwrap();
+        assert_eq!(meta.status, SessionStatus::Running);
+        assert_eq!(meta.last_step, 0);
+
+        store.set_last_step("s1", 3).unwrap();
+        store.set_status("s1", SessionStatus::MaxSteps).unwrap();
+        let meta = store.load_meta("s1").unwrap().unwrap();
+        assert_eq!(meta.last_step, 3);
+        assert_eq!(meta.status, SessionStatus::MaxSteps);
+    }
+
+    #[test]
+    fn list_orders_by_updated_desc() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("a", "first", "m", "p").unwrap();
+        store.create_session("b", "second", "m", "p").unwrap();
+        // Touch `a` so it becomes the most-recently-updated.
+        store.append_message("a", 0, &Message::user("hi")).unwrap();
+        let ids: Vec<String> = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn recorder_appends_from_start_seq_and_checkpoints() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        // Seed message already persisted at seq 0 (the initial user task).
+        store
+            .append_message("s1", 0, &Message::user("the task"))
+            .unwrap();
+
+        let rec = SqliteRecorder::new(store.clone(), "s1", 1);
+        rec.on_message(&Message::assistant_tool_calls(
+            None,
+            vec![tool_call("c1", "shell", "{}")],
+        ));
+        rec.on_message(&Message::tool("c1", "output"));
+        rec.on_checkpoint(1);
+        rec.on_message(&Message::assistant("done"));
+        rec.on_checkpoint(1); // idempotent re-checkpoint of the same step
+
+        let loaded = store.load_messages("s1").unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(loaded[0].content.as_deref(), Some("the task"));
+        assert_eq!(loaded[3].content.as_deref(), Some("done"));
+        assert_eq!(store.message_count("s1").unwrap(), 4);
+        assert_eq!(store.load_meta("s1").unwrap().unwrap().last_step, 1);
+    }
+
+    #[test]
+    fn status_str_round_trips() {
+        for s in [
+            SessionStatus::Running,
+            SessionStatus::Done,
+            SessionStatus::MaxSteps,
+        ] {
+            assert_eq!(SessionStatus::parse(s.as_str()), s);
+        }
+        assert_eq!(SessionStatus::parse("garbage"), SessionStatus::Running);
+    }
+}

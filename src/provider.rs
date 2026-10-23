@@ -19,7 +19,7 @@ pub use openai::OpenAiCompatible;
 pub use profile::Profile;
 
 /// One chat message in the OpenAI format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
     /// `None` only on an assistant turn that is purely tool calls (serialized as
@@ -32,6 +32,13 @@ pub struct Message {
     /// Present on a `role = "tool"` result: which call it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Thinking-mode trace (DeepSeek `reasoning_content`): captured on assistant
+    /// turns and sent back on later requests. DeepSeek's thinking mode rejects a
+    /// continuation whose prior assistant turn dropped it, so this must round-trip
+    /// through history and the session store. `None`/absent on other roles and on
+    /// providers that emit no reasoning (then it is omitted from the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
@@ -41,6 +48,7 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -49,6 +57,7 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
     /// An assistant turn that invoked tools (its text may be empty → `None`).
@@ -58,6 +67,7 @@ impl Message {
             content,
             tool_calls: Some(tool_calls),
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
     /// A tool result answering the call with id `tool_call_id`.
@@ -67,6 +77,7 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            reasoning_content: None,
         }
     }
     /// A system message (the layered prompt is rendered into one of these).
@@ -76,12 +87,20 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
+    }
+
+    /// Attach a thinking-mode trace to this (assistant) message. Empty reasoning
+    /// is treated as absent, so a non-thinking turn stays clean on the wire.
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning.filter(|r| !r.is_empty());
+        self
     }
 }
 
 /// A tool call emitted by the model (OpenAI `tool_calls[]` shape).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type", default = "function_kind")]
@@ -93,7 +112,7 @@ fn function_kind() -> String {
     "function".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionCall {
     pub name: String,
     /// JSON-encoded arguments — a string on the wire, parsed by the tool.
@@ -293,6 +312,33 @@ mod tests {
         assert_eq!(
             FinishReason::parse("weird"),
             FinishReason::Other("weird".into())
+        );
+    }
+
+    #[test]
+    fn reasoning_content_round_trips_on_assistant() {
+        // Thinking mode requires reasoning_content back on the wire and through
+        // the session store — so it must serialize and deserialize unchanged.
+        let m = Message::assistant("answer").with_reasoning(Some("because".into()));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["reasoning_content"], "because");
+        let back: Message = serde_json::from_value(v).unwrap();
+        assert_eq!(back.reasoning_content.as_deref(), Some("because"));
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn reasoning_content_omitted_when_absent_or_empty() {
+        let v = serde_json::to_value(Message::user("hi")).unwrap();
+        assert!(v.get("reasoning_content").is_none());
+        // Empty reasoning is treated as absent, so a non-thinking turn stays clean.
+        let m = Message::assistant("a").with_reasoning(Some(String::new()));
+        assert!(m.reasoning_content.is_none());
+        assert!(
+            serde_json::to_value(&m)
+                .unwrap()
+                .get("reasoning_content")
+                .is_none()
         );
     }
 }

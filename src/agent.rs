@@ -22,6 +22,7 @@ use crate::provider::{
     FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, ToolSpec,
     Usage,
 };
+use crate::session::{NullRecorder, Recorder};
 use crate::tools::output::{OutputLimits, bound_output};
 use crate::tools::{ToolCtx, ToolRegistry};
 
@@ -42,6 +43,7 @@ pub trait EventSink {
 #[derive(Default)]
 pub struct TurnBuilder {
     content: String,
+    reasoning: String,
     tool_calls: BTreeMap<u32, PartialToolCall>,
     finish: Option<FinishReason>,
     usage: Option<Usage>,
@@ -61,9 +63,11 @@ impl TurnBuilder {
 
     pub fn push(&mut self, event: &StreamEvent) {
         match event {
-            // Reasoning is surfaced live to the sink by the loop; the assembled
-            // turn (what we resend to the API) does not carry it.
-            StreamEvent::Reasoning(_) => {}
+            // Reasoning is surfaced live to the sink by the loop AND captured
+            // here: DeepSeek's thinking mode requires an assistant turn's
+            // reasoning_content to be sent back on the next request (and after a
+            // resume), so the assembled turn must carry it.
+            StreamEvent::Reasoning(text) => self.reasoning.push_str(text),
             StreamEvent::Content(text) => self.content.push_str(text),
             StreamEvent::ToolCallDelta {
                 index,
@@ -104,6 +108,11 @@ impl TurnBuilder {
             .collect();
         AssistantTurn {
             content: self.content,
+            reasoning: if self.reasoning.is_empty() {
+                None
+            } else {
+                Some(self.reasoning)
+            },
             tool_calls,
             finish: self.finish.unwrap_or(FinishReason::Stop),
             usage: self.usage,
@@ -114,6 +123,8 @@ impl TurnBuilder {
 /// One fully-assembled assistant turn.
 pub struct AssistantTurn {
     pub content: String,
+    /// Thinking-mode trace, preserved so it can be resent (DeepSeek requires it).
+    pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub finish: FinishReason,
     pub usage: Option<Usage>,
@@ -121,7 +132,7 @@ pub struct AssistantTurn {
 
 impl AssistantTurn {
     fn to_message(&self) -> Message {
-        if self.tool_calls.is_empty() {
+        let msg = if self.tool_calls.is_empty() {
             Message::assistant(self.content.clone())
         } else {
             let content = if self.content.is_empty() {
@@ -130,7 +141,9 @@ impl AssistantTurn {
                 Some(self.content.clone())
             };
             Message::assistant_tool_calls(content, self.tool_calls.clone())
-        }
+        };
+        // Preserve thinking-mode reasoning on the resent/persisted assistant turn.
+        msg.with_reasoning(self.reasoning.clone())
     }
 }
 
@@ -189,6 +202,7 @@ pub struct Agent<P: Provider> {
     output_limits: OutputLimits,
     system: SystemPrompt,
     protocol: ToolProtocol,
+    recorder: Box<dyn Recorder>,
 }
 
 impl<P: Provider> Agent<P> {
@@ -210,6 +224,8 @@ impl<P: Provider> Agent<P> {
             output_limits: OutputLimits::default(),
             system: SystemPrompt::default(),
             protocol: ToolProtocol::Native,
+            // Safe default: persist nothing until a real recorder is wired in.
+            recorder: Box::new(NullRecorder),
         }
     }
 
@@ -234,6 +250,19 @@ impl<P: Provider> Agent<P> {
     pub fn with_approver(mut self, approver: Box<dyn Approver>) -> Self {
         self.approver = approver;
         self
+    }
+
+    /// Persist the run through `recorder` (session save + per-step checkpoint).
+    pub fn with_recorder(mut self, recorder: Box<dyn Recorder>) -> Self {
+        self.recorder = recorder;
+        self
+    }
+
+    /// Append a message to the transcript and record it in one place, so every
+    /// message the loop produces is persisted in order.
+    fn push_recorded(&self, messages: &mut Vec<Message>, msg: Message) {
+        self.recorder.on_message(&msg);
+        messages.push(msg);
     }
 
     /// Drive the task to completion, appending every message (assistant turns and
@@ -268,10 +297,13 @@ impl<P: Provider> Agent<P> {
             // At the step budget, force a final text-only turn (the wrap-up).
             let wrap_up = steps >= self.max_steps;
             if wrap_up {
-                messages.push(Message::user(
-                    "You have reached the tool-step budget. Do not call any more tools; \
-                     give your best final answer now using what you already know.",
-                ));
+                self.push_recorded(
+                    messages,
+                    Message::user(
+                        "You have reached the tool-step budget. Do not call any more tools; \
+                         give your best final answer now using what you already know.",
+                    ),
+                );
             }
             let choice = if wrap_up {
                 ToolChoice::None
@@ -302,7 +334,7 @@ impl<P: Provider> Agent<P> {
                 tracing::warn!("model output truncated (finish=length)");
             }
 
-            messages.push(turn.to_message());
+            self.push_recorded(messages, turn.to_message());
 
             if wrap_up {
                 return Ok(RunOutcome {
@@ -342,14 +374,17 @@ impl<P: Provider> Agent<P> {
                         let (text, ok) = self.format_result(outcome, &std::env::temp_dir());
                         sink.on_tool_result(&call.function.name, &text, ok);
                         // No native tool-result role here; feed it back as user text.
-                        messages.push(Message::user(format!(
-                            "[tool:{} result]\n{text}",
-                            call.function.name
-                        )));
+                        self.push_recorded(
+                            messages,
+                            Message::user(format!("[tool:{} result]\n{text}", call.function.name)),
+                        );
                     }
                 }
             }
             steps += 1;
+            // Checkpoint after every completed tool-step, so a crash between here
+            // and the next provider attempt resumes with this step banked.
+            self.recorder.on_checkpoint(steps);
         }
     }
 
@@ -390,7 +425,7 @@ impl<P: Provider> Agent<P> {
                 .unwrap_or_else(|| CallOutcome::Error("internal: tool call unresolved".into()));
             let (text, ok) = self.format_result(outcome, &spill_dir);
             sink.on_tool_result(&call.function.name, &text, ok);
-            messages.push(Message::tool(call.id.as_str(), text));
+            self.push_recorded(messages, Message::tool(call.id.as_str(), text));
         }
     }
 
@@ -906,6 +941,112 @@ mod tests {
         assert!(
             tool_msg.contains("operator did not approve"),
             "was: {tool_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_records_messages_and_checkpoints() {
+        use crate::session::Recorder;
+
+        struct CountingRecorder {
+            messages: Arc<AtomicUsize>,
+            checkpoints: Arc<AtomicUsize>,
+            last_step: Arc<AtomicUsize>,
+        }
+        impl Recorder for CountingRecorder {
+            fn on_message(&self, _msg: &Message) {
+                self.messages.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_checkpoint(&self, step: usize) {
+                self.checkpoints.fetch_add(1, Ordering::SeqCst);
+                self.last_step.store(step, Ordering::SeqCst);
+            }
+        }
+
+        let (messages_n, checkpoints_n, last_step) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: Arc::new(AtomicUsize::new(0)),
+            output: "out".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"ls"}"#),
+            vec![
+                StreamEvent::Content("done".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_recorder(
+            Box::new(CountingRecorder {
+                messages: messages_n.clone(),
+                checkpoints: checkpoints_n.clone(),
+                last_step: last_step.clone(),
+            }),
+        );
+        let mut messages = vec![Message::user("list files")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+
+        assert_eq!(outcome.final_text, "done");
+        // The loop produced: assistant(tool_calls), tool(result), assistant(done).
+        // (The pre-run user task is pushed by the caller, not the loop.)
+        assert_eq!(messages_n.load(Ordering::SeqCst), 3);
+        // Exactly one tool-step completed, so exactly one checkpoint, at step 1.
+        assert_eq!(checkpoints_n.load(Ordering::SeqCst), 1);
+        assert_eq!(last_step.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reasoning_content_is_preserved_across_turns() {
+        // Step 0: a tool call preceded by thinking-mode reasoning. Step 1: finish.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider::with_seen(
+            vec![
+                vec![
+                    StreamEvent::Reasoning("let me think".into()),
+                    StreamEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("c1".into()),
+                        name: Some("shell".into()),
+                        arguments: r#"{"command":"ls"}"#.into(),
+                    },
+                    StreamEvent::Finish(FinishReason::ToolCalls),
+                ],
+                vec![
+                    StreamEvent::Content("done".into()),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+            ],
+            seen.clone(),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: Arc::new(AtomicUsize::new(0)),
+            output: "out".into(),
+        }));
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("list files")];
+        agent.run(&mut messages, &mut NullSink).await.unwrap();
+
+        // The 2nd request (captured in `seen`) must carry the step-0 assistant
+        // tool-call turn WITH its reasoning_content — the thing DeepSeek's thinking
+        // mode requires back, and whose loss broke resume.
+        let seen = seen.lock().unwrap();
+        let assistant = seen
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("assistant tool-call turn in the resent history");
+        assert_eq!(assistant.reasoning_content.as_deref(), Some("let me think"));
+        // The in-memory transcript carries it too, so it persists for resume.
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.reasoning_content.as_deref() == Some("let me think"))
         );
     }
 }
