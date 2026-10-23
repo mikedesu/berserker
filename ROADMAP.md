@@ -228,24 +228,38 @@ stable until due also preserves DeepSeek's context cache (cost saver).
       (CLI>env>file>profile); the loop reports context only when the window is
       known.
 
-**Slice 2b — two-tier compaction (runnable: long runs compact, don't overflow):**
-- [ ] Tier-2 semantic fold: when due, summarize the **settled prefix**
-      (everything older than the newest `keep`≈15k tokens, kept verbatim) into a
-      structured digest via one LLM call (house template: objective / decisions /
-      work-state / next-move / files). Persist it in the session DB
-      (`digests(session_id, covers_through_seq, text, tokens, created)`); **raw
-      messages are never dropped** — the assembler sends `digest +
-      messages[covers_through_seq+1..]`, so only what is *sent* is folded.
-- [ ] Tier-1 mechanical trim: the guaranteed-fit fallback when even the
-      summarized request overflows (or a summary is unavailable) — drop oldest
-      *sent* messages to fit, never touching the stored transcript.
-- [ ] Loop integration: assemble each request within the ceiling (system + newest
-      digest + live frontier); compact when due; on a provider context-overflow
-      error, compact and retry. `migrate` adds the `digests` table (and, if we
-      persist anchors, `messages.tokens`) — additive, idempotent.
-- [ ] Tests: compaction keeps the frontier and folds the prefix; the digest
-      persists and is reused on reload (resume); raw messages survive; a too-long
-      request falls back to tier-1 trim.
+**Slice 2b — two-tier compaction.** Threshold design (operator-confirmed
+2026-10-23): compaction fires at a **configurable `compact_at` token threshold**,
+not just the window ceiling — on a 1M-window model the ~891k ceiling rarely
+fires and a single near-window request is expensive, so the operator can fold
+earlier for cost. Effective trigger = `min(ceiling, compact_at)` (the ceiling
+still caps it; an explicit `compact_at` applies even when the window is unknown;
+neither set ⇒ no auto-compaction). Default `compact_at`: deepseek **800k**,
+others `0` (unset ⇒ ceiling only). Two steps.
+
+**Slice 2b-i — configurable threshold (runnable: `[context]` shows the real trigger):**
+- [ ] `compact_at` on `Profile`/`Config` (+ `--compact-at`, `BERSERKER_COMPACT_AT`);
+      deepseek default 800_000, others 0. `Budget{window, compact_at}` gains
+      `threshold()` = `min(ceiling, compact_at)` per the rules above; `is_due` and
+      the `[context]` line report the threshold (not the raw ceiling).
+- [ ] Tests: threshold combinations (incl. ceiling-caps-compact_at, and
+      compact_at with an unknown window); `is_due` on the threshold; config
+      precedence.
+
+**Slice 2b-ii — the fold (runnable: long runs compact, don't overflow):**
+- [ ] Tier-2 semantic fold: when due, summarize the settled prefix (older than
+      the newest `keep`≈15k tokens, kept verbatim) into a structured digest via
+      one LLM call (house template: objective / decisions / work-state /
+      next-move / files). Persist in `digests(session_id, covers_through, text,
+      tokens, created)`; **raw messages never dropped** — the assembler sends
+      `digest + messages[covers_through+1..]`.
+- [ ] Tier-1 mechanical trim fallback (summary unavailable / still too long): drop
+      oldest *sent* messages, never the stored transcript.
+- [ ] Loop + resume: assemble each request as system + newest digest + frontier;
+      compact when due; on a provider context-overflow error, compact and retry;
+      resume reconstructs the folded view. `migrate` adds the `digests` table.
+- [ ] Tests: fold keeps the frontier + folds the prefix; digest persists + is
+      reused on resume; raw survives; a too-long request falls back to trim.
 
 **Slice 3 — Persistent memory files + prompt versioning:**
 - [ ] Persistent memory files (facts that survive sessions):

@@ -71,27 +71,43 @@ pub fn estimate_used(system_tokens: u64, anchor: Option<Usage>, tail: &[Message]
     }
 }
 
-/// A token budget derived from a model's context window.
+/// A token budget derived from a model's context window and an optional operator
+/// fold threshold.
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
-    /// Context window in tokens; `0` means unknown (budgeting disabled).
+    /// Context window in tokens; `0` means unknown (no window ceiling).
     pub window: u64,
+    /// Operator fold threshold in tokens; `0` means unset (fold at the ceiling).
+    pub compact_at: u64,
 }
 
 impl Budget {
     pub fn new(window: u64) -> Self {
-        Budget { window }
+        Budget {
+            window,
+            compact_at: 0,
+        }
     }
 
-    /// Whether a window is known (and therefore budgeting applies).
+    /// Set the fold threshold (capped by the ceiling; `0` = ceiling only).
+    pub fn with_compact_at(mut self, compact_at: u64) -> Self {
+        self.compact_at = compact_at;
+        self
+    }
+
+    /// Whether the context window is known.
     pub fn is_known(&self) -> bool {
         self.window > 0
     }
 
-    /// The largest request we allow before compacting: the window minus a reply
-    /// reserve of `max(15%, 16k)` (just 15% when the window is too small to give
-    /// up 16k). `None` when the window is unknown. Matches opencode's
-    /// `calculateCeiling`.
+    /// Whether budgeting applies at all: a known window, or an explicit threshold.
+    pub fn is_active(&self) -> bool {
+        self.window > 0 || self.compact_at > 0
+    }
+
+    /// The window-derived safety ceiling: the window minus a reply reserve of
+    /// `max(15%, 16k)` (just 15% when the window is too small to give up 16k).
+    /// `None` when the window is unknown. Matches opencode's `calculateCeiling`.
     pub fn ceiling(&self) -> Option<u64> {
         if self.window == 0 {
             return None;
@@ -105,10 +121,24 @@ impl Budget {
         Some(self.window.saturating_sub(reserve))
     }
 
-    /// Whether an estimated request size has reached the ceiling (so compaction
-    /// is due). Always `false` for an unknown window.
+    /// The effective compaction threshold: `min(ceiling, compact_at)`. The ceiling
+    /// always caps an explicit `compact_at`; an explicit `compact_at` applies even
+    /// when the window (hence the ceiling) is unknown; neither set ⇒ `None` (no
+    /// automatic compaction — the fail-safe).
+    pub fn threshold(&self) -> Option<u64> {
+        let compact_at = (self.compact_at > 0).then_some(self.compact_at);
+        match (self.ceiling(), compact_at) {
+            (Some(c), Some(a)) => Some(c.min(a)),
+            (Some(c), None) => Some(c),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether an estimated request size has reached the effective threshold (so
+    /// compaction is due). Always `false` when no threshold is set.
     pub fn is_due(&self, used: u64) -> bool {
-        self.ceiling().is_some_and(|c| used >= c)
+        self.threshold().is_some_and(|t| used >= t)
     }
 }
 
@@ -171,6 +201,29 @@ mod tests {
         assert!(b.is_due(200_000));
         // Unknown window never compacts, however large the estimate.
         assert!(!Budget::new(0).is_due(10_000_000));
+    }
+
+    #[test]
+    fn threshold_is_min_of_ceiling_and_compact_at() {
+        // 1M window (ceiling 891_290) + compact_at 800k → fold at 800k.
+        let b = Budget::new(1_048_576).with_compact_at(800_000);
+        assert_eq!(b.ceiling(), Some(891_290));
+        assert_eq!(b.threshold(), Some(800_000));
+        assert!(b.is_due(800_000));
+        assert!(!b.is_due(799_999));
+        // A small window's ceiling still caps a large compact_at.
+        let b = Budget::new(128_000).with_compact_at(800_000);
+        assert_eq!(b.threshold(), Some(108_800));
+        // Unknown window + explicit threshold → fold at that threshold.
+        let b = Budget::new(0).with_compact_at(200_000);
+        assert_eq!(b.ceiling(), None);
+        assert_eq!(b.threshold(), Some(200_000));
+        assert!(b.is_due(200_000));
+        // Nothing set → never due, not active.
+        assert_eq!(Budget::new(0).threshold(), None);
+        assert!(!Budget::new(0).is_active());
+        assert!(Budget::new(0).with_compact_at(100).is_active());
+        assert!(Budget::new(128_000).is_active());
     }
 
     #[test]

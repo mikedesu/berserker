@@ -242,9 +242,15 @@ impl<P: Provider> Agent<P> {
         self
     }
 
-    /// Set the model's context window (tokens) for budgeting; `0` disables it.
+    /// Set the model's context window (tokens) for budgeting; `0` = unknown.
     pub fn with_context_window(mut self, window: u64) -> Self {
-        self.budget = Budget::new(window);
+        self.budget.window = window;
+        self
+    }
+
+    /// Set the fold threshold (tokens); capped by the window ceiling, `0` = unset.
+    pub fn with_compact_at(mut self, compact_at: u64) -> Self {
+        self.budget.compact_at = compact_at;
         self
     }
 
@@ -333,10 +339,10 @@ impl<P: Provider> Agent<P> {
 
             // Report estimated context pressure before the attempt (Slice 2a:
             // display only; Slice 2b will compact here when due).
-            if self.budget.is_known() {
+            if self.budget.is_active() {
                 let tail = &messages[anchor_len.min(messages.len())..];
                 let used = context::estimate_used(system_tokens, last_usage, tail);
-                sink.on_context(used, self.budget.ceiling(), self.budget.window);
+                sink.on_context(used, self.budget.threshold(), self.budget.window);
             }
 
             // One attempt: stream and fold into a single assistant turn.
@@ -1084,7 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loop_reports_context_only_when_window_known() {
+    async fn loop_reports_effective_context_threshold() {
         #[derive(Default)]
         struct CtxSink {
             calls: usize,
@@ -1122,6 +1128,22 @@ mod tests {
         assert_eq!(sink.window, 128_000);
         assert_eq!(sink.ceiling, Some(108_800));
         assert!(sink.used > 0);
+
+        // A configured compact_at below the ceiling is reported as the threshold.
+        let agent = Agent::new(
+            FakeProvider::new(script()),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_window(1_048_576)
+        .with_compact_at(800_000);
+        let mut messages = vec![Message::user("q")];
+        let mut sink = CtxSink::default();
+        agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(sink.calls, 1);
+        assert_eq!(sink.ceiling, Some(800_000));
+        assert_eq!(sink.window, 1_048_576);
 
         // Unknown window (the default) → never reported.
         let agent = Agent::new(

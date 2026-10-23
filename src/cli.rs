@@ -41,6 +41,10 @@ pub struct Cli {
     #[arg(long = "context-window", global = true)]
     pub context_window: Option<u64>,
 
+    /// Fold context at this many tokens (capped by the window ceiling; 0 = ceiling only).
+    #[arg(long = "compact-at", global = true)]
+    pub compact_at: Option<u64>,
+
     #[command(subcommand)]
     pub command: Commands,
 }

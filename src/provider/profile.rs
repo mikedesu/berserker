@@ -82,6 +82,17 @@ impl Profile {
         }
     }
 
+    /// Default `compact_at`: the token threshold at which context is folded,
+    /// capped by the window ceiling. `0` = unset (fold only at the ceiling). On
+    /// deepseek-flash the 1M window's ~891k ceiling rarely fires and a near-window
+    /// request is costly, so fold earlier by default. Overridable in config.
+    pub fn default_compact_at(self) -> u64 {
+        match self {
+            Profile::Deepseek => 800_000,
+            Profile::Openai | Profile::Openrouter | Profile::Local => 0,
+        }
+    }
+
     /// All profile names, for error messages.
     pub const ALL: &'static [&'static str] = &["deepseek", "openrouter", "openai", "local"];
 }

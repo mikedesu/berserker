@@ -32,6 +32,9 @@ pub struct Config {
     /// Model context window in tokens, for budgeting/compaction; `0` = unknown
     /// (automatic compaction disabled).
     pub context_window: u64,
+    /// Token threshold at which context is folded (capped by the window ceiling);
+    /// `0` = unset (fold only at the ceiling).
+    pub compact_at: u64,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -51,6 +54,7 @@ pub struct ProviderFile {
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub context_window: Option<u64>,
+    pub compact_at: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -70,6 +74,7 @@ pub struct Overrides {
     pub scope: Vec<String>,
     pub bb_handle: Option<String>,
     pub context_window: Option<u64>,
+    pub compact_at: Option<u64>,
 }
 
 impl Config {
@@ -131,6 +136,13 @@ impl Config {
             .or(file.provider.context_window)
             .unwrap_or_else(|| profile.default_context_window());
 
+        // Same precedence (0 = unset ⇒ fold only at the window ceiling).
+        let compact_at = cli
+            .compact_at
+            .or_else(|| get_env("BERSERKER_COMPACT_AT").and_then(|s| s.parse().ok()))
+            .or(file.provider.compact_at)
+            .unwrap_or_else(|| profile.default_compact_at());
+
         Ok(Config {
             profile,
             base_url,
@@ -140,6 +152,7 @@ impl Config {
             bb_handle,
             bb_header,
             context_window,
+            compact_at,
         })
     }
 }
@@ -376,5 +389,34 @@ mod tests {
             .context_window,
             3000
         );
+    }
+
+    #[test]
+    fn compact_at_defaults_to_profile_and_overrides() {
+        // deepseek default 800k
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.compact_at, 800_000);
+        // openai default is 0 (unset ⇒ ceiling only)
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                profile: Some("openai".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.compact_at, 0);
+        // cli beats env beats default
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_COMPACT_AT", "500000")]),
+            Overrides {
+                compact_at: Some(123_456),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.compact_at, 123_456);
     }
 }

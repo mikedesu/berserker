@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
         scope: cli.scope,
         bb_handle: cli.bb_handle,
         context_window: cli.context_window,
+        compact_at: cli.compact_at,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -337,7 +338,8 @@ async fn run_agent(
     let policy = EngagementPolicy::new(workdir, cfg.scope.clone());
     let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
         .with_approver(Box::new(StdinApprover))
-        .with_context_window(cfg.context_window);
+        .with_context_window(cfg.context_window)
+        .with_compact_at(cfg.compact_at);
     if prompted {
         agent = agent.with_protocol(ToolProtocol::Prompted);
     }
