@@ -49,6 +49,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub prompted: bool,
 
+    /// Enable the `remember` tool so the agent can persist facts to long-term memory.
+    #[arg(long, global = true)]
+    pub remember: bool,
+
     /// Override the model's context window in tokens (0 = unknown; disables auto-compaction).
     #[arg(long = "context-window", global = true)]
     pub context_window: Option<u64>,

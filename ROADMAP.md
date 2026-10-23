@@ -323,14 +323,21 @@ file reach the system prompt):**
       flagged; capped read stops at the limit.
 
 **Slice 3b — `remember` tool (opt-in `--remember`; runnable: agent persists a
-fact, next run sees it):**
-- [ ] `RememberTool { dir }`, params `{ fact, topic? }`: sanitized kebab filename,
-      **path-traversal hardened** (reject `.`/`..`, `/`, `\0`, Windows `\`/`:`,
-      reserved device names — before touching disk), append/create a `.md` in the
-      memory dir, confirmation string. Registered **only** when `--remember`;
-      `EngagementPolicy` already default-allows.
-- [ ] Tests: writes into the dir; traversal / reserved-name / absolute-path topics
-      rejected (stay in-dir); append vs new; round-trips through `load_memory`.
+fact, next run sees it):** ✅ **DONE (uncommitted; 128 lib + 8 bin tests,
+`clippy -D` + `fmt` clean).**
+- [x] `RememberTool { dir }`, params `{ fact, topic? }`: the `topic` is reduced to
+      a single safe `[a-z0-9-]` path component (`topic_filename`), so `/`, `\`,
+      `:`, `\0`, `.`/`..` cannot survive — the write is **confined to the memory
+      dir** by construction (no post-hoc canonicalize needed). Appends (blank-line
+      separated) so notes under a topic accumulate; empty `fact` is `BadArgs`.
+      Registered **only** when `--remember`; `EngagementPolicy` already
+      default-allows. (Reserved Windows device names — CON/NUL/… — are NOT
+      special-cased: berserker is Linux-first, where they are ordinary filenames;
+      revisit if a cross-platform build lands.)
+- [x] Tests: `topic_filename` sanitizes + blocks traversal/separators + caps
+      length; `execute` writes within the dir, appends a second fact to the same
+      topic file, round-trips through `memory::load_memory`; a `../escape` topic
+      stays in-dir; empty fact rejected.
 
 **Slice 3c — prompt versioning in SQLite (runnable: edit `BERSERKER.md` →
 snapshot; revert restores):**
