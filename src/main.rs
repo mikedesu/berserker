@@ -37,6 +37,7 @@ use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
 use berserker::tools::http::HttpFetchTool;
+use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
 use uuid::Uuid;
@@ -103,6 +104,7 @@ async fn main() -> Result<()> {
                 vec![Message::user(task)],
                 display,
                 cli.prompted,
+                cli.remember,
                 persist,
             )
             .await?;
@@ -134,6 +136,7 @@ async fn main() -> Result<()> {
                 messages,
                 display,
                 cli.prompted,
+                cli.remember,
                 Some((store, id, persisted)),
             )
             .await?;
@@ -253,10 +256,11 @@ fn report_usage(cfg: &Config, usage: Option<Usage>) {
         let cost = pricing::estimate_usd(&cfg.model, &u)
             .map(|c| format!(" · ~${c:.6} (est)"))
             .unwrap_or_default();
-        eprintln!(
+        let body = format!(
             "[tokens] prompt={} completion={} total={}{cost}",
             u.prompt_tokens, u.completion_tokens, u.total_tokens
         );
+        eprintln!("{}", style::paint(Role::Usage, &body, stderr_color()));
     }
 }
 
@@ -318,6 +322,7 @@ async fn run_agent(
     mut messages: Vec<Message>,
     display: DisplayOpts,
     prompted: bool,
+    remember: bool,
     persist: Option<(Store, String, usize)>,
 ) -> Result<()> {
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
@@ -332,6 +337,14 @@ async fn run_agent(
         cfg.bb_header.clone(),
         cfg.bb_handle.clone(),
     )));
+    // Opt-in: the agent may persist facts to the memory layer (higher-privilege,
+    // survives sessions) only when the operator enables it.
+    if remember {
+        match memory::memory_dir() {
+            Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
+            None => eprintln!("[remember] no memory directory available; --remember disabled"),
+        }
+    }
 
     let workdir = std::env::current_dir()
         .context("resolving the working directory")?

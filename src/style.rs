@@ -15,6 +15,8 @@ pub enum Role {
     Blocked,
     Prompt,
     Dim,
+    /// Token-usage / cost accounting line (`[tokens] …`).
+    Usage,
 }
 
 impl Role {
@@ -27,6 +29,9 @@ impl Role {
             Role::Blocked => "⛔",
             Role::Prompt => "⚠",
             Role::Dim => "·",
+            // Not rendered (the usage line uses `paint`, which omits the glyph);
+            // defined so the role is complete and its glyph stays distinct.
+            Role::Usage => "Σ",
         }
     }
 
@@ -40,6 +45,7 @@ impl Role {
             Role::Blocked => "1;31", // bold red
             Role::Prompt => "1;33",  // bold yellow
             Role::Dim => "2",        // dim
+            Role::Usage => "35",     // magenta
         }
     }
 }
@@ -93,6 +99,7 @@ mod tests {
             Role::Blocked,
             Role::Prompt,
             Role::Dim,
+            Role::Usage,
         ];
         let glyphs: std::collections::HashSet<_> = roles.iter().map(|r| r.glyph()).collect();
         assert_eq!(glyphs.len(), roles.len());
