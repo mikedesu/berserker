@@ -12,7 +12,7 @@
 
 mod cli;
 
-use std::io::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ use berserker::pricing;
 use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
+use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
@@ -293,6 +294,7 @@ struct TtySink {
     in_reasoning: bool,
     wrote_answer: bool,
     stream: bool,
+    color: bool,
     answer: String,
 }
 
@@ -302,6 +304,7 @@ impl TtySink {
             in_reasoning: false,
             wrote_answer: false,
             stream,
+            color: stderr_color(),
             answer: String::new(),
         }
     }
@@ -326,7 +329,7 @@ impl TtySink {
 impl EventSink for TtySink {
     fn on_reasoning(&mut self, text: &str) {
         if !self.in_reasoning {
-            eprint!("[thinking] ");
+            eprint!("{} ", style::paint(Role::Dim, "· [thinking]", self.color));
             self.in_reasoning = true;
         }
         eprint!("{text}");
@@ -344,15 +347,29 @@ impl EventSink for TtySink {
     }
     fn on_tool_call(&mut self, name: &str, args: &str) {
         self.end_reasoning();
-        eprintln!("↳ {name} {}", one_line(args, 160));
+        let body = format!("{name} {}", one_line(args, 160));
+        eprintln!("{}", style::line(Role::ToolCall, &body, self.color));
     }
     fn on_tool_result(&mut self, name: &str, result: &str, ok: bool) {
-        let tag = if ok { "ok" } else { "error" };
-        eprintln!("  [{name}: {tag}] {}", one_line(result, 200));
+        let (role, body) = if ok {
+            (Role::Ok, format!("{name}  {}", one_line(result, 200)))
+        } else {
+            (
+                Role::Error,
+                format!("{name} failed  {}", one_line(result, 200)),
+            )
+        };
+        eprintln!("{}", style::line(role, &body, self.color));
     }
     fn on_blocked(&mut self, name: &str, reason: &str) {
-        eprintln!("  [{name}: blocked] {reason}");
+        let body = format!("{name} blocked  {reason}");
+        eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
+}
+
+/// Whether to emit ANSI color on stderr (it is a TTY, and `NO_COLOR` is unset).
+fn stderr_color() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
 /// Collapse whitespace and truncate, for a one-line activity preview. The full
@@ -374,7 +391,8 @@ struct StdinApprover;
 #[async_trait::async_trait]
 impl Approver for StdinApprover {
     async fn approve(&self, prompt: &str) -> bool {
-        eprintln!("\n⚠ berserker needs approval: {prompt}");
+        let body = format!("berserker needs approval: {prompt}");
+        eprintln!("\n{}", style::line(Role::Prompt, &body, stderr_color()));
         eprint!("  allow this file for the rest of the session? [y/N] ");
         let _ = std::io::stderr().flush();
         let line = tokio::task::spawn_blocking(|| {
