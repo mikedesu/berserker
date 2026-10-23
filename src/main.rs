@@ -58,6 +58,7 @@ async fn main() -> Result<()> {
         base_url: cli.base_url,
         scope: cli.scope,
         bb_handle: cli.bb_handle,
+        context_window: cli.context_window,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -335,7 +336,8 @@ async fn run_agent(
     };
     let policy = EngagementPolicy::new(workdir, cfg.scope.clone());
     let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
-        .with_approver(Box::new(StdinApprover));
+        .with_approver(Box::new(StdinApprover))
+        .with_context_window(cfg.context_window);
     if prompted {
         agent = agent.with_protocol(ToolProtocol::Prompted);
     }
@@ -503,6 +505,19 @@ impl EventSink for TtySink {
         let body = format!("{name} blocked  {reason}");
         eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
+    fn on_context(&mut self, used: u64, ceiling: Option<u64>, window: u64) {
+        self.end_reasoning();
+        let (ceil, pct) = match ceiling {
+            Some(c) if c > 0 => (fmt_tokens(c), format!(" ({}%)", (used * 100 / c).min(999))),
+            _ => ("?".to_string(), String::new()),
+        };
+        let body = format!(
+            "[context] {}/{ceil} tok{pct} · window {}",
+            fmt_tokens(used),
+            fmt_tokens(window)
+        );
+        eprintln!("{}", style::line(Role::Dim, &body, self.color));
+    }
 }
 
 /// Whether to emit ANSI color on stderr (it is a TTY, and `NO_COLOR` is unset).
@@ -519,6 +534,18 @@ fn one_line(text: &str, max: usize) -> String {
         format!("{kept}…")
     } else {
         flat
+    }
+}
+
+/// Compact token count for the `[context]` line: `840`→"840", `128000`→"128.0k",
+/// `1048576`→"1.0M".
+fn fmt_tokens(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
     }
 }
 

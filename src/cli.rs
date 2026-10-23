@@ -37,6 +37,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub prompted: bool,
 
+    /// Override the model's context window in tokens (0 = unknown; disables auto-compaction).
+    #[arg(long = "context-window", global = true)]
+    pub context_window: Option<u64>,
+
     #[command(subcommand)]
     pub command: Commands,
 }

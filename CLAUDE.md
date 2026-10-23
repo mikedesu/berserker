@@ -122,8 +122,9 @@ the operator rather than proceeding.
   optional), `Authorization: Bearer $DEEPSEEK_API_KEY`. `deepseek-chat` supports
   function-calling; `deepseek-reasoner` returns `reasoning_content` and may
   **not** support tools/JSON mode — the harness must degrade gracefully to the
-  prompted tool path. ~64K context window. Verify current model names + pricing
-  in the live docs; keep them in config.
+  prompted tool path. `deepseek-flash` (V4.1) has a native **1,048,576-token (1M)**
+  context window (the old "~64K" figure is stale). Verify current model names +
+  pricing in the live docs; keep them in config.
 - **OpenRouter:** base `https://openrouter.ai/api/v1`, `Authorization: Bearer
   $OPENROUTER_API_KEY`, optional `HTTP-Referer` / `X-Title` headers; gateway to
   many models with the same contract.

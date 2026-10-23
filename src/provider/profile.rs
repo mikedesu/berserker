@@ -67,6 +67,21 @@ impl Profile {
         !matches!(self, Profile::Local)
     }
 
+    /// Default context window (tokens) — a seed for the profile's default model.
+    /// The real limit is model-specific and configurable (`context_window`);
+    /// `0` means unknown, which disables automatic compaction (fail-safe).
+    /// Verify against live docs / models.dev; never hardcode a per-model limit.
+    pub fn default_context_window(self) -> u64 {
+        match self {
+            // DeepSeek V4.1 Flash — native 1,048,576-token (1M) window
+            // (operator-confirmed; the CLAUDE.md "~64K" note is stale).
+            Profile::Deepseek => 1_048_576,
+            Profile::Openai => 128_000,
+            // Varies by the routed / local model — unknown until configured.
+            Profile::Openrouter | Profile::Local => 0,
+        }
+    }
+
     /// All profile names, for error messages.
     pub const ALL: &'static [&'static str] = &["deepseek", "openrouter", "openai", "local"];
 }

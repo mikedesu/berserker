@@ -29,6 +29,9 @@ pub struct Config {
     pub bb_handle: Option<String>,
     /// Name of the self-ID header (default `X-Bug-Bounty`).
     pub bb_header: String,
+    /// Model context window in tokens, for budgeting/compaction; `0` = unknown
+    /// (automatic compaction disabled).
+    pub context_window: u64,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -47,6 +50,7 @@ pub struct ProviderFile {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,6 +69,7 @@ pub struct Overrides {
     pub base_url: Option<String>,
     pub scope: Vec<String>,
     pub bb_handle: Option<String>,
+    pub context_window: Option<u64>,
 }
 
 impl Config {
@@ -119,6 +124,13 @@ impl Config {
             .header
             .unwrap_or_else(|| "X-Bug-Bounty".to_string());
 
+        // CLI > env > file > profile default (0 = unknown ⇒ no auto-compaction).
+        let context_window = cli
+            .context_window
+            .or_else(|| get_env("BERSERKER_CONTEXT_WINDOW").and_then(|s| s.parse().ok()))
+            .or(file.provider.context_window)
+            .unwrap_or_else(|| profile.default_context_window());
+
         Ok(Config {
             profile,
             base_url,
@@ -127,6 +139,7 @@ impl Config {
             scope,
             bb_handle,
             bb_header,
+            context_window,
         })
     }
 }
@@ -315,5 +328,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.scope, vec!["cli.example".to_string()]);
+    }
+
+    #[test]
+    fn context_window_defaults_to_profile() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.context_window, 1_048_576); // deepseek-flash native window
+    }
+
+    #[test]
+    fn context_window_precedence_cli_over_env_over_file() {
+        let cw = |cw: u64| {
+            file_with(ProviderFile {
+                context_window: Some(cw),
+                ..Default::default()
+            })
+        };
+        // file only
+        assert_eq!(
+            Config::resolve(cw(1000), |_| None, Overrides::default())
+                .unwrap()
+                .context_window,
+            1000
+        );
+        // env beats file
+        assert_eq!(
+            Config::resolve(
+                cw(1000),
+                env_from(&[("BERSERKER_CONTEXT_WINDOW", "2000")]),
+                Overrides::default()
+            )
+            .unwrap()
+            .context_window,
+            2000
+        );
+        // cli beats env and file
+        assert_eq!(
+            Config::resolve(
+                cw(1000),
+                env_from(&[("BERSERKER_CONTEXT_WINDOW", "2000")]),
+                Overrides {
+                    context_window: Some(3000),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .context_window,
+            3000
+        );
     }
 }

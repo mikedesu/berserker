@@ -17,6 +17,7 @@ use std::path::Path;
 use futures_util::StreamExt;
 
 use crate::authorize::{Approver, Authorizer, Effect, Invocation};
+use crate::context::{self, Budget};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
     FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, ToolSpec,
@@ -37,6 +38,10 @@ pub trait EventSink {
     fn on_tool_call(&mut self, _name: &str, _args: &str) {}
     fn on_tool_result(&mut self, _name: &str, _result: &str, _ok: bool) {}
     fn on_blocked(&mut self, _name: &str, _reason: &str) {}
+    /// Estimated context use before an attempt: `used` tokens against `ceiling`
+    /// (the compaction threshold, `None` if the window is unknown) within
+    /// `window`. Emitted only when a context window is configured.
+    fn on_context(&mut self, _used: u64, _ceiling: Option<u64>, _window: u64) {}
 }
 
 /// Accumulates streamed events into one assistant turn (the fold reducer).
@@ -203,6 +208,7 @@ pub struct Agent<P: Provider> {
     system: SystemPrompt,
     protocol: ToolProtocol,
     recorder: Box<dyn Recorder>,
+    budget: Budget,
 }
 
 impl<P: Provider> Agent<P> {
@@ -226,11 +232,19 @@ impl<P: Provider> Agent<P> {
             protocol: ToolProtocol::Native,
             // Safe default: persist nothing until a real recorder is wired in.
             recorder: Box::new(NullRecorder),
+            // Unknown window by default ⇒ no budgeting/compaction until configured.
+            budget: Budget::new(0),
         }
     }
 
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps;
+        self
+    }
+
+    /// Set the model's context window (tokens) for budgeting; `0` disables it.
+    pub fn with_context_window(mut self, window: u64) -> Self {
+        self.budget = Budget::new(window);
         self
     }
 
@@ -287,11 +301,17 @@ impl<P: Provider> Agent<P> {
                 crate::prompt::prompted_tools_preamble(&specs)
             )
         };
+        let system_tokens = context::estimate(&system_text);
         let system_message = Message::system(system_text);
         let tools_arg: &[ToolSpec] = if native { &specs } else { &[] };
 
         let mut steps = 0usize;
         let mut usage = Usage::default();
+        // Context budgeting: anchor on the last turn's measured usage (which
+        // already counts the system prompt + history up to there) and estimate
+        // only the messages appended since (`messages[anchor_len..]`).
+        let mut last_usage: Option<Usage> = None;
+        let mut anchor_len = 0usize;
 
         loop {
             // At the step budget, force a final text-only turn (the wrap-up).
@@ -310,6 +330,14 @@ impl<P: Provider> Agent<P> {
             } else {
                 ToolChoice::Auto
             };
+
+            // Report estimated context pressure before the attempt (Slice 2a:
+            // display only; Slice 2b will compact here when due).
+            if self.budget.is_known() {
+                let tail = &messages[anchor_len.min(messages.len())..];
+                let used = context::estimate_used(system_tokens, last_usage, tail);
+                sink.on_context(used, self.budget.ceiling(), self.budget.window);
+            }
 
             // One attempt: stream and fold into a single assistant turn.
             let mut full = Vec::with_capacity(messages.len() + 1);
@@ -335,6 +363,11 @@ impl<P: Provider> Agent<P> {
             }
 
             self.push_recorded(messages, turn.to_message());
+            // Advance the budgeting anchor to this measured turn.
+            if let Some(u) = turn.usage {
+                last_usage = Some(u);
+                anchor_len = messages.len();
+            }
 
             if wrap_up {
                 return Ok(RunOutcome {
@@ -1048,5 +1081,58 @@ mod tests {
                 .iter()
                 .any(|m| m.reasoning_content.as_deref() == Some("let me think"))
         );
+    }
+
+    #[tokio::test]
+    async fn loop_reports_context_only_when_window_known() {
+        #[derive(Default)]
+        struct CtxSink {
+            calls: usize,
+            used: u64,
+            ceiling: Option<u64>,
+            window: u64,
+        }
+        impl EventSink for CtxSink {
+            fn on_context(&mut self, used: u64, ceiling: Option<u64>, window: u64) {
+                self.calls += 1;
+                self.used = used;
+                self.ceiling = ceiling;
+                self.window = window;
+            }
+        }
+        let script = || {
+            vec![vec![
+                StreamEvent::Content("hi".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ]]
+        };
+
+        // Known window → reported once, with the ceiling and a positive estimate.
+        let agent = Agent::new(
+            FakeProvider::new(script()),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_window(128_000);
+        let mut messages = vec![Message::user("q")];
+        let mut sink = CtxSink::default();
+        agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(sink.calls, 1);
+        assert_eq!(sink.window, 128_000);
+        assert_eq!(sink.ceiling, Some(108_800));
+        assert!(sink.used > 0);
+
+        // Unknown window (the default) → never reported.
+        let agent = Agent::new(
+            FakeProvider::new(script()),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("q")];
+        let mut sink = CtxSink::default();
+        agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(sink.calls, 0);
     }
 }

@@ -196,17 +196,56 @@ tested in the first slice. Three vertical slices, each runnable, tests with code
       reconstructs an identical `Vec<Message>`; recorder appends from `start_seq`
       and checkpoints; the loop drives the recorder (3 msgs, 1 checkpoint@step 1).
 
-**Slice 2 — Context: history store + token budgeting + two-tier compaction:**
-- [ ] `context_window` on `Profile`/`Config` (DeepSeek ~64K default; never
-      hardcoded per-model; `--context-window` override).
-- [ ] History store with token budgeting against that window.
-- [ ] **Two-tier compaction:** tier-1 mechanical token-window trim (guaranteed
-      fit) **plus** tier-2 lean semantic fold — summarize the settled span into a
-      digest, cache by span signature, persist to the session DB; **raw messages
-      are never dropped**, only what is *sent to the model* is folded. The loop
-      assembles each request within budget (system + digest(s) + live frontier).
-- [ ] Tests: budgeting math; compaction keeps the frontier and folds the tail; a
-      digest is reused on an identical signature.
+**Slice 2 — Context: token budgeting + two-tier compaction.** Design validated
+against opencode (`packages/core/src/session/compaction.ts`, `util/token.ts`).
+Two vertical steps.
+
+*Design (locked):* **never tokenize the whole history.** Anchor on the real
+`Usage` the provider already reports (Phase 1 `StreamEvent::Usage`, incl. DeepSeek
+cache tokens) at the last assistant turn, and estimate only the text added since
+with a `len/4` heuristic (opencode's `Token.estimate`). The **ceiling** = the
+context window minus a reply reserve (`window − max(15%·window, 16k)`, opencode's
+`calculateCeiling`); compaction is **due** when `measured + estimated ≥ ceiling`.
+An unknown/`0` window ⇒ never auto-compact (fail-safe). Keeping the folded prefix
+stable until due also preserves DeepSeek's context cache (cost saver).
+
+**Slice 2a — budgeting + accounting (runnable: shows context pressure):**
+✅ **DONE (uncommitted; 103 tests, `clippy -D` + `fmt` clean).**
+- [x] `context_window` on `Profile`/`Config` (+ `--context-window`,
+      `BERSERKER_CONTEXT_WINDOW`). Profile defaults: deepseek **1,048,576 (1M)**
+      (deepseek-flash native window, operator-confirmed), openai 128K,
+      openrouter/local `0` = unknown ⇒ no auto-compaction. Never hardcode a
+      per-model limit elsewhere; override in config.
+- [x] `context` module: `estimate(text)=ceil(len/4)`; `estimate_message`;
+      `estimate_used(system, anchor_usage, tail)` = measured total (or the
+      prompt+completion split) + `len/4` of the unmeasured tail; `Budget` with
+      `ceiling()` = `window − max(15%,16k)` and `is_due`.
+- [x] Loop anchors on each turn's `Usage` (`anchor_len`), emits
+      `EventSink::on_context` before every attempt; `TtySink` renders a dim,
+      glyph-first `[context] used/ceiling tok (pct) · window` line on stderr.
+- [x] Tests: estimate + ceiling + `is_due` math; unknown window never due;
+      `estimate_used` anchors on the measured total; config precedence
+      (CLI>env>file>profile); the loop reports context only when the window is
+      known.
+
+**Slice 2b — two-tier compaction (runnable: long runs compact, don't overflow):**
+- [ ] Tier-2 semantic fold: when due, summarize the **settled prefix**
+      (everything older than the newest `keep`≈15k tokens, kept verbatim) into a
+      structured digest via one LLM call (house template: objective / decisions /
+      work-state / next-move / files). Persist it in the session DB
+      (`digests(session_id, covers_through_seq, text, tokens, created)`); **raw
+      messages are never dropped** — the assembler sends `digest +
+      messages[covers_through_seq+1..]`, so only what is *sent* is folded.
+- [ ] Tier-1 mechanical trim: the guaranteed-fit fallback when even the
+      summarized request overflows (or a summary is unavailable) — drop oldest
+      *sent* messages to fit, never touching the stored transcript.
+- [ ] Loop integration: assemble each request within the ceiling (system + newest
+      digest + live frontier); compact when due; on a provider context-overflow
+      error, compact and retry. `migrate` adds the `digests` table (and, if we
+      persist anchors, `messages.tokens`) — additive, idempotent.
+- [ ] Tests: compaction keeps the frontier and folds the prefix; the digest
+      persists and is reused on reload (resume); raw messages survive; a too-long
+      request falls back to tier-1 trim.
 
 **Slice 3 — Persistent memory files + prompt versioning:**
 - [ ] Persistent memory files (facts that survive sessions):
@@ -220,11 +259,16 @@ tested in the first slice. Three vertical slices, each runnable, tests with code
       displacing the safety tails; an edited body creates a new version; `revert`
       restores a prior one.
 
-**Decisions to confirm before Slice 2** (deferred — they don't affect Slice 1):
-- Token counting: heuristic (usage-calibrated) vs a tokenizer crate. *Leaning
-  heuristic* — no official DeepSeek tokenizer crate; calibrate from real `Usage`.
-- Tier-2 semantic fold now (over-budget-only, cached) vs mechanical trim only
-  this phase. *Leaning include it* — the full two-tier design is the point.
+**Slice-2 decisions (RESOLVED 2026-10-23, from opencode's source):**
+- Token counting: **heuristic, usage-anchored** — the provider's real `Usage` for
+  the measured prefix + `len/4` for the unmeasured tail (opencode `util/token.ts`
+  is literally `len/4`). No tokenizer crate.
+- Tier-2 semantic fold: **included**, triggered at the ceiling only; the digest is
+  persisted and reused on resume; raw messages are never dropped. Tier-1
+  mechanical trim is the guaranteed-fit fallback.
+- `context_window` default for deepseek-flash = **1,048,576 (1M)**
+  (operator-confirmed 2026-10-23); openai 128K; openrouter/local unknown.
+  Overridable via config / `--context-window`.
 
 **Done when:** a session can be killed mid-task and resumed with full state.
 
