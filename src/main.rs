@@ -31,6 +31,7 @@ use berserker::pricing;
 use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
+use berserker::redact::{self, Redactor};
 use berserker::session::{SessionStatus, SqliteRecorder, Store};
 use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
@@ -71,17 +72,26 @@ async fn main() -> Result<()> {
         no_thinking: cli.no_thinking,
         no_tools: cli.no_tools,
     };
+    // Redacted livestream mode: when on, every display sink masks sensitive
+    // tokens (the model + session store keep full fidelity). `None` = off.
+    let redactor = make_redactor(cli.redacted, cli.redact_words.as_deref(), &cfg)?;
 
     match cli.command {
         Commands::Chat { prompt } => {
             tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat");
             let provider = build_provider(&cfg)?;
-            let outcome = stream_turn(&provider, &[Message::user(prompt)], stream).await?;
+            let outcome = stream_turn(
+                &provider,
+                &[Message::user(prompt)],
+                stream,
+                redactor.as_deref(),
+            )
+            .await?;
             report_usage(&cfg, outcome.usage);
         }
         Commands::Repl => {
             let provider = build_provider(&cfg)?;
-            run_repl(&provider, &cfg, stream).await?;
+            run_repl(&provider, &cfg, stream, redactor.as_deref()).await?;
         }
         Commands::Run { task, session } => {
             let provider = build_provider(&cfg)?;
@@ -102,9 +112,12 @@ async fn main() -> Result<()> {
                 provider,
                 &cfg,
                 vec![Message::user(task)],
-                display,
-                cli.prompted,
-                cli.remember,
+                RunOpts {
+                    display,
+                    prompted: cli.prompted,
+                    remember: cli.remember,
+                    redactor,
+                },
                 persist,
             )
             .await?;
@@ -134,9 +147,12 @@ async fn main() -> Result<()> {
                 provider,
                 &cfg,
                 messages,
-                display,
-                cli.prompted,
-                cli.remember,
+                RunOpts {
+                    display,
+                    prompted: cli.prompted,
+                    remember: cli.remember,
+                    redactor,
+                },
                 Some((store, id, persisted)),
             )
             .await?;
@@ -164,6 +180,35 @@ fn build_provider(cfg: &Config) -> Result<OpenAiCompatible> {
     ))
 }
 
+/// Build the output redactor when `--redacted` is set, seeding program-name
+/// detection from the engagement scope and adding any operator word list. `None`
+/// when redaction is off. Shared (via `Arc`) across every display sink.
+fn make_redactor(
+    redacted: bool,
+    words_path: Option<&std::path::Path>,
+    cfg: &Config,
+) -> Result<Option<Arc<Redactor>>> {
+    if !redacted {
+        return Ok(None);
+    }
+    let words = match words_path {
+        Some(p) => redact::parse_wordlist(
+            &std::fs::read_to_string(p)
+                .with_context(|| format!("reading redaction word list {}", p.display()))?,
+        ),
+        None => Vec::new(),
+    };
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            "REDACTED output mode — streaming masked; model + session keep full fidelity",
+            stderr_color(),
+        )
+    );
+    Ok(Some(Arc::new(redact::build_for(&cfg.scope, &words))))
+}
+
 /// Result of streaming one assistant turn to the terminal.
 struct TurnOutcome {
     content: String,
@@ -174,17 +219,29 @@ struct TurnOutcome {
 /// Stream one completion. The answer goes to stdout — live when `stream`, or
 /// buffered and printed once at the end when not. Reasoning goes to stderr.
 /// Cancellable with Ctrl-C. Used by `chat`/`repl`, which advertise no tools.
+///
+/// When `redactor` is `Some`, output is **forced to buffer** (token-by-token
+/// streaming can't be safely masked — a sensitive token could split across two
+/// chunks) and the complete reasoning block and answer are masked before they
+/// are shown. The returned `content` stays **raw** — history/model fidelity is
+/// never redacted; only the display is.
 async fn stream_turn(
     provider: &OpenAiCompatible,
     messages: &[Message],
     stream: bool,
+    redactor: Option<&Redactor>,
 ) -> Result<TurnOutcome> {
     let mut events = provider
         .chat_stream(messages, &[], ToolChoice::Auto)
         .await
         .context("starting completion stream")?;
 
+    // Redaction forces buffering so a token can never leak split across chunks.
+    let live_reasoning = redactor.is_none();
+    let live_content = stream && redactor.is_none();
+
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut usage = None;
     let mut cancelled = false;
     let mut in_reasoning = false;
@@ -197,12 +254,16 @@ async fn stream_turn(
         tokio::select! {
             item = events.next() => match item {
                 Some(Ok(StreamEvent::Reasoning(r))) => {
-                    if !in_reasoning {
-                        eprint!("[thinking] ");
-                        in_reasoning = true;
+                    if live_reasoning {
+                        if !in_reasoning {
+                            eprint!("[thinking] ");
+                            in_reasoning = true;
+                        }
+                        eprint!("{r}");
+                        let _ = std::io::stderr().flush();
+                    } else {
+                        reasoning.push_str(&r); // buffered, masked + emitted whole below
                     }
-                    eprint!("{r}");
-                    let _ = std::io::stderr().flush();
                 }
                 Some(Ok(StreamEvent::Content(c))) => {
                     if in_reasoning {
@@ -210,7 +271,7 @@ async fn stream_turn(
                         in_reasoning = false;
                     }
                     content.push_str(&c);
-                    if stream {
+                    if live_content {
                         let _ = write!(out, "{c}");
                         let _ = out.flush();
                     }
@@ -239,8 +300,17 @@ async fn stream_turn(
     if in_reasoning {
         eprintln!();
     }
-    if !stream && !cancelled {
-        let _ = write!(out, "{content}"); // buffered: print the whole answer at once
+    // Buffered reasoning (redacted mode): emit the whole block, masked, as one
+    // `[thinking] … [/thinking]` so a split token can't leak.
+    if !live_reasoning && !cancelled && !reasoning.is_empty() {
+        eprintln!(
+            "[thinking]\n{}\n[/thinking]",
+            redact::mask_opt(redactor, reasoning.trim_end())
+        );
+    }
+    if !live_content && !cancelled {
+        // Buffered: print the whole answer at once (masked in redacted mode).
+        let _ = write!(out, "{}", redact::mask_opt(redactor, &content));
     }
     let _ = writeln!(out); // newline after the answer
     let _ = out.flush();
@@ -267,7 +337,12 @@ fn report_usage(cfg: &Config, usage: Option<Usage>) {
 
 /// Interactive multi-turn chat. History lives in memory; Ctrl-C cancels the
 /// current generation; Ctrl-D or `/exit` quits; `/reset` clears history.
-async fn run_repl(provider: &OpenAiCompatible, cfg: &Config, stream: bool) -> Result<()> {
+async fn run_repl(
+    provider: &OpenAiCompatible,
+    cfg: &Config,
+    stream: bool,
+    redactor: Option<&Redactor>,
+) -> Result<()> {
     eprintln!(
         "berserker repl — profile={} model={}. /exit or Ctrl-D to quit, /reset to clear.",
         cfg.profile.as_str(),
@@ -300,7 +375,7 @@ async fn run_repl(provider: &OpenAiCompatible, cfg: &Config, stream: bool) -> Re
         }
 
         history.push(Message::user(input.to_string()));
-        let outcome = stream_turn(provider, &history, stream).await?;
+        let outcome = stream_turn(provider, &history, stream, redactor).await?;
         if !outcome.cancelled && !outcome.content.is_empty() {
             history.push(Message::assistant(outcome.content.clone()));
         } else {
@@ -321,11 +396,15 @@ async fn run_agent(
     provider: OpenAiCompatible,
     cfg: &Config,
     mut messages: Vec<Message>,
-    display: DisplayOpts,
-    prompted: bool,
-    remember: bool,
+    opts: RunOpts,
     persist: Option<(Store, String, usize)>,
 ) -> Result<()> {
+    let RunOpts {
+        display,
+        prompted,
+        remember,
+        redactor,
+    } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
 
     let mut registry = ToolRegistry::new();
@@ -399,7 +478,7 @@ async fn run_agent(
         }
     }
 
-    let mut sink = TtySink::new(display);
+    let mut sink = TtySink::new(display, redactor);
     let outcome = agent.run(&mut messages, &mut sink).await?;
     sink.finish();
 
@@ -511,6 +590,16 @@ struct DisplayOpts {
     quiet: bool,
     no_thinking: bool,
     no_tools: bool,
+}
+
+/// Everything the agentic `run`/`resume` path needs beyond the transcript: how to
+/// display activity, the tool-call protocol, whether the `remember` tool is live,
+/// and the optional output redactor. Bundled so `run_agent` stays readable.
+struct RunOpts {
+    display: DisplayOpts,
+    prompted: bool,
+    remember: bool,
+    redactor: Option<Arc<Redactor>>,
 }
 
 /// The current editable body: the raw `BERSERKER.md` contents if present and
@@ -660,23 +749,35 @@ struct TtySink {
     show_tools: bool,
     color: bool,
     answer: String,
-    /// `--no-stream` only: the current thinking block, buffered then emitted whole.
+    /// `--no-stream` / redacted only: the current thinking block, buffered then
+    /// emitted whole.
     reasoning: String,
+    /// When set, every displayed string is masked before it is shown (the model
+    /// and session store still see full fidelity). Redaction also forces buffering.
+    redactor: Option<Arc<Redactor>>,
 }
 
 impl TtySink {
-    fn new(d: DisplayOpts) -> Self {
+    fn new(d: DisplayOpts, redactor: Option<Arc<Redactor>>) -> Self {
+        // Redaction forces buffering: token-by-token streaming can't be safely
+        // masked (a sensitive token could split across two chunks).
+        let stream = d.stream && redactor.is_none();
         TtySink {
             in_reasoning: false,
             wrote_answer: false,
-            stream: d.stream,
+            stream,
             quiet: d.quiet,
             show_thinking: !d.quiet && !d.no_thinking,
             show_tools: !d.quiet && !d.no_tools,
             color: stderr_color(),
             answer: String::new(),
             reasoning: String::new(),
+            redactor,
         }
+    }
+    /// Mask `s` for display when redaction is on; otherwise return it unchanged.
+    fn red(&self, s: &str) -> String {
+        redact::mask_opt(self.redactor.as_deref(), s)
     }
     fn open_tag(&self) -> String {
         style::paint(Role::Dim, "[thinking]", self.color)
@@ -693,20 +794,18 @@ impl TtySink {
                 self.in_reasoning = false;
             }
         } else if !self.reasoning.is_empty() {
-            // No-stream: emit the buffered block as one `[thinking] … [/thinking]`.
-            eprintln!(
-                "{}\n{}\n{}",
-                self.open_tag(),
-                self.reasoning.trim_end(),
-                self.close_tag()
-            );
+            // Buffered (no-stream or redacted): emit the whole block as one
+            // `[thinking] … [/thinking]`, masked when redacting.
+            let body = self.red(self.reasoning.trim_end());
+            eprintln!("{}\n{}\n{}", self.open_tag(), body, self.close_tag());
             self.reasoning.clear();
         }
     }
     fn finish(&mut self) {
         self.end_reasoning();
         if !self.stream && !self.answer.is_empty() {
-            print!("{}", self.answer); // buffered: emit the whole answer at once
+            // Buffered: emit the whole answer at once (masked when redacting).
+            print!("{}", self.red(&self.answer));
         }
         if self.wrote_answer {
             println!();
@@ -721,6 +820,8 @@ impl EventSink for TtySink {
             return;
         }
         if self.stream {
+            // `stream` is false whenever redaction is on, so this live, unmasked
+            // path only runs when there is nothing to redact.
             if !self.in_reasoning {
                 eprintln!("{}", self.open_tag());
                 self.in_reasoning = true;
@@ -728,7 +829,7 @@ impl EventSink for TtySink {
             eprint!("{text}");
             let _ = std::io::stderr().flush();
         } else {
-            // No-stream: buffer; emitted whole by `end_reasoning` when the block ends.
+            // No-stream or redacted: buffer; `end_reasoning` masks + emits whole.
             self.reasoning.push_str(text);
         }
     }
@@ -736,9 +837,11 @@ impl EventSink for TtySink {
         self.end_reasoning();
         self.wrote_answer = true;
         if self.stream {
+            // Live, unmasked path — only reached when redaction is off (see above).
             print!("{text}");
             let _ = std::io::stdout().flush();
         } else {
+            // No-stream or redacted: buffer; `finish` masks + emits whole.
             self.answer.push_str(text);
         }
     }
@@ -747,18 +850,22 @@ impl EventSink for TtySink {
         if !self.show_tools {
             return;
         }
-        let body = format!("{name} {}", one_line(args, 100));
+        // Mask before truncating, so a token clipped at the preview edge can't leak.
+        let args = self.red(args);
+        let body = format!("{name} {}", one_line(&args, 100));
         eprintln!("{}", style::line(Role::ToolCall, &body, self.color));
     }
     fn on_tool_result(&mut self, name: &str, result: &str, ok: bool) {
         if !self.show_tools {
             return;
         }
-        // Keep the activity log scannable: summarize a large/multi-line result
-        // (size · lines) instead of splatting it; show short output inline. A
-        // failure shows its (bounded) text — the operator needs to see why.
+        // Mask before summarizing/truncating. Keep the activity log scannable:
+        // summarize a large/multi-line result (size · lines) instead of splatting
+        // it; show short output inline. A failure shows its (bounded) text — the
+        // operator needs to see why.
+        let result = self.red(result);
         let (role, body) = if ok {
-            (Role::Ok, format!("{name}  {}", summarize_result(result)))
+            (Role::Ok, format!("{name}  {}", summarize_result(&result)))
         } else {
             (
                 Role::Error,
@@ -774,7 +881,7 @@ impl EventSink for TtySink {
         if self.quiet {
             return;
         }
-        let body = format!("{name} blocked  {reason}");
+        let body = format!("{name} blocked  {}", self.red(reason));
         eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
     fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
@@ -955,21 +1062,42 @@ mod tests {
 
     #[test]
     fn default_shows_thinking_and_tools() {
-        let s = TtySink::new(opts(false, false, false));
+        let s = TtySink::new(opts(false, false, false), None);
         assert!(s.show_thinking && s.show_tools && !s.quiet);
     }
 
     #[test]
     fn quiet_hides_both_channels() {
-        let s = TtySink::new(opts(true, false, false));
+        let s = TtySink::new(opts(true, false, false), None);
         assert!(!s.show_thinking && !s.show_tools && s.quiet);
     }
 
     #[test]
     fn no_thinking_keeps_tools_and_vice_versa() {
-        let t = TtySink::new(opts(false, true, false));
+        let t = TtySink::new(opts(false, true, false), None);
         assert!(!t.show_thinking && t.show_tools);
-        let u = TtySink::new(opts(false, false, true));
+        let u = TtySink::new(opts(false, false, true), None);
         assert!(u.show_thinking && !u.show_tools);
+    }
+
+    #[test]
+    fn redactor_forces_buffering() {
+        // `opts` sets stream=true; a redactor must still force buffered output so
+        // a token can't leak split across stream chunks.
+        let red = Arc::new(redact::build_for(&["acme.com".to_string()], &[]));
+        let s = TtySink::new(opts(false, false, false), Some(red));
+        assert!(!s.stream, "redaction must force buffering");
+    }
+
+    #[test]
+    fn red_masks_only_with_a_redactor() {
+        let red = Arc::new(redact::build_for(&["acme.com".to_string()], &[]));
+        let masked = TtySink::new(opts(false, false, false), Some(red));
+        let out = masked.red("fetch https://acme.com/login as admin@acme.com");
+        assert!(!out.contains("acme.com"), "host/email leaked: {out}");
+        assert!(!out.contains("http"), "url leaked: {out}");
+
+        let plain = TtySink::new(opts(false, false, false), None);
+        assert_eq!(plain.red("https://acme.com"), "https://acme.com");
     }
 }

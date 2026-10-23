@@ -386,29 +386,119 @@ when memory grows), and local-vs-global memory scope (Goose's `is_global`).
 
 **Goal:** a ratatui UI with a fail-closed, stream-safe redacted mode.
 
-- [ ] `redact` module, rebuilt fresh: detectors for URLs, emails, IPv4/6, FQDNs
-      (+`:port`/path), high-entropy tokens/keys/JWTs, and **scope-seed program
-      names** (seed→regex, monotonic). Equal-length masking preserves layout.
-- [ ] **One chokepoint, every sink:** the redactor covers *every* path to a
-      stream/share/export — TUI render, transcript, session store, and any
-      traffic/evidence capture — at **write-time** (capture) and **read-time**
-      (render/export). (ARTEX leaves sensitive data in four plaintext sinks and
-      redacts nothing; this is berserker's differentiator.)
-- [ ] **Dual channel:** full-fidelity operator view vs redacted stream view;
-      optional entity-consistent pseudonyms (`HOST-1`) so the stream stays
-      followable. Fail-closed on uncertainty.
-- [ ] Sticky one-way activation: `--redacted` flag or runtime key; cannot be
-      disabled until exit; `⚠ REDACTED` badge always visible.
-- [ ] ratatui/crossterm UI: streaming conversation pane, tool-activity pane, a
-      live stream pane; focus/resize; min-size guard.
-- [ ] Tests: each detector; mask preserves char length; stickiness; no
-      unredacted first frame; a new program name seeds immediately (no leak).
+**Design validated against** agent-bbs's `crates/bbs-dashboard/src/redact.rs` (a
+20-test engine: URL/email/IPv4/IPv6/host detectors, dynamic program-name seed
+alternation, a mangle-tolerant operator wordlist, **equal-length `*` masking**,
+mask-before-truncate) and ARTEX's **four-plaintext-sinks** anti-pattern (capture
+DB + evidence + transcripts + graph payloads, all unredacted — our differentiator
+is one chokepoint over *every* sink). agent-bbs gives us the detectors to port;
+the **new work** is a high-entropy token/key/JWT detector (agent-bbs has none),
+the **sticky one-way** state machine, the **dual channel**, and the TUI itself.
 
-**Done when:** you can run a live task in `--redacted` and screen-capture it with
-sensitive strings masked everywhere, operator view intact locally.
+**Invariant (not negotiable):** redaction is an *output/stream* guard only — **the
+model always sees full fidelity** (it needs real hostnames/tokens to hunt) and the
+**local session DB stays unredacted** (it is the operator's own data, not a
+shared sink). We redact at the **render / stream / export** boundary, never the
+agent's working context. "Dual channel" = full-fidelity operator-local data vs a
+redacted presentation surface.
 
-**Decisions to confirm:** stream surface — redacted pane inside the TUI
-(screen-capture) vs a separate OBS browser-source render target.
+**Decision (RESOLVED 2026-10-23):** stream surface = **whole-TUI redacted**. In
+`--redacted` mode the *entire* ratatui surface masks (no on-screen full-fidelity
+pane), so the operator screen-captures the terminal wholesale with zero crop risk;
+full fidelity is read from the local session store aside/after. One render path
+(easiest to prove), no accidental-capture surface. (Split-pane and a separate OBS
+browser-source target were considered and deferred — possible Phase 6 polish.)
+
+Redaction-first slicing: the redactor is the safety-critical, unit-testable,
+higher-value half and ships runnable against today's CLI before the TUI lands.
+
+**Slice 4a — the `redact` module (pure, fully tested; runnable via `--redacted`
+on today's CLI):** ✅ **DONE (uncommitted; 151 lib + 10 bin tests, `clippy -D` +
+`fmt` clean).**
+- [x] `redact` module (`src/redact.rs`), clean-room from the agent-bbs reference:
+      detectors for URLs, emails, IPv4/6, FQDNs (+`:port`/path), and **scope-seed
+      program names** (`build_for` derives seeds from scope hosts — non-TLD labels
+      ≥4 chars, skipping generic `api`/`com`/`www`; `build_seed_regex` keeps the
+      full name + alphanumeric sub-tokens ≥3, longest-first). Equal-length `*`
+      masking; mask applied **before** any width-truncation.
+- [x] **New detector (no agent-bbs equivalent):** high-entropy tokens / API keys
+      / JWTs — a JWT `eyJ…`-head three-segment rule, known key shapes
+      (AWS/GitHub/Slack/OpenAI-style/Google), and a Shannon-entropy fallback over
+      long runs gated by a mixedness check (digit / mixed-case / base64-special,
+      so ordinary long words survive). Fail-closed: when unsure, redact.
+- [x] Optional operator wordlist with mangle tolerance (case/leet/separator),
+      ported from agent-bbs; `#`-comment + dedupe `parse_wordlist`; `--redact-words
+      <FILE>`.
+- [x] Wire `--redacted` into the existing `TtySink` (and `stream_turn` for
+      `chat`/`repl`) so `run`/`chat`/`repl` stdout + stderr are masked today (the
+      first real "every sink" coverage). **Redaction forces buffered output** —
+      token-by-token streaming can't be safely masked (a token could split across
+      chunks); the model + session store keep **full fidelity** (the invariant).
+      A `⚠ REDACTED output mode` banner prints on activation.
+- [x] Tests (20 redact + 2 sink): each detector (incl. entropy/JWT/key + the
+      IPv6-vs-`HH:MM:SS` guard); mask preserves char length; idempotent; structural
+      +seed compose; prose survives; scope-seeding; the sink forces buffering +
+      masks only with a redactor.
+
+> **Deferred to 4b (noted):** `--redacted` is process-global today (naturally
+> sticky — no runtime off switch yet); the formal sticky one-way state machine,
+> plus redacting the `sessions`/`prompt` management commands, land in 4b. The
+> `[context]`/`[compacted]` lines (token counts only — no target data) are left
+> unmasked by design.
+
+**Slice 4b — sticky activation + dual channel + pseudonyms (runnable:
+`--redacted` output is consistent + one-way):**
+- [ ] `RedactionState`: **sticky one-way** — `--redacted` (or a runtime key) turns
+      it ON and it cannot be turned off until exit; fail-closed on uncertainty.
+- [ ] Dual channel: full-fidelity path (session store, model context) stays bare;
+      the presentation path masks. One chokepoint function every display/export
+      call routes through.
+- [ ] Optional entity-consistent pseudonyms (`HOST-1`, `IP-2`) so the stream stays
+      followable across a run; a **new program name seeds immediately** (no leak
+      before the first mask).
+- [ ] Tests: stickiness (no transition to off); no unredacted first frame; a new
+      seed masks on its first appearance; pseudonym assignment is stable + consistent.
+
+**Slice 4c — ratatui/crossterm TUI shell (runnable: `berserker` renders the loop
+in a TUI, no redacted pane yet):**
+- [ ] crossterm raw-mode enter/leave with panic-safe teardown (terminal always
+      restored); an event loop over input + a channel of `EventSink` activity.
+- [ ] Layout: a streaming conversation pane + a tool-activity pane; scroll,
+      focus, resize, and a min-size guard. The glyph-first `Role` set (`src/style.rs`)
+      drives cell styling (operator is red/green colorblind — glyph primary).
+- [ ] Live streaming: the agent loop's events feed the panes in real time
+      (reuse the `EventSink` seam; the TUI is just another sink).
+- [ ] Tests: layout math / min-size guard; the activity→pane reducer; teardown
+      restores the terminal (no raw mode leak).
+
+**Session logging — tee to files (operator-requested 2026-10-23).** Today
+`stdout` = the answer, `stderr` = activity (`[thinking]`, tool calls/results,
+`[context]`, usage); shell redirection *replaces* the display, so you can't both
+watch and keep a log. Add flags to **tee** each channel to a file while still
+displaying it — so a session is both live and logged. Likely `--log-out <FILE>`
++ `--log-err <FILE>` (or a single `--log <DIR>` that writes `out`/`err`).
+**Default: append if the file exists, create if not** (never truncate). Useful on
+the CLI now and essential once the TUI owns the screen (the TUI can't be
+shell-redirected). **Redaction interaction (load-bearing):** a log file is a
+redaction **sink** — when `--redacted` is on, the tee writes the *redacted*
+(displayed) channel, fail-closed, so a redacted livestream leaves no
+full-fidelity artifact on disk. A separate, explicitly-opted-in full-fidelity
+operator log is a possible dual-channel extension (4b), not the default. Decide
+the slice home (here vs a small standalone logging slice) when we reach it.
+
+**Slice 4d — the live redacted surface + `⚠ REDACTED` badge (runnable: a task in
+`--redacted` renders a wholly-masked, capture-safe TUI):**
+- [ ] In `--redacted`, the **entire** TUI render routes through the 4b chokepoint
+      before any cell is drawn; an always-visible `⚠ REDACTED` badge in the title
+      bar (themeable `redacted_glyph` seam for Phase 6).
+- [ ] No unredacted first frame (mask before the first draw); the badge cannot be
+      hidden while redacted.
+- [ ] Tests: every rendered cell in redacted mode is masked (golden-frame assert);
+      the badge is present from frame 0; sticky holds inside the TUI event loop.
+
+**Done when:** you can run a live task in `--redacted` and screen-capture the
+whole terminal with sensitive strings masked everywhere, full fidelity intact in
+the local session store.
 
 ## Phase 5 — Autonomy modes (the reason this exists)
 

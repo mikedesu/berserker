@@ -15,6 +15,7 @@ pub mod memory;
 pub mod pricing;
 pub mod prompt;
 pub mod provider;
+pub mod redact;
 pub mod session;
 pub mod style;
 pub mod tools;

@@ -1,5 +1,7 @@
 //! Command-line surface.
 
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -52,6 +54,17 @@ pub struct Cli {
     /// Enable the `remember` tool so the agent can persist facts to long-term memory.
     #[arg(long, global = true)]
     pub remember: bool,
+
+    /// Redact streamed output (URLs, hosts, IPs, emails, tokens, program names)
+    /// for safe livestreaming. Forces buffered output; the model + session store
+    /// keep full fidelity. (Sticky one-way activation lands in Slice 4b.)
+    #[arg(long, global = true)]
+    pub redacted: bool,
+
+    /// Extra words/phrases to redact (one per line; `#` comments allowed), on top
+    /// of the structural detectors and scope-derived program names.
+    #[arg(long = "redact-words", global = true, value_name = "FILE")]
+    pub redact_words: Option<PathBuf>,
 
     /// Override the model's context window in tokens (0 = unknown; disables auto-compaction).
     #[arg(long = "context-window", global = true)]

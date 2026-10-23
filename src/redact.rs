@@ -1,0 +1,598 @@
+//! Fail-closed redaction for the stream-safe output surface (Phase 4, Slice 4a).
+//!
+//! Masks, with equal-length [`REDACT_GLYPH`], every match of the structural
+//! patterns (URL, email, JWT, known API-key shapes, high-entropy secrets,
+//! IPv4/IPv6, hostname), the **program-name seed** alternation (derived from the
+//! engagement scope), and an optional operator word list that tolerates
+//! case/leet/separator mangling.
+//!
+//! This is an **output** guard only. The model and the local session store
+//! always see full fidelity (see the Phase 4 invariant in `ROADMAP.md`);
+//! redaction runs at the display / stream / export boundary. Fail-closed: when a
+//! classifier is unsure it masks, and masks preserve char length so a token
+//! clipped at a pane edge can never leak — callers mask **before** any
+//! width-truncation.
+//!
+//! The structural detectors are a clean-room port of agent-bbs's proven
+//! `bbs-dashboard` redactor (URL/email/IPv4/IPv6/host + the seed alternation and
+//! the mangle-tolerant word list); the JWT, API-key, and high-entropy secret
+//! detectors are new here (agent-bbs has none).
+
+use std::collections::{BTreeSet, HashSet};
+
+use regex::{Captures, Regex};
+
+/// One-per-char mask. Equal length preserves column widths (mask-before-truncate).
+pub const REDACT_GLYPH: &str = "*";
+
+const MIN_SEED_TOKEN: usize = 3; // shortest program sub-token used as a redaction seed
+const MIN_WORD_LEN: usize = 2; // shortest custom word accepted (avoids masking everything)
+const SCOPE_SEED_MIN_LABEL: usize = 4; // shortest scope label auto-seeded (skips api/com/www/dev)
+
+const SECRET_MIN_LEN: usize = 20; // shortest run considered a possible secret
+const SECRET_MIN_ENTROPY: f64 = 3.0; // bits/char; english prose ~2.5–3, random base64/hex higher
+
+// Structural (seed-independent) patterns — always on in redacted mode. Each masks
+// its whole match; the order matters (URL/email/JWT/key before the broad host and
+// IP rules, so a composite token masks as one unit).
+
+// URL: any `scheme://…` run up to whitespace (covers host + port + path + query).
+const URL_PATTERN: &str = r"(?i)\b[a-z][a-z0-9+.\-]*://\S+";
+// Email: run before the hostname pass so the whole `local@domain.tld` masks as one.
+const EMAIL_PATTERN: &str = r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b";
+// JWT: three base64url segments; the `eyJ` head is base64url of `{"` — a strong,
+// low-false-positive signal. Masked whole, ahead of the host/secret passes.
+const JWT_PATTERN: &str = r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b";
+// Known API-key shapes — masked regardless of entropy (verbose mode for comments).
+const KEY_PATTERN: &str = r"(?x)
+    \b(?:
+        AKIA[0-9A-Z]{16}               # AWS access key id
+      | gh[pousr]_[A-Za-z0-9]{20,}     # GitHub personal/oauth/user/server/refresh tokens
+      | xox[baprs]-[A-Za-z0-9-]{10,}   # Slack tokens
+      | sk-[A-Za-z0-9]{20,}            # OpenAI/DeepSeek-style secret keys
+      | AIza[0-9A-Za-z_-]{20,}         # Google API key
+    )";
+// IPv4: four dotted 1–3 digit octets (broad; a 4-part version string masks too).
+const IPV4_PATTERN: &str = r"\b\d{1,3}(?:\.\d{1,3}){3}\b";
+// IPv6: the full 8-group form, OR any `::`-compressed form. Requiring `::` or 7
+// colons keeps an `HH:MM:SS` clock (2 colons, no `::`) from matching.
+const IPV6_PATTERN: &str = r"(?i)(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?";
+// Hostname: one-or-more DNS labels then a 2+ letter TLD (so multi-label TLDs like
+// `.co.jp` fall out naturally), plus any attached `:port` and `/path`. Deliberately
+// broad — in a live-stream guard, over-redaction beats a leak.
+const HOST_PATTERN: &str =
+    r"(?i)\b(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:/\S*)?";
+// High-entropy candidate: a long run of secret-ish chars. Whether it is actually
+// masked is decided by [`looks_secret`] in the replacement closure.
+const SECRET_PATTERN: &str = r"[A-Za-z0-9+/_=-]{20,}";
+
+// Mangle tolerance between characters of a custom word: zero-or-more of the common
+// obfuscation separators (whitespace, dot, underscore, hyphen).
+const MANGLE_SEP: &str = r"[\s._-]*";
+
+/// Equal number of [`REDACT_GLYPH`] per char in `matched`, so masking never
+/// changes a string's width.
+fn fill(matched: &str) -> String {
+    REDACT_GLYPH.repeat(matched.chars().count())
+}
+
+/// Replacement closure for the whole-match detectors.
+fn redact_fill(caps: &Captures) -> String {
+    fill(&caps[0])
+}
+
+/// Shannon entropy in bits per character — low for repetitive or natural-language
+/// text, high for random tokens.
+fn shannon_entropy(s: &str) -> f64 {
+    let mut counts: std::collections::HashMap<char, u64> = std::collections::HashMap::new();
+    let mut n: u64 = 0;
+    for c in s.chars() {
+        *counts.entry(c).or_insert(0) += 1;
+        n += 1;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let n = n as f64;
+    counts
+        .values()
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// Does a long secret-charset run look like an actual secret? Length + a
+/// mixedness gate (a digit, mixed case, or a base64 special char — so an ordinary
+/// all-lowercase word is spared) + a Shannon-entropy floor. Fail-closed by
+/// design: the gate errs toward masking long random-looking tokens.
+fn looks_secret(tok: &str) -> bool {
+    if tok.chars().count() < SECRET_MIN_LEN {
+        return false;
+    }
+    let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+    let has_upper = tok.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = tok.chars().any(|c| c.is_ascii_lowercase());
+    let has_special = tok
+        .chars()
+        .any(|c| matches!(c, '+' | '/' | '=' | '_' | '-'));
+    let mixed = has_digit || (has_upper && has_lower) || has_special;
+    mixed && shannon_entropy(tok) >= SECRET_MIN_ENTROPY
+}
+
+/// Replacement closure for the entropy-gated secret pass: mask only when the
+/// candidate clears [`looks_secret`], otherwise leave it untouched.
+fn mask_secret(caps: &Captures) -> String {
+    let tok = &caps[0];
+    if looks_secret(tok) {
+        fill(tok)
+    } else {
+        tok.to_string()
+    }
+}
+
+/// Compiled matchers for redacted mode. The structural detectors are always
+/// present; `secret` is entropy-gated; `seeds` is the program-name alternation
+/// (absent until a program is in scope); `extra` is the operator word-list
+/// mangle alternation (absent unless a list was supplied). Applied in order, each
+/// replacing matches with equal-length [`REDACT_GLYPH`].
+pub struct Redactor {
+    structural: Vec<Regex>,
+    secret: Regex,
+    seeds: Option<Regex>,
+    extra: Option<Regex>,
+}
+
+impl Redactor {
+    /// Mask every detected token in `s`, preserving the string's char length.
+    pub fn mask(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for re in &self.structural {
+            out = re.replace_all(&out, redact_fill).into_owned();
+        }
+        out = self.secret.replace_all(&out, mask_secret).into_owned();
+        for re in [self.seeds.as_ref(), self.extra.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            out = re.replace_all(&out, redact_fill).into_owned();
+        }
+        out
+    }
+}
+
+/// Program-name alternation: each seed contributes the full name plus every
+/// alphanumeric sub-token of length >= [`MIN_SEED_TOKEN`], escaped and joined
+/// case-insensitively (longest-first, defensive).
+fn build_seed_regex(seeds: &BTreeSet<String>) -> Option<Regex> {
+    let mut toks: Vec<String> = Vec::new();
+    for seed in seeds {
+        let s = seed.trim();
+        if s.is_empty() {
+            continue;
+        }
+        toks.push(s.to_string()); // the full program name, always
+        for part in s.split(|c: char| !c.is_alphanumeric()) {
+            if part.chars().count() >= MIN_SEED_TOKEN {
+                toks.push(part.to_string());
+            }
+        }
+    }
+    if toks.is_empty() {
+        return None;
+    }
+    toks.sort_by(|a, b| {
+        b.chars()
+            .count()
+            .cmp(&a.chars().count())
+            .then_with(|| a.cmp(b))
+    });
+    toks.dedup();
+    let pattern = format!(
+        "(?i)({})",
+        toks.iter()
+            .map(|t| regex::escape(t))
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    Regex::new(&pattern).ok()
+}
+
+/// Leet / homoglyph expansions for a lowercase letter (the letter itself is added
+/// by the caller; case is handled by the `(?i)` flag on the whole pattern).
+fn leet_extra(c: char) -> &'static str {
+    match c {
+        'a' => "4@",
+        'b' => "8",
+        'e' => "3",
+        'g' => "69",
+        'i' => "1!|",
+        'l' => "1|",
+        'o' => "0",
+        's' => "5$",
+        't' => "7+",
+        'z' => "2",
+        _ => "",
+    }
+}
+
+/// Mangle-tolerant sub-pattern for one custom word: drop whitespace and separator
+/// characters (they become tolerance), then map each remaining char to a class of
+/// itself + its leet forms, joined by optional separator runs. `None` if the word
+/// has fewer than [`MIN_WORD_LEN`] meaningful characters.
+fn mangle_pattern(word: &str) -> Option<String> {
+    let core: Vec<char> = word
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '.' | '_' | '-'))
+        .collect();
+    if core.len() < MIN_WORD_LEN {
+        return None;
+    }
+    let parts: Vec<String> = core
+        .iter()
+        .map(|&c| {
+            let lc = c.to_ascii_lowercase();
+            let extra = leet_extra(lc);
+            if extra.is_empty() {
+                regex::escape(&lc.to_string())
+            } else {
+                format!("[{}{}]", regex::escape(&lc.to_string()), extra)
+            }
+        })
+        .collect();
+    Some(parts.join(MANGLE_SEP))
+}
+
+/// Custom word-list alternation: each word's mangle pattern, joined case-insensitively.
+fn build_extra_regex(words: &[String]) -> Option<Regex> {
+    let mut pats: Vec<String> = words.iter().filter_map(|w| mangle_pattern(w)).collect();
+    if pats.is_empty() {
+        return None;
+    }
+    pats.sort_by_key(|p| std::cmp::Reverse(p.len())); // longest-first, defensive
+    pats.dedup();
+    let pattern = format!("(?i)(?:{})", pats.join("|"));
+    Regex::new(&pattern).ok()
+}
+
+/// Build a redactor from explicit program-name seeds and an operator word list.
+/// The structural detectors are always compiled; `seeds`/`extra` are optional.
+pub fn build(seeds: &BTreeSet<String>, extra_words: &[String]) -> Redactor {
+    let structural = [
+        URL_PATTERN,
+        EMAIL_PATTERN,
+        JWT_PATTERN,
+        KEY_PATTERN,
+        IPV4_PATTERN,
+        IPV6_PATTERN,
+        HOST_PATTERN,
+    ]
+    .iter()
+    .map(|p| Regex::new(p).expect("static structural pattern is valid"))
+    .collect();
+    Redactor {
+        structural,
+        secret: Regex::new(SECRET_PATTERN).expect("static secret pattern is valid"),
+        seeds: build_seed_regex(seeds),
+        extra: build_extra_regex(extra_words),
+    }
+}
+
+/// Derive program-name seeds from the engagement scope and build a redactor.
+/// Each scope host (a leading `*.` wildcard stripped) contributes its non-TLD
+/// labels of length >= [`SCOPE_SEED_MIN_LABEL`] as seeds, so the program's bare
+/// name is masked in prose — not just as an FQDN (the structural host rule
+/// already covers the FQDN). The `>= 4` floor skips generic labels like
+/// `api`/`com`/`www`/`dev` that would mangle ordinary text. An explicit operator
+/// word list catches anything shorter or more specific.
+pub fn build_for(scope: &[String], extra_words: &[String]) -> Redactor {
+    let mut seeds = BTreeSet::new();
+    for host in scope {
+        let h = host.trim().trim_start_matches("*.");
+        if h.is_empty() {
+            continue;
+        }
+        let labels: Vec<&str> = h.split('.').collect();
+        let take = labels.len().saturating_sub(1); // drop the TLD (last label)
+        for label in &labels[..take] {
+            if label.chars().count() >= SCOPE_SEED_MIN_LABEL {
+                seeds.insert(label.to_string());
+            }
+        }
+    }
+    build(&seeds, extra_words)
+}
+
+/// Redact `s` with the given redactor, or return it unchanged when redaction is
+/// off. Display/line builders call this on each sensitive field **before**
+/// composing and width-truncating, so a token clipped at the edge can never leak.
+pub fn mask_opt(red: Option<&Redactor>, s: &str) -> String {
+    match red {
+        Some(r) => r.mask(s),
+        None => s.to_string(),
+    }
+}
+
+/// Parse an operator redaction word list: one word/phrase per line; trims each
+/// line, drops blank lines and `#` comments, dedupes preserving first-seen order.
+pub fn parse_wordlist(contents: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redactor_for(names: &[&str]) -> Redactor {
+        let seeds: BTreeSet<String> = names.iter().map(|s| s.to_string()).collect();
+        build(&seeds, &[])
+    }
+
+    /// Assert the whole input masks to one run of REDACT_GLYPH of equal length.
+    fn assert_fully_masked(r: &Redactor, s: &str) {
+        assert_eq!(
+            r.mask(s),
+            REDACT_GLYPH.repeat(s.chars().count()),
+            "not fully masked: {s:?}"
+        );
+    }
+
+    // -- structural detectors (ported parity with agent-bbs) ----------------
+
+    #[test]
+    fn redacts_hostnames_including_multilabel_tlds() {
+        let r = redactor_for(&[]);
+        assert_fully_masked(&r, "acme.com");
+        assert_fully_masked(&r, "api.acme-corp.co.jp");
+        assert_fully_masked(&r, "db.internal.net:5432/health");
+        let s = "see www.example.us now";
+        let m = r.mask(s);
+        assert_eq!(m.chars().count(), s.chars().count());
+        assert!(!m.contains("example"), "host leaked: {m}");
+        assert!(
+            m.starts_with("see ") && m.ends_with(" now"),
+            "prose eaten: {m}"
+        );
+        assert_eq!(r.mask("version 1.2.3 shipped"), "version 1.2.3 shipped");
+    }
+
+    #[test]
+    fn redacts_urls_whole() {
+        let r = redactor_for(&[]);
+        assert_fully_masked(&r, "https://acme.com/users/1?x=2");
+        assert_fully_masked(&r, "ftp://files.example.org/a.txt");
+        let s = "open http://a.b.co.jp/p then stop";
+        let m = r.mask(s);
+        assert_eq!(m.chars().count(), s.chars().count());
+        assert!(
+            !m.contains("http") && !m.contains("co.jp"),
+            "url leaked: {m}"
+        );
+        assert!(m.starts_with("open ") && m.ends_with(" then stop"));
+    }
+
+    #[test]
+    fn redacts_ipv4_but_not_version_strings() {
+        let r = redactor_for(&[]);
+        assert_fully_masked(&r, "192.168.0.1");
+        assert_fully_masked(&r, "8.8.8.8");
+        let s = "connect to 8.8.4.4 ok";
+        let m = r.mask(s);
+        assert_eq!(m.chars().count(), s.chars().count());
+        assert!(!m.contains("8.8.4.4"), "ip leaked: {m}");
+        assert_eq!(r.mask("ver 1.2.3 ok"), "ver 1.2.3 ok");
+    }
+
+    #[test]
+    fn redacts_ipv6_but_not_clock_timestamps() {
+        let r = redactor_for(&[]);
+        assert_fully_masked(&r, "::1");
+        assert_fully_masked(&r, "fe80::1");
+        assert_fully_masked(&r, "2001:db8::ff00:42:8329");
+        assert_eq!(r.mask("17:26:26"), "17:26:26");
+        assert_eq!(r.mask("at 09:05:59 done"), "at 09:05:59 done");
+    }
+
+    #[test]
+    fn redacts_emails_whole_including_domain() {
+        let r = redactor_for(&[]);
+        assert_fully_masked(&r, "user@acme.com");
+        assert_fully_masked(&r, "First.Last+tag@mail.co.jp");
+        let s = "ping bob@example.org please";
+        let m = r.mask(s);
+        assert_eq!(m.chars().count(), s.chars().count());
+        assert!(
+            !m.contains("bob") && !m.contains("example"),
+            "email leaked: {m}"
+        );
+    }
+
+    // -- new detectors: JWT / API keys / high-entropy secrets ---------------
+
+    #[test]
+    fn redacts_jwt_whole() {
+        let r = redactor_for(&[]);
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let s = format!("token {jwt} sent");
+        let m = r.mask(&s);
+        assert_eq!(m.chars().count(), s.chars().count());
+        assert!(!m.contains("eyJ"), "jwt leaked: {m}");
+        assert!(m.starts_with("token ") && m.ends_with(" sent"));
+    }
+
+    #[test]
+    fn redacts_known_api_key_shapes() {
+        let r = redactor_for(&[]);
+        for key in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_1234567890abcdefghijklmnopqrstuvwx",
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        ] {
+            let s = format!("key={key};");
+            let m = r.mask(&s);
+            assert_eq!(m.chars().count(), s.chars().count());
+            assert!(!m.contains(key), "api key leaked: {m}");
+        }
+    }
+
+    #[test]
+    fn high_entropy_secret_masked_but_prose_word_spared() {
+        let r = redactor_for(&[]);
+        // A mixed, high-entropy token: masked.
+        let secret = "xK9mPq2wLz7bRt4vNc8hYd3jFg5sQw";
+        assert_fully_masked(&r, secret);
+        // A long all-lowercase word (no digit/mixed-case/special): spared by the
+        // mixedness gate even though its entropy is high.
+        let word = "loremipsumdolorsitametconsectetur";
+        assert_eq!(r.mask(word), word, "ordinary long word must survive");
+        // A long low-entropy run: spared.
+        let repeat = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(r.mask(repeat), repeat);
+    }
+
+    #[test]
+    fn hex_token_with_digits_is_masked() {
+        let r = redactor_for(&[]);
+        let sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"; // 40-char hex
+        assert_fully_masked(&r, sha);
+    }
+
+    // -- program-name seeds --------------------------------------------------
+
+    #[test]
+    fn seed_masks_full_name_and_subtokens_case_insensitively() {
+        let r = redactor_for(&["acme-corp"]);
+        assert_eq!(r.mask("acme-corp"), "*********");
+        assert_eq!(r.mask("ACME-Corp"), "*********");
+        // embedded in a username (not a hostname): only the seed token masks
+        assert_eq!(r.mask("claude-acme-003"), "claude-****-003");
+        assert_eq!(r.mask("hello world"), "hello world");
+    }
+
+    #[test]
+    fn structural_and_seed_redaction_compose() {
+        let r = redactor_for(&["acme"]);
+        let src = "acme at https://acme.com/x and foo.org";
+        let m = r.mask(src);
+        assert!(!m.contains("acme"), "seed leak: {m}");
+        assert!(!m.contains("foo.org"), "host leak: {m}");
+        assert!(!m.contains("http"), "url leak: {m}");
+        assert_eq!(m.chars().count(), src.chars().count());
+    }
+
+    // -- scope-derived seeding ----------------------------------------------
+
+    #[test]
+    fn build_for_seeds_program_name_from_scope_and_skips_generic_labels() {
+        let r = build_for(
+            &["*.acme.com".to_string(), "api.example.org".to_string()],
+            &[],
+        );
+        // bare program names in prose are masked
+        assert_eq!(r.mask("the acme login"), "the **** login");
+        assert_eq!(r.mask("example portal"), "******* portal");
+        // generic/TLD labels are not seeded (would mangle prose)
+        assert_eq!(r.mask("the api is slow"), "the api is slow");
+        assert_eq!(r.mask("dotcom era"), "dotcom era"); // 'com' not seeded
+        // and the FQDN is still fully masked by the structural host rule
+        assert_fully_masked(&r, "api.acme.com");
+    }
+
+    #[test]
+    fn empty_scope_still_redacts_structurally() {
+        let r = build_for(&[], &[]);
+        assert_fully_masked(&r, "acme.com");
+        assert_eq!(r.mask("plain prose"), "plain prose");
+    }
+
+    // -- length preservation -------------------------------------------------
+
+    #[test]
+    fn mask_preserves_char_length() {
+        let r = redactor_for(&["acme-corp", "widgets"]);
+        for s in [
+            "acme-corp/widgets #1",
+            "ACME here",
+            "claude-widgets-007: hi",
+        ] {
+            assert_eq!(
+                r.mask(s).chars().count(),
+                s.chars().count(),
+                "length changed for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_is_idempotent() {
+        let r = redactor_for(&["acme"]);
+        let once = r.mask("acme at https://acme.com and 10.0.0.1");
+        assert_eq!(
+            r.mask(&once),
+            once,
+            "masking an already-masked string changed it"
+        );
+    }
+
+    // -- operator word list + mangling --------------------------------------
+
+    fn redactor_with_words(words: &[&str]) -> Redactor {
+        let extra: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+        build(&BTreeSet::new(), &extra)
+    }
+
+    #[test]
+    fn mangle_matches_case_leet_and_separators() {
+        let r = redactor_with_words(&["Apple"]);
+        for v in ["apple", "APPLE", "aPPLE"] {
+            assert_fully_masked(&r, v);
+        }
+        assert_fully_masked(&r, "a.p.p.l.e");
+        assert_fully_masked(&r, "a-p-p-l-e");
+        assert_fully_masked(&r, "App1e");
+        assert_fully_masked(&r, "@pp1e");
+        assert_eq!(r.mask("banana"), "banana");
+    }
+
+    #[test]
+    fn parse_wordlist_trims_comments_blanks_and_dedupes() {
+        let contents = "# a comment\n  Apple\n\nacme corp\n# another\nApple\n\tWidgets\n";
+        assert_eq!(
+            parse_wordlist(contents),
+            vec!["Apple", "acme corp", "Widgets"]
+        );
+    }
+
+    #[test]
+    fn empty_or_comment_only_wordlist_yields_no_extra_regex() {
+        assert!(parse_wordlist("# just a comment\n\n   \n").is_empty());
+        let r = redactor_with_words(&[]);
+        assert_fully_masked(&r, "acme.com"); // structural still works
+    }
+
+    #[test]
+    fn mask_opt_passthrough_when_off() {
+        let r = redactor_for(&[]);
+        assert_eq!(mask_opt(None, "https://acme.com"), "https://acme.com");
+        assert_eq!(mask_opt(Some(&r), "https://acme.com"), "****************");
+    }
+
+    #[test]
+    fn shannon_entropy_orders_as_expected() {
+        assert!(shannon_entropy("aaaaaaaa") < 0.5);
+        assert!(shannon_entropy("abcdefgh") > 2.5);
+        assert!(shannon_entropy("xK9mPq2wLz7bRt4v") > shannon_entropy("aaaabbbbccccdddd"));
+    }
+}
