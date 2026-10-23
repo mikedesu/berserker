@@ -266,10 +266,24 @@ capped by the threshold so a fold drops `used` under it; a re-fold uses a
 - [x] Tests: fold sends `digest + tail`, not the raw prefix; digest persists keyed
       by `covers_through` (latest wins ⇒ reused on resume); raw survives;
       `fold_split` picks a `user` boundary.
-- [ ] **Deferred → Slice 2b-iii** (belt-and-suspenders; the normal path folds at
-      `compact_at` < ceiling, so it never overflows): tier-1 mechanical trim when a
-      summary is unavailable / still too long, and provider-overflow-triggered
-      compaction + retry. Today, if a fold fails the loop proceeds unfolded.
+- [x] Belt-and-suspenders fallbacks landed in **Slice 2b-iii** (below).
+
+**Slice 2b-iii — safety-net fallbacks.**
+✅ **DONE (uncommitted; 112 tests, `clippy -D` + `fmt` clean).**
+- [x] Tier-1 mechanical trim (`context::trim_to_fit`): when the window is known,
+      the loop drops the oldest *sent* messages (whole turns, never orphaning a
+      tool result) to fit the ceiling before each attempt — a guaranteed fit even
+      if a fold failed or the estimate lagged. Stored transcript untouched (lossy
+      by design); a `[trimmed]` line surfaces it.
+- [x] Provider-overflow retry: `ProviderError::is_context_overflow` detects a
+      context-length 400; the loop trims the request in half and retries once
+      (covers a heuristic under-count, or an unknown window where no ceiling
+      applies).
+- [x] Tests: `trim_to_fit` drops oldest groups keeping tool pairs + always keeps
+      the last turn; overflow detection; the loop retries after an overflow error.
+
+**Phase 3 Slice 2 (context: token budgeting + two-tier compaction) is COMPLETE.**
+Next: **Slice 3 — persistent memory files + prompt versioning.**
 
 **Slice 3 — Persistent memory files + prompt versioning:**
 - [ ] Persistent memory files (facts that survive sessions):

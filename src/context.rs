@@ -97,6 +97,37 @@ pub fn fold_split(messages: &[Message], covers: usize, keep: u64) -> Option<usiz
     Some(newest)
 }
 
+/// Tier-1 mechanical trim: drop the oldest messages after `head` (the kept lead —
+/// the system message plus any digest) until the estimated total fits `target`,
+/// never splitting a `tool` result from the assistant call it answers, and always
+/// keeping at least the newest turn. Returns the number of messages dropped.
+///
+/// This is the fallback when a semantic fold is unavailable or the estimate lagged
+/// the real size; it shapes only the request being sent, never the stored
+/// transcript. Lossy by design — the dropped turns are in neither a digest nor the
+/// request.
+pub fn trim_to_fit(full: &mut Vec<Message>, head: usize, target: u64) -> usize {
+    let mut dropped = 0;
+    while full.iter().map(estimate_message).sum::<u64>() > target {
+        if full.len() <= head + 1 {
+            break; // keep the lead plus at least the newest turn
+        }
+        // Start of the second group after `head` (skip the first group's trailing
+        // tool results); draining `[head..next]` removes the whole oldest group,
+        // so a kept tool result never loses its assistant call.
+        let mut next = head + 1;
+        while next < full.len() && full[next].role == "tool" {
+            next += 1;
+        }
+        if next >= full.len() {
+            break; // only one group remains after the lead; keep it
+        }
+        dropped += next - head;
+        full.drain(head..next);
+    }
+    dropped
+}
+
 /// A token budget derived from a model's context window and an optional operator
 /// fold threshold.
 #[derive(Debug, Clone, Copy)]
@@ -246,6 +277,38 @@ mod tests {
         assert_eq!(fold_split(&m, 1, 10_000), Some(3));
         // Nothing after the last message → cannot fold.
         assert_eq!(fold_split(&m, 3, 10_000), None);
+    }
+
+    #[test]
+    fn trim_to_fit_drops_oldest_groups_keeping_tool_pairs() {
+        // lead=[system]; groups after it: (a1,tool), (a2,tool), (a3).
+        let mut full = vec![
+            Message::system("sys"),
+            Message::assistant("a1 calling a tool now"),
+            Message::tool("c1", "result one, padded ............................"),
+            Message::assistant("a2 calling a tool now"),
+            Message::tool("c2", "result two, padded ............................"),
+            Message::assistant("a3 the final answer ............................"),
+        ];
+        // Target fits the lead + the newest turn (+1), forcing the two older groups out.
+        let target = estimate_message(&full[0]) + estimate_message(&full[5]) + 1;
+        let dropped = trim_to_fit(&mut full, 1, target);
+        assert_eq!(dropped, 4); // (a1,tool) + (a2,tool)
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].role, "system");
+        assert_ne!(full[1].role, "tool"); // a tool result never leads the kept tail
+        assert!(full[1].content.as_deref().unwrap().starts_with("a3"));
+        assert!(full.iter().map(estimate_message).sum::<u64>() <= target);
+    }
+
+    #[test]
+    fn trim_to_fit_keeps_the_last_turn_even_if_over_target() {
+        let mut full = vec![
+            Message::system("s"),
+            Message::assistant("one big turn that cannot be dropped ............"),
+        ];
+        assert_eq!(trim_to_fit(&mut full, 1, 1), 0); // only one group after the lead
+        assert_eq!(full.len(), 2);
     }
 
     #[test]

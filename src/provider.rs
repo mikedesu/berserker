@@ -242,6 +242,23 @@ pub enum ProviderError {
     Stream(String),
 }
 
+impl ProviderError {
+    /// Whether this looks like the provider rejecting the request for exceeding
+    /// the model's context length (a 400 mentioning a context/length limit), so
+    /// the loop can compact harder and retry instead of giving up.
+    pub fn is_context_overflow(&self) -> bool {
+        let ProviderError::Status { status: 400, body } = self else {
+            return false;
+        };
+        let b = body.to_lowercase();
+        b.contains("context length")
+            || b.contains("maximum context")
+            || b.contains("context_length")
+            || b.contains("too long")
+            || b.contains("reduce the length")
+    }
+}
+
 /// A boxed stream of completion events.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>;
 
@@ -340,5 +357,20 @@ mod tests {
                 .get("reasoning_content")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn detects_context_overflow_400() {
+        let overflow = ProviderError::Status {
+            status: 400,
+            body: "This model's maximum context length is 1048576 tokens".into(),
+        };
+        assert!(overflow.is_context_overflow());
+        let other_400 = ProviderError::Status {
+            status: 400,
+            body: "invalid api key".into(),
+        };
+        assert!(!other_400.is_context_overflow());
+        assert!(!ProviderError::RateLimited.is_context_overflow());
     }
 }

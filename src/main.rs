@@ -545,6 +545,12 @@ impl EventSink for TtySink {
         );
         eprintln!("{}", style::line(Role::Dim, &body, self.color));
     }
+    fn on_trim(&mut self, dropped: usize) {
+        self.end_reasoning();
+        // Lossy last resort — surface it more prominently than a fold.
+        let body = format!("[trimmed] dropped {dropped} oldest message(s) to fit the window");
+        eprintln!("{}", style::line(Role::Error, &body, self.color));
+    }
 }
 
 /// Whether to emit ANSI color on stderr (it is a TTY, and `NO_COLOR` is unset).

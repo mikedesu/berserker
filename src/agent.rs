@@ -48,6 +48,9 @@ pub trait EventSink {
     /// Context was folded: `folded` messages were replaced by a digest of about
     /// `summary_tokens` tokens. Emitted once per compaction.
     fn on_compaction(&mut self, _folded: usize, _summary_tokens: u64) {}
+    /// Tier-1 mechanical trim dropped `dropped` oldest messages from the request
+    /// to fit (a lossy last resort; the stored transcript is untouched).
+    fn on_trim(&mut self, _dropped: usize) {}
 }
 
 /// Accumulates streamed events into one assistant turn (the fold reducer).
@@ -480,7 +483,33 @@ impl<P: Provider> Agent<P> {
                 full.push(d.clone());
             }
             full.extend_from_slice(&messages[covers.min(messages.len())..]);
-            let mut stream = self.provider.chat_stream(&full, tools_arg, choice).await?;
+
+            // Tier-1 guarantee (when the window is known): never send over the
+            // ceiling, even if a fold failed or the estimate lagged — drop oldest
+            // sent messages to fit. The stored transcript is untouched.
+            let head = 1 + usize::from(digest.is_some());
+            if let Some(ceiling) = self.budget.ceiling() {
+                let dropped = context::trim_to_fit(&mut full, head, ceiling);
+                if dropped > 0 {
+                    sink.on_trim(dropped);
+                }
+            }
+
+            // If the provider still rejects the context as too long (our heuristic
+            // under-counted, or the window is unknown), trim harder and retry once.
+            let mut stream = match self.provider.chat_stream(&full, tools_arg, choice).await {
+                Ok(s) => s,
+                Err(e) if e.is_context_overflow() => {
+                    let half = full.iter().map(context::estimate_message).sum::<u64>() / 2;
+                    let dropped = context::trim_to_fit(&mut full, head, half.max(1));
+                    if dropped > 0 {
+                        sink.on_trim(dropped);
+                    }
+                    tracing::warn!(dropped, "provider rejected context as too long; retrying");
+                    self.provider.chat_stream(&full, tools_arg, choice).await?
+                }
+                Err(e) => return Err(e.into()),
+            };
             let mut builder = TurnBuilder::new();
             while let Some(event) = stream.next().await {
                 let event = event?;
@@ -1388,5 +1417,66 @@ mod tests {
         assert!(!seen.iter().any(
             |m| m.content.as_deref() == Some("first user message with enough words to matter")
         ));
+    }
+
+    #[tokio::test]
+    async fn overflow_error_trims_and_retries() {
+        use std::sync::atomic::AtomicBool;
+
+        // Fails the first chat_stream with a context-overflow 400, then delegates.
+        struct OverflowOnce {
+            failed: AtomicBool,
+            inner: FakeProvider,
+        }
+        impl Provider for OverflowOnce {
+            async fn chat_stream(
+                &self,
+                m: &[Message],
+                t: &[ToolSpec],
+                c: ToolChoice,
+            ) -> Result<EventStream, ProviderError> {
+                if !self.failed.swap(true, Ordering::SeqCst) {
+                    return Err(ProviderError::Status {
+                        status: 400,
+                        body: "maximum context length is 1048576 tokens".into(),
+                    });
+                }
+                self.inner.chat_stream(m, t, c).await
+            }
+        }
+        #[derive(Default)]
+        struct TrimSink {
+            trims: usize,
+        }
+        impl EventSink for TrimSink {
+            fn on_trim(&mut self, _dropped: usize) {
+                self.trims += 1;
+            }
+        }
+
+        let inner = FakeProvider::new(vec![vec![
+            StreamEvent::Content("recovered".into()),
+            StreamEvent::Finish(FinishReason::Stop),
+        ]]);
+        let provider = OverflowOnce {
+            failed: AtomicBool::new(false),
+            inner,
+        };
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![
+            Message::user("one"),
+            Message::assistant("two"),
+            Message::user("three"),
+        ];
+        let mut sink = TrimSink::default();
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
+        // The overflow was caught, the request trimmed, and the retry succeeded.
+        assert_eq!(outcome.final_text, "recovered");
+        assert_eq!(sink.trims, 1);
     }
 }
