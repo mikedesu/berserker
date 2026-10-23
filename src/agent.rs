@@ -12,13 +12,15 @@
 //! `CLAUDE.md`).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use futures_util::StreamExt;
 
 use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
-    FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, Usage,
+    FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, ToolSpec,
+    Usage,
 };
 use crate::tools::output::{OutputLimits, bound_output};
 use crate::tools::{ToolCtx, ToolRegistry};
@@ -160,6 +162,21 @@ enum CallOutcome {
     Denied(String),
 }
 
+/// Whether a call cleared the chokepoint.
+enum Authz {
+    Run,
+    Blocked(String),
+}
+
+/// How the model expresses tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolProtocol {
+    /// Native OpenAI `tool_calls` (DeepSeek, OpenAI, most gateways).
+    Native,
+    /// A text protocol parsed from the reply, for models without native tools.
+    Prompted,
+}
+
 /// The agent: a provider, a tool registry, the authorization chokepoint, and the
 /// execution context. Generic over the provider, so there is no dynamic dispatch.
 pub struct Agent<P: Provider> {
@@ -171,6 +188,7 @@ pub struct Agent<P: Provider> {
     max_steps: usize,
     output_limits: OutputLimits,
     system: SystemPrompt,
+    protocol: ToolProtocol,
 }
 
 impl<P: Provider> Agent<P> {
@@ -191,11 +209,18 @@ impl<P: Provider> Agent<P> {
             max_steps: DEFAULT_MAX_STEPS,
             output_limits: OutputLimits::default(),
             system: SystemPrompt::default(),
+            protocol: ToolProtocol::Native,
         }
     }
 
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps;
+        self
+    }
+
+    /// Select the tool-call protocol (native vs prompted text fallback).
+    pub fn with_protocol(mut self, protocol: ToolProtocol) -> Self {
+        self.protocol = protocol;
         self
     }
 
@@ -219,9 +244,23 @@ impl<P: Provider> Agent<P> {
         sink: &mut dyn EventSink,
     ) -> Result<RunOutcome, AgentError> {
         let specs = self.tools.specs();
-        // Rendered once: the editable body + the non-removable safety tails,
-        // prepended to every request (never stored in the caller's history).
-        let system_message = Message::system(self.system.render());
+        let native = self.protocol == ToolProtocol::Native;
+        // The system message: editable body + non-removable safety tails, plus
+        // (in the prompted protocol) a text tool catalog. Prepended to every
+        // request and never stored in the caller's history, so an edited body
+        // can't drop the tails.
+        let system_text = if native {
+            self.system.render()
+        } else {
+            format!(
+                "{}\n\n{}",
+                self.system.render(),
+                crate::prompt::prompted_tools_preamble(&specs)
+            )
+        };
+        let system_message = Message::system(system_text);
+        let tools_arg: &[ToolSpec] = if native { &specs } else { &[] };
+
         let mut steps = 0usize;
         let mut usage = Usage::default();
 
@@ -244,7 +283,7 @@ impl<P: Provider> Agent<P> {
             let mut full = Vec::with_capacity(messages.len() + 1);
             full.push(system_message.clone());
             full.extend_from_slice(messages);
-            let mut stream = self.provider.chat_stream(&full, &specs, choice).await?;
+            let mut stream = self.provider.chat_stream(&full, tools_arg, choice).await?;
             let mut builder = TurnBuilder::new();
             while let Some(event) = stream.next().await {
                 let event = event?;
@@ -273,22 +312,49 @@ impl<P: Provider> Agent<P> {
                     usage,
                 });
             }
-            if turn.tool_calls.is_empty() {
-                return Ok(RunOutcome {
-                    final_text: turn.content,
-                    steps,
-                    stop: StopReason::Done,
-                    usage,
-                });
-            }
 
-            self.run_tool_calls(&turn.tool_calls, messages, sink).await;
+            if native {
+                if turn.tool_calls.is_empty() {
+                    return Ok(RunOutcome {
+                        final_text: turn.content,
+                        steps,
+                        stop: StopReason::Done,
+                        usage,
+                    });
+                }
+                self.run_tool_calls(&turn.tool_calls, messages, sink).await;
+            } else {
+                // Prompted protocol: the call (if any) is parsed from the text.
+                match crate::prompt::parse_prompted_call(&turn.content) {
+                    None => {
+                        return Ok(RunOutcome {
+                            final_text: turn.content,
+                            steps,
+                            stop: StopReason::Done,
+                            usage,
+                        });
+                    }
+                    Some(call) => {
+                        let outcome = match self.decide(&call, sink).await {
+                            Authz::Run => self.execute_one(&call).await,
+                            Authz::Blocked(reason) => CallOutcome::Denied(reason),
+                        };
+                        let (text, ok) = self.format_result(outcome, &std::env::temp_dir());
+                        sink.on_tool_result(&call.function.name, &text, ok);
+                        // No native tool-result role here; feed it back as user text.
+                        messages.push(Message::user(format!(
+                            "[tool:{} result]\n{text}",
+                            call.function.name
+                        )));
+                    }
+                }
+            }
             steps += 1;
         }
     }
 
-    /// Authorize (synchronously, deterministically), execute the allowed calls
-    /// concurrently, then append their results to `messages` in call order.
+    /// Authorize each call, execute the allowed ones concurrently, then append
+    /// their results as `tool` messages in call order (native tool protocol).
     async fn run_tool_calls(
         &self,
         calls: &[ToolCall],
@@ -300,39 +366,9 @@ impl<P: Provider> Agent<P> {
         let mut to_run: Vec<usize> = Vec::new();
 
         for (i, call) in calls.iter().enumerate() {
-            sink.on_tool_call(&call.function.name, &call.function.arguments);
-            let parsed: serde_json::Value =
-                serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::Value::Null);
-            let inv = Invocation {
-                tool: &call.function.name,
-                args: &parsed,
-            };
-            let decision = self.authorizer.authorize(&inv);
-            tracing::trace!(tool = inv.tool, effect = ?decision.effect, "authorize tool call");
-            match decision.effect {
-                Effect::Allow => to_run.push(i),
-                Effect::Deny => {
-                    let reason = decision
-                        .reason
-                        .unwrap_or_else(|| "blocked by policy".into());
-                    sink.on_blocked(&call.function.name, &reason);
-                    resolved[i] = Some(CallOutcome::Denied(reason));
-                }
-                Effect::Ask => {
-                    let reason = decision
-                        .reason
-                        .unwrap_or_else(|| "approval required".into());
-                    if self.approver.approve(&reason).await {
-                        if let Some(key) = &decision.remember {
-                            self.authorizer.remember(key);
-                        }
-                        to_run.push(i);
-                    } else {
-                        let msg = format!("operator did not approve: {reason}");
-                        sink.on_blocked(&call.function.name, &msg);
-                        resolved[i] = Some(CallOutcome::Denied(msg));
-                    }
-                }
+            match self.decide(call, sink).await {
+                Authz::Run => to_run.push(i),
+                Authz::Blocked(reason) => resolved[i] = Some(CallOutcome::Denied(reason)),
             }
         }
 
@@ -340,32 +376,9 @@ impl<P: Provider> Agent<P> {
             .iter()
             .map(|&i| {
                 let call = &calls[i];
-                let tool = self.tools.get(&call.function.name);
-                let ctx = &self.ctx;
-                async move {
-                    let outcome = match tool {
-                        None => {
-                            CallOutcome::Error(format!("unknown tool '{}'", call.function.name))
-                        }
-                        Some(tool) => {
-                            match serde_json::from_str::<serde_json::Value>(
-                                &call.function.arguments,
-                            ) {
-                                Err(e) => CallOutcome::Error(format!(
-                                    "arguments were not valid JSON: {e}"
-                                )),
-                                Ok(args) => match tool.execute(args, ctx).await {
-                                    Ok(out) => CallOutcome::Ok(out),
-                                    Err(e) => CallOutcome::Error(e.to_string()),
-                                },
-                            }
-                        }
-                    };
-                    (i, outcome)
-                }
+                async move { (i, self.execute_one(call).await) }
             })
             .collect::<Vec<_>>();
-
         for (i, outcome) in futures_util::future::join_all(futures).await {
             resolved[i] = Some(outcome);
         }
@@ -375,21 +388,81 @@ impl<P: Provider> Agent<P> {
             let outcome = resolved[i]
                 .take()
                 .unwrap_or_else(|| CallOutcome::Error("internal: tool call unresolved".into()));
-            let (text, ok) = match outcome {
-                CallOutcome::Ok(out) => (
-                    bound_output(&sanitize_tool_output(&out), &self.output_limits, &spill_dir),
-                    true,
-                ),
-                CallOutcome::Error(e) => (format!("[tool error] {e}"), false),
-                CallOutcome::Denied(reason) => (
-                    format!(
-                        "[blocked by policy] {reason}. Do not retry this; choose a different action."
-                    ),
-                    false,
-                ),
-            };
+            let (text, ok) = self.format_result(outcome, &spill_dir);
             sink.on_tool_result(&call.function.name, &text, ok);
             messages.push(Message::tool(call.id.as_str(), text));
+        }
+    }
+
+    /// The shared safety path for one call: announce it, authorize it, and (on
+    /// `Ask`) get operator approval. Both tool protocols route through this, so
+    /// the chokepoint has a single implementation.
+    async fn decide(&self, call: &ToolCall, sink: &mut dyn EventSink) -> Authz {
+        sink.on_tool_call(&call.function.name, &call.function.arguments);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::Value::Null);
+        let inv = Invocation {
+            tool: &call.function.name,
+            args: &parsed,
+        };
+        let decision = self.authorizer.authorize(&inv);
+        tracing::trace!(tool = inv.tool, effect = ?decision.effect, "authorize tool call");
+        match decision.effect {
+            Effect::Allow => Authz::Run,
+            Effect::Deny => {
+                let reason = decision
+                    .reason
+                    .unwrap_or_else(|| "blocked by policy".into());
+                sink.on_blocked(&call.function.name, &reason);
+                Authz::Blocked(reason)
+            }
+            Effect::Ask => {
+                let reason = decision
+                    .reason
+                    .unwrap_or_else(|| "approval required".into());
+                if self.approver.approve(&reason).await {
+                    if let Some(key) = &decision.remember {
+                        self.authorizer.remember(key);
+                    }
+                    Authz::Run
+                } else {
+                    let msg = format!("operator did not approve: {reason}");
+                    sink.on_blocked(&call.function.name, &msg);
+                    Authz::Blocked(msg)
+                }
+            }
+        }
+    }
+
+    /// Dispatch one authorized call to its tool. Appends no messages.
+    async fn execute_one(&self, call: &ToolCall) -> CallOutcome {
+        let Some(tool) = self.tools.get(&call.function.name) else {
+            return CallOutcome::Error(format!("unknown tool '{}'", call.function.name));
+        };
+        match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+            Err(e) => CallOutcome::Error(format!("arguments were not valid JSON: {e}")),
+            Ok(args) => match tool.execute(args, &self.ctx).await {
+                Ok(out) => CallOutcome::Ok(out),
+                Err(e) => CallOutcome::Error(e.to_string()),
+            },
+        }
+    }
+
+    /// Render a resolved call into the text shown to the model (sanitized +
+    /// bounded on success) and a success flag.
+    fn format_result(&self, outcome: CallOutcome, spill_dir: &Path) -> (String, bool) {
+        match outcome {
+            CallOutcome::Ok(out) => (
+                bound_output(&sanitize_tool_output(&out), &self.output_limits, spill_dir),
+                true,
+            ),
+            CallOutcome::Error(e) => (format!("[tool error] {e}"), false),
+            CallOutcome::Denied(reason) => (
+                format!(
+                    "[blocked by policy] {reason}. Do not retry this; choose a different action."
+                ),
+                false,
+            ),
         }
     }
 }
@@ -406,7 +479,7 @@ fn add_usage(a: Usage, b: Usage) -> Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Agent, EventSink, StopReason, TurnBuilder};
+    use super::{Agent, EventSink, StopReason, ToolProtocol, TurnBuilder};
     use crate::authorize::{AllowAll, Approver, Authorizer, Decision, Invocation};
     use crate::provider::{
         EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice,
@@ -664,6 +737,44 @@ mod tests {
         agent.run(&mut messages, &mut NullSink).await.unwrap();
         let tool_msg = messages[2].content.as_deref().unwrap();
         assert!(tool_msg.contains("[output truncated"));
+    }
+
+    #[tokio::test]
+    async fn prompted_protocol_parses_and_runs_a_tool_call() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "echo".into(),
+            ran: ran.clone(),
+            output: "echoed".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            vec![
+                StreamEvent::Content(
+                    "ok\n```tool_call\n{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}\n```"
+                        .into(),
+                ),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+            vec![
+                StreamEvent::Content("all done".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx())
+            .with_protocol(ToolProtocol::Prompted);
+        let mut messages = vec![Message::user("use echo then finish")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.final_text, "all done");
+        // In prompted mode the tool result is fed back as a user message.
+        assert!(messages.iter().any(|m| {
+            m.role == "user"
+                && m.content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("[tool:echo result]")
+        }));
     }
 
     #[tokio::test]

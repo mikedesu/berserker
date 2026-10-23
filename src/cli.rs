@@ -33,6 +33,10 @@ pub struct Cli {
     #[arg(long = "bb-handle", global = true)]
     pub bb_handle: Option<String>,
 
+    /// Use the prompted text tool-call protocol (for models without native tool calls).
+    #[arg(long, global = true)]
+    pub prompted: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }

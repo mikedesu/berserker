@@ -22,7 +22,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
-use berserker::agent::{Agent, EventSink, StopReason};
+use berserker::agent::{Agent, EventSink, StopReason, ToolProtocol};
 use berserker::authorize::{Approver, EngagementPolicy};
 use berserker::config::{self, Config, Overrides};
 use berserker::pricing;
@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
             report_usage(&cfg, outcome.usage);
         }
         Commands::Repl => run_repl(&provider, &cfg, stream).await?,
-        Commands::Run { task } => run_agent(provider, &cfg, task, stream).await?,
+        Commands::Run { task } => run_agent(provider, &cfg, task, stream, cli.prompted).await?,
     }
 
     Ok(())
@@ -241,6 +241,7 @@ async fn run_agent(
     cfg: &Config,
     task: String,
     stream: bool,
+    prompted: bool,
 ) -> Result<()> {
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
 
@@ -265,8 +266,11 @@ async fn run_agent(
         default_timeout: Duration::from_secs(120),
     };
     let policy = EngagementPolicy::new(workdir, cfg.scope.clone());
-    let agent = Agent::new(provider, registry, Box::new(policy), ctx)
+    let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
         .with_approver(Box::new(StdinApprover));
+    if prompted {
+        agent = agent.with_protocol(ToolProtocol::Prompted);
+    }
 
     let mut messages = vec![Message::user(task)];
     let mut sink = TtySink::new(stream);

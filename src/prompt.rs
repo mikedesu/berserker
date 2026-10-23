@@ -8,6 +8,8 @@
 //! instructions) and restate the engagement doctrine. (This fixes opencode's
 //! gap, where an agent's custom `system` fully replaces the base.)
 
+use crate::provider::{FunctionCall, ToolCall, ToolSpec};
+
 /// Default operating instructions — the editable part of the prompt.
 pub const DEFAULT_BODY: &str = "\
 You are berserker, an autonomous agent for authorized bug-bounty and security \
@@ -82,6 +84,56 @@ pub fn sanitize_tool_output(text: &str) -> String {
         .collect()
 }
 
+/// Render the text tool catalog + call-format instructions injected into the
+/// system prompt when the model has no native tool API (the prompted protocol).
+pub fn prompted_tools_preamble(specs: &[ToolSpec]) -> String {
+    let mut s = String::from(
+        "--- TOOLS (text protocol) ---\n\
+         This model has no native tool API. To call a tool, reply with EXACTLY \
+         one fenced code block tagged `tool_call` and nothing else:\n\
+         ```tool_call\n{\"name\": \"<tool>\", \"arguments\": { ... }}\n```\n\
+         You will then receive the tool's output and may call another tool. To \
+         finish, reply normally with NO tool_call block. Available tools:",
+    );
+    for spec in specs {
+        s.push_str(&format!(
+            "\n\n- {}: {}\n  parameters: {}",
+            spec.function.name, spec.function.description, spec.function.parameters
+        ));
+    }
+    s
+}
+
+/// Parse a prompted tool call out of the model's reply — the first fenced
+/// ```tool_call``` block holding `{"name", "arguments"}`. `None` means the reply
+/// is a final answer.
+pub fn parse_prompted_call(content: &str) -> Option<ToolCall> {
+    let block = extract_fenced(content, "tool_call")?;
+    let value: serde_json::Value = serde_json::from_str(block.trim()).ok()?;
+    let name = value.get("name")?.as_str()?.to_string();
+    let arguments = value
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    Some(ToolCall {
+        id: "prompted-0".into(),
+        kind: "function".into(),
+        function: FunctionCall {
+            name,
+            arguments: arguments.to_string(),
+        },
+    })
+}
+
+/// Extract the contents of the first ```` ```<tag> … ``` ```` fenced block.
+fn extract_fenced<'a>(content: &'a str, tag: &str) -> Option<&'a str> {
+    let marker = format!("```{tag}");
+    let after_open = content.split_once(&marker)?.1;
+    let after_line = after_open.split_once('\n')?.1;
+    let (block, _) = after_line.split_once("```")?;
+    Some(block)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +169,32 @@ mod tests {
         assert_eq!(clean, "a[31mred\nline\tend");
         assert!(!clean.contains('\x1b'));
         assert!(!clean.contains('\x07'));
+    }
+
+    #[test]
+    fn preamble_lists_tools() {
+        let specs = vec![crate::provider::ToolSpec::function(
+            "shell",
+            "run a command",
+            serde_json::json!({"type": "object"}),
+        )];
+        let s = prompted_tools_preamble(&specs);
+        assert!(s.contains("tool_call"));
+        assert!(s.contains("shell"));
+        assert!(s.contains("run a command"));
+    }
+
+    #[test]
+    fn parse_extracts_a_tool_call_block() {
+        let content = "Sure.\n```tool_call\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n```\n";
+        let call = parse_prompted_call(content).unwrap();
+        assert_eq!(call.function.name, "shell");
+        let args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args["command"], "ls");
+    }
+
+    #[test]
+    fn parse_returns_none_for_plain_text() {
+        assert!(parse_prompted_call("Here is my final answer, no tools needed.").is_none());
     }
 }
