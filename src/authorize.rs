@@ -267,8 +267,22 @@ pub fn catastrophic(command: &str) -> Option<String> {
     if first.starts_with("mkfs") {
         return Some("filesystem format (mkfs)".into());
     }
-    if first == "dd" && tokens.iter().any(|t| t.starts_with("of=/dev/")) {
-        return Some("dd to a device".into());
+    // dd writing to a real device node — the harmless pseudo-devices are fine.
+    if first == "dd" {
+        const SAFE_DEVS: &[&str] = &[
+            "null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "fd",
+            "pts", "ptmx",
+        ];
+        let to_real_device = tokens
+            .iter()
+            .filter_map(|t| t.strip_prefix("of=/dev/"))
+            .any(|dev| {
+                let name = dev.split('/').next().unwrap_or(dev);
+                !SAFE_DEVS.contains(&name)
+            });
+        if to_real_device {
+            return Some("dd to a device".into());
+        }
     }
 
     None
@@ -366,6 +380,16 @@ mod tests {
     #[test]
     fn fork_bomb_is_caught() {
         assert!(catastrophic(":(){ :|:& };:").is_some());
+    }
+
+    #[test]
+    fn dd_distinguishes_real_devices_from_pseudo() {
+        // Harmless pseudo-devices are allowed; real/unknown device nodes are not.
+        assert!(catastrophic("dd if=/dev/zero of=/dev/null bs=1M count=1").is_none());
+        assert!(catastrophic("dd if=/dev/zero of=/dev/stdout").is_none());
+        assert!(catastrophic("dd if=x of=/dev/sda").is_some());
+        assert!(catastrophic("dd if=x of=/dev/nvme0n1").is_some());
+        assert!(catastrophic("dd if=x of=/dev/disk/by-id/wwn-0x5").is_some());
     }
 
     #[test]
