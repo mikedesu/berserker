@@ -32,3 +32,4 @@ regex = "1"
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 tui-textarea = "0.7"
+pulldown-cmark = { version = "0.12", default-features = false }

@@ -8,15 +8,20 @@
 //!
 //! This renders **full fidelity**; redacted mode stays on the plain CLI sink until
 //! Slice 4d adds whole-TUI masking + the `⚠ REDACTED` badge (the title bar
-//! reserves the slot). Markdown rendering of answers is a later slice.
+//! reserves the slot). Answer blocks render as formatted markdown
+//! (`crate::markdown`, Slice 4c-iii) unless `--no-markdown` is set.
 
 use std::io::{self, Stdout};
 use std::sync::Arc;
 
 use anyhow::Result;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -200,13 +205,15 @@ pub struct App {
     act_scroll: u16,
     input: TextArea<'static>,
     error: Option<String>,
+    /// Render answer blocks as formatted markdown (off ⇒ raw text; `--no-markdown`).
+    markdown: bool,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
 fn fresh_input() -> TextArea<'static> {
     let mut ta = TextArea::default();
     ta.set_cursor_line_style(Style::default());
-    ta.set_placeholder_text("type a follow-up — Enter sends, Alt+Enter for a newline");
+    ta.set_placeholder_text("type a follow-up — Enter sends");
     ta
 }
 
@@ -222,6 +229,7 @@ impl Default for App {
             act_scroll: 0,
             input: fresh_input(),
             error: None,
+            markdown: true,
         }
     }
 }
@@ -331,6 +339,27 @@ impl App {
         self.input.input(Event::Key(key));
     }
 
+    /// Whether the character immediately before the cursor is a backslash — the
+    /// line-continuation marker that turns Enter into a newline (Claude-Code style).
+    fn backslash_before_cursor(&self) -> bool {
+        let (row, col) = self.input.cursor();
+        if col == 0 {
+            return false;
+        }
+        self.input
+            .lines()
+            .get(row)
+            .and_then(|line| line.chars().nth(col - 1))
+            == Some('\\')
+    }
+
+    /// Consume the trailing continuation backslash and insert a newline, so
+    /// `\`+Enter extends the input to a new line instead of submitting.
+    fn newline_continuation(&mut self) {
+        self.input.delete_char(); // removes the `\` immediately before the cursor
+        self.input.insert_newline();
+    }
+
     fn scroll(&mut self, delta: i32) {
         let target = match self.focus {
             Pane::Conversation => &mut self.conv_scroll,
@@ -359,6 +388,7 @@ impl App {
 pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match mode {
         Mode::Running => match key.code {
             KeyCode::Char('c') if ctrl => Action::Cancel,
@@ -382,7 +412,16 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
                         Action::ClearInput
                     }
                 }
-                KeyCode::Enter if !alt => {
+                // Plain Enter submits, UNLESS the input ends in a backslash
+                // immediately before the cursor — then it's a line continuation
+                // (the caller consumes the `\` and inserts a newline). That
+                // content-dependent check lives in the run loop
+                // (`App::backslash_before_cursor`); here Enter maps to Submit and
+                // the loop may reinterpret it. Shift+Enter (and Alt+Enter) instead
+                // fall through to the editor as a newline — Shift+Enter only arrives
+                // as a distinct event on kitty-keyboard-protocol terminals; on
+                // others it is indistinguishable from Enter and simply submits.
+                KeyCode::Enter if !alt && !shift => {
                     if input_empty {
                         Action::None
                     } else {
@@ -392,8 +431,9 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
                 KeyCode::PageUp => Action::ScrollUp(10),
                 KeyCode::PageDown => Action::ScrollDown(10),
                 KeyCode::Tab => Action::FocusNext,
-                // Everything else (printable, Backspace, ←→, Home/End, ↑↓,
-                // Alt+Enter→newline) goes to the editor.
+                // Everything else (printable, Backspace, ←→, Home/End, ↑↓, and
+                // Shift/Alt+Enter→newline where the terminal delivers it) goes to
+                // the editor.
                 _ => Action::Edit,
             }
         }
@@ -463,8 +503,14 @@ fn conversation_text(app: &App) -> Text<'static> {
                 }
             }
             ConvKind::Answer => {
-                for l in block.text.lines() {
-                    lines.push(Line::raw(l.to_string()));
+                if app.markdown {
+                    // Re-parse the full answer each frame; partial markdown mid-stream
+                    // renders literally until a construct closes.
+                    lines.extend(crate::markdown::to_lines(&block.text));
+                } else {
+                    for l in block.text.lines() {
+                        lines.push(Line::raw(l.to_string()));
+                    }
                 }
             }
         }
@@ -625,20 +671,32 @@ fn pane_border(focused: bool) -> Style {
 /// it — on drop and via a panic hook (so a panic prints onto a sane terminal).
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    /// Whether we pushed the kitty keyboard-enhancement flags (so we pop on exit).
+    enhanced: bool,
 }
 
 impl TerminalGuard {
     fn new() -> Result<Self> {
+        enable_raw_mode()?;
+        // The kitty keyboard protocol lets supporting terminals disambiguate
+        // Shift+Enter (and friends) from plain Enter; without it they are the same
+        // bytes. Query support in raw mode, then push the flag and pop it on exit.
+        let enhanced = supports_keyboard_enhancement().unwrap_or(false);
         let prior = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = restore_terminal();
+            let _ = restore_terminal(enhanced);
             prior(info);
         }));
-        enable_raw_mode()?;
         let mut out = io::stdout();
         crossterm::execute!(out, EnterAlternateScreen)?;
+        if enhanced {
+            crossterm::execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         let terminal = Terminal::new(CrosstermBackend::new(out))?;
-        Ok(TerminalGuard { terminal })
+        Ok(TerminalGuard { terminal, enhanced })
     }
 
     fn draw(&mut self, app: &App) -> Result<()> {
@@ -649,11 +707,16 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = restore_terminal();
+        let _ = restore_terminal(self.enhanced);
     }
 }
 
-fn restore_terminal() -> io::Result<()> {
+fn restore_terminal(enhanced: bool) -> io::Result<()> {
+    // Pop the enhancement flags (on the alternate screen, where we pushed them)
+    // before leaving it, so the operator's shell keyboard behaves normally.
+    if enhanced {
+        let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = disable_raw_mode();
     crossterm::execute!(io::stdout(), LeaveAlternateScreen)?;
     Ok(())
@@ -694,10 +757,12 @@ pub async fn run<P: Provider>(
     agent: &Agent<P>,
     messages: &mut Vec<Message>,
     recorder: Option<Arc<dyn Recorder>>,
+    markdown: bool,
 ) -> Result<TurnsSummary> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
     let mut app = App::new();
+    app.markdown = markdown;
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()
@@ -753,15 +818,20 @@ pub async fn run<P: Provider>(
                 match classify(key, app.mode, app.input_empty()) {
                     Action::Quit => break 'outer,
                     Action::Submit => {
-                        let text = app.take_input();
-                        if !text.trim().is_empty() {
-                            app.push_user(&text);
-                            let m = Message::user(text);
-                            if let Some(r) = &recorder {
-                                r.on_message(&m);
+                        if app.backslash_before_cursor() {
+                            // `\`+Enter is a line continuation, not a send.
+                            app.newline_continuation();
+                        } else {
+                            let text = app.take_input();
+                            if !text.trim().is_empty() {
+                                app.push_user(&text);
+                                let m = Message::user(text);
+                                if let Some(r) = &recorder {
+                                    r.on_message(&m);
+                                }
+                                messages.push(m);
+                                pending_turn = true;
                             }
-                            messages.push(m);
-                            pending_turn = true;
                         }
                     }
                     Action::ClearInput => app.clear_input(),
@@ -961,7 +1031,15 @@ mod tests {
                 Mode::Idle,
                 false
             ),
-            Action::Edit // Alt+Enter → newline in the editor
+            Action::Edit // Alt+Enter → newline in the editor (where delivered)
+        );
+        assert_eq!(
+            classify(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                Mode::Idle,
+                false
+            ),
+            Action::Edit // Shift+Enter → newline (on kitty-protocol terminals)
         );
         assert_eq!(
             classify(key(KeyCode::PageUp), Mode::Idle, false),
@@ -1015,6 +1093,35 @@ mod tests {
     }
 
     #[test]
+    fn backslash_enter_continues_to_newline() {
+        let mut app = App::new();
+        for c in "line1\\".chars() {
+            app.edit(key(KeyCode::Char(c)));
+        }
+        // The cursor sits just after the backslash → Enter is a continuation.
+        assert!(app.backslash_before_cursor());
+        app.newline_continuation(); // consumes the `\`, inserts a newline
+        for c in "line2".chars() {
+            app.edit(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.take_input(), "line1\nline2");
+    }
+
+    #[test]
+    fn plain_text_is_not_a_continuation() {
+        let mut app = App::new();
+        for c in "hello".chars() {
+            app.edit(key(KeyCode::Char(c)));
+        }
+        // No trailing backslash → Enter submits (loop takes the Submit path).
+        assert!(!app.backslash_before_cursor());
+        assert_eq!(
+            classify(key(KeyCode::Enter), Mode::Idle, app.input_empty()),
+            Action::Submit
+        );
+    }
+
+    #[test]
     fn scroll_offset_pins_bottom_and_clamps() {
         assert_eq!(scroll_offset(100, 10, 0), 90);
         assert_eq!(scroll_offset(100, 10, 5), 85);
@@ -1027,6 +1134,41 @@ mod tests {
         assert!(fits(Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT)));
         assert!(!fits(Rect::new(0, 0, MIN_WIDTH - 1, MIN_HEIGHT)));
         assert!(!fits(Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT - 1)));
+    }
+
+    #[test]
+    fn answer_markdown_toggle() {
+        // With markdown on, `**x**` becomes bold text "x"; off, it stays literal.
+        let mut on = App::new();
+        on.apply(UiEvent::Content("**x**".into()));
+        let rendered: String = conversation_text(&on)
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains('x') && !rendered.contains("**x**"));
+
+        let mut off = App::new();
+        off.markdown = false;
+        off.apply(UiEvent::Content("**x**".into()));
+        let raw: String = conversation_text(&off)
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(raw.contains("**x**"));
     }
 
     #[test]

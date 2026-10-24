@@ -65,6 +65,11 @@ pub struct Cli {
     #[arg(long = "no-tui", global = true)]
     pub no_tui: bool,
 
+    /// Render answers as plain text in the TUI instead of formatted markdown.
+    /// (Markdown is on by default and only affects the TUI answer pane.)
+    #[arg(long = "no-markdown", global = true)]
+    pub no_markdown: bool,
+
     /// Redact streamed output (URLs, hosts, IPs, emails, tokens, program names)
     /// for safe livestreaming. Sticky one-way: cannot be turned off until exit.
     /// Forces buffered output; the model + session store keep full fidelity.

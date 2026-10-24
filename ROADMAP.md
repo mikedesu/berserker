@@ -519,18 +519,58 @@ TUI was one-shot; now it is a real conversation.
       no longer quits** — it types. Quit = `Ctrl-C` (idle) / `Esc` on empty input;
       during a turn `Ctrl-C`/`Esc` **cancel** it (and append a synthetic
       `[interrupted]` assistant msg so roles stay alternating). `Enter` sends,
-      `Alt+Enter` = newline, `PgUp`/`PgDn` scroll, `Tab` switches pane.
+      `PgUp`/`PgDn` scroll, `Tab` switches pane. **Newline = `\`+Enter or
+      Shift+Enter** (follow-up fix 2026-10-24, operator-chosen): a trailing
+      backslash immediately before the cursor turns Enter into a Claude-Code-style
+      line continuation — the loop consumes the `\` and inserts a newline instead of
+      submitting (`App::backslash_before_cursor` / `newline_continuation`). Shift+
+      Enter also inserts a newline, but only on **kitty-keyboard-protocol**
+      terminals: the `TerminalGuard` queries `supports_keyboard_enhancement()` and,
+      if supported, pushes `DISAMBIGUATE_ESCAPE_CODES` (popped on teardown + panic),
+      so Shift+Enter arrives as `Enter`+SHIFT → routed to the editor; on other
+      terminals it is byte-identical to Enter and simply submits (the `\` fallback
+      is universal). (An earlier Ctrl-J binding was tried and reverted as awkward.)
+      `Alt+Enter` still works where the terminal delivers it, unadvertised.
 - [x] Session persistence per turn: the recorder is now `Arc<dyn Recorder>`
       (shared), so each typed follow-up (and the synthetic interrupt) is recorded
       at the loop's sequence — `--session` + `resume` keep working across turns.
 - [x] Tests: user/thinking/answer blocks; `classify` across mode×empty (type-vs-
       quit, Enter send, Esc clear/quit, Ctrl-C quit/cancel, Alt+Enter newline);
-      editor edit+take; usage accumulation; scroll + min-size.
+      editor edit+take; `\`+Enter continuation builds a multi-line input (and plain
+      text is not a continuation); usage accumulation; scroll + min-size.
 
 > **Follow-ons (not this slice):** input **history** (↑/↓ recall), a Running
-> spinner, and markdown rendering of answers (its own slice — deferred here since
-> Phase 3). A provider error mid-conversation surfaces in the activity pane and
+> spinner. A provider error mid-conversation surfaces in the activity pane and
 > leaves the turn unanswered (no synthetic msg) — acceptable; revisit if needed.
+
+**Slice 4c-iii — markdown rendering of answers.** ✅ **DONE (uncommitted; 181 lib +
+10 bin tests, `clippy -D` + `fmt` clean).** Render **answer** blocks as formatted
+text in the conversation pane; thinking stays dim-plain, tool activity literal,
+user turns plain. Decisions (operator, 2026-10-24): markdown is **on by default**
+with a `--no-markdown` opt-out (chosen over a runtime toggle); GFM tables render
+**best-effort plain** (bold header, cells joined with ` | `, no column alignment).
+- [x] Dep `pulldown-cmark` v0.12.2 (`default-features = false` — parser only, no
+      HTML render), with `ENABLE_STRIKETHROUGH` + `ENABLE_TABLES`.
+- [x] New `src/markdown.rs`: `to_lines(&str) -> Vec<Line<'static>>` walking
+      pulldown-cmark events → styled ratatui `Line`/`Span` via a `Renderer` state
+      machine. **Modifier-first** (BOLD/ITALIC/UNDERLINED/CROSSED_OUT) so it's
+      colorblind-safe; color redundant. Covers: headings (bold+underline),
+      strong/em/strikethrough, inline + fenced code (verbatim, NOT re-interpreted),
+      lists (nested two-space indent + `•`/`N.` markers), blockquotes (`▌ ` prefix,
+      nesting-aware), links (text underline + ` (url)` dim), thematic break
+      (`────────`), images (`[image: alt]`), GFM tables (bold header, cells joined
+      ` | `). HTML/math rendered as literal text (never executed).
+- [x] Wired into `tui::conversation_text` for Answer blocks only; `App.markdown`
+      gates it, set from `--no-markdown` via `RunOpts` → `tui::run(.., markdown)`.
+- [x] Streaming: re-parses the full answer each frame (partial markdown renders
+      literally until closed); per-block caching is a follow-on if long answers lag.
+- [x] Tests (14): heading/strong/em/strikethrough modifiers; inline + fenced code
+      (+ no interpretation inside a fence); bullet + ordered list markers incl.
+      nesting; link text+url; blockquote prefix; plain paragraph; table plain;
+      paragraph separation; empty input; no trailing blank; plus a TUI toggle test
+      (markdown on ⇒ bold `x`, `--no-markdown` ⇒ literal `**x**`).
+- Out of scope (unchanged): code syntax highlighting; markdown outside the answer
+  pane (the plain CLI sink stays raw). A runtime toggle key is a possible follow-on.
 
 **Session logging — tee to files (operator-requested 2026-10-23).** Today
 `stdout` = the answer, `stderr` = activity (`[thinking]`, tool calls/results,

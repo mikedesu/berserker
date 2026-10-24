@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
                     remember: cli.remember,
                     channel: channel.clone(),
                     tui: !cli.no_tui,
+                    markdown: !cli.no_markdown,
                 },
                 persist,
             )
@@ -156,6 +157,7 @@ async fn main() -> Result<()> {
                     remember: cli.remember,
                     channel: channel.clone(),
                     tui: !cli.no_tui,
+                    markdown: !cli.no_markdown,
                 },
                 Some((store, id, persisted)),
             )
@@ -417,6 +419,7 @@ async fn run_agent(
         remember,
         channel,
         tui,
+        markdown,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
 
@@ -508,7 +511,7 @@ async fn run_agent(
     if use_tui {
         // The TUI is multi-turn: it runs the initial task, then takes typed
         // follow-ups until the operator quits. It returns a summary across turns.
-        let summary = berserker::tui::run(&agent, &mut messages, turn_recorder).await?;
+        let summary = berserker::tui::run(&agent, &mut messages, turn_recorder, markdown).await?;
         if let Some((store, id, _)) = &persist {
             if let Some(stop) = summary.last_stop {
                 let status = match stop {
@@ -652,6 +655,8 @@ struct RunOpts {
     channel: Arc<RedactionChannel>,
     /// Use the full-screen TUI when possible (default; `--no-tui` turns it off).
     tui: bool,
+    /// Render TUI answers as formatted markdown (default; `--no-markdown` off).
+    markdown: bool,
 }
 
 /// The current editable body: the raw `BERSERKER.md` contents if present and
