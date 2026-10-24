@@ -533,6 +533,7 @@ async fn run_agent(
             turn_recorder,
             markdown,
             channel.clone(),
+            cfg.model.clone(),
         )
         .await?;
         if let Some((store, id, _)) = &persist {

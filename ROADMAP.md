@@ -696,6 +696,19 @@ the local session store. ✅ **MET** — code-complete, the golden-frame test pr
 the rendered buffer carries no sensitive substring and shows the badge; the live
 screen-capture is operator-run (needs a key + a real terminal).
 
+**Post-4d TUI polish (committed, operator-requested after live use 2026-10-24):**
+- **Footer cost estimate:** a running session-cumulative `~$x.xxxxxx` next to the
+  `ctx` counter (`pricing::estimate_usd` over `App.usage`; model threaded into
+  `tui::run`; shown once a turn reports usage and the model is priceable). No target
+  data ⇒ left unmasked, like `ctx`.
+- **Borderless panes:** dropped all `Block` borders (box-drawing snagged terminal
+  copy/paste) — each pane is a plain header line + content, with the focus cue moved
+  onto the header (cyan+bold focused, dim otherwise).
+- **Aligned markdown tables:** `markdown::flush_table` now renders **aligned ASCII**
+  columns (padded cells, bold header, `-+-` rule) instead of ragged best-effort-plain
+  — ASCII (not box-drawing) so tables copy/paste cleanly too. (Superseded the 4c-iii
+  "best-effort plain tables" decision.)
+
 ## Phase 5 — Autonomy modes (the reason this exists)
 
 **Goal:** full-auto operation, safely gated.

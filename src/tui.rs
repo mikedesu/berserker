@@ -36,7 +36,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
@@ -219,6 +219,12 @@ pub struct App {
     /// through it (whole-line, markdown bypassed) and the title gains the badge;
     /// off ⇒ pure pass-through. Shared (`Arc`) so it is the one sink for the TUI.
     channel: Arc<RedactionChannel>,
+    /// Cumulative token usage across the session's turns, for the footer's running
+    /// cost estimate. Summed as each turn completes (see the run loop).
+    usage: Usage,
+    /// The model id, used only to price `usage` (`pricing::estimate_usd`). Empty in
+    /// `App::default`/tests (⇒ no cost shown); set by [`run`] from the config.
+    model: String,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -243,6 +249,8 @@ impl Default for App {
             error: None,
             markdown: true,
             channel: Arc::new(RedactionChannel::disabled()),
+            usage: Usage::default(),
+            model: String::new(),
         }
     }
 }
@@ -606,6 +614,16 @@ fn footer_line(app: &App) -> Line<'static> {
         };
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
     }
+    // Running cost estimate (session-cumulative), once a turn has reported usage
+    // and the model is priceable. No target data — safe to leave unmasked, like ctx.
+    if app.usage.total_tokens > 0
+        && let Some(cost) = crate::pricing::estimate_usd(&app.model, &app.usage)
+    {
+        spans.push(Span::styled(
+            format!("· ~${cost:.6} "),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
     Line::from(spans)
 }
 
@@ -650,45 +668,46 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         frame.render_widget(badge, title);
     }
 
+    // Panes are **borderless** (box-drawing chars snag terminal copy/paste): each
+    // is a plain header line + content. The header doubles as the focus cue
+    // (cyan+bold when focused) now that there is no border to colour.
+
     // Conversation pane.
-    let conv_block = Block::default()
-        .borders(Borders::ALL)
-        .title(" conversation ")
-        .border_style(pane_border(app.focus == Pane::Conversation));
-    let conv_inner = conv_block.inner(body);
+    let [conv_head, conv_body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    frame.render_widget(
+        Paragraph::new(pane_header("conversation", app.focus == Pane::Conversation)),
+        conv_head,
+    );
     let conv_para = Paragraph::new(conversation_text(app)).wrap(Wrap { trim: false });
     let offset = scroll_offset(
-        conv_para.line_count(conv_inner.width),
-        conv_inner.height,
+        conv_para.line_count(conv_body.width),
+        conv_body.height,
         app.conv_scroll,
     );
-    frame.render_widget(conv_block, body);
-    frame.render_widget(conv_para.scroll((offset, 0)), conv_inner);
+    frame.render_widget(conv_para.scroll((offset, 0)), conv_body);
 
     // Tool-activity pane.
-    let act_block = Block::default()
-        .borders(Borders::ALL)
-        .title(" activity ")
-        .border_style(pane_border(app.focus == Pane::Activity));
-    let act_inner = act_block.inner(activity);
+    let [act_head, act_body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(activity);
+    frame.render_widget(
+        Paragraph::new(pane_header("activity", app.focus == Pane::Activity)),
+        act_head,
+    );
     let act_para = Paragraph::new(activity_text(app)).wrap(Wrap { trim: false });
     let act_offset = scroll_offset(
-        act_para.line_count(act_inner.width),
-        act_inner.height,
+        act_para.line_count(act_body.width),
+        act_body.height,
         app.act_scroll,
     );
-    frame.render_widget(act_block, activity);
-    frame.render_widget(act_para.scroll((act_offset, 0)), act_inner);
+    frame.render_widget(act_para.scroll((act_offset, 0)), act_body);
 
     // Input pane: the editor when idle, a working notice while a turn runs.
+    let [in_head, in_body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(input);
     match app.mode {
         Mode::Idle => {
-            let in_block = Block::default()
-                .borders(Borders::ALL)
-                .title(" message ")
-                .border_style(Style::default().fg(Color::Cyan));
-            let inner = in_block.inner(input);
-            frame.render_widget(in_block, input);
+            frame.render_widget(Paragraph::new(pane_header("message", true)), in_head);
             if app.channel.is_on() && !app.input_empty() {
                 // Redacted: mask the operator's free-text **wholesale** (every
                 // char), not through the entity detector — a novel, unseeded target
@@ -701,22 +720,17 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
                         .map(|l| Line::raw(mask_fully(l)))
                         .collect::<Vec<_>>(),
                 );
-                frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), inner);
+                frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), in_body);
             } else {
-                frame.render_widget(&app.input, inner);
+                frame.render_widget(&app.input, in_body);
             }
         }
         Mode::Running => {
-            let in_block = Block::default()
-                .borders(Borders::ALL)
-                .title(" running ")
-                .border_style(Style::default().fg(Color::DarkGray));
-            let inner = in_block.inner(input);
-            frame.render_widget(in_block, input);
+            frame.render_widget(Paragraph::new(pane_header("running", false)), in_head);
             frame.render_widget(
                 Paragraph::new("⏳ working… (Ctrl-C cancels)")
                     .style(Style::default().fg(Color::DarkGray)),
-                inner,
+                in_body,
             );
         }
     }
@@ -724,12 +738,18 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     frame.render_widget(Paragraph::new(footer_line(app)), footer);
 }
 
-fn pane_border(focused: bool) -> Style {
-    if focused {
-        Style::default().fg(Color::Cyan)
+/// A borderless pane header: the label in bold, cyan when the pane has focus and
+/// dim otherwise (the focus cue the border used to carry).
+fn pane_header(title: &str, focused: bool) -> Line<'static> {
+    let color = if focused {
+        Color::Cyan
     } else {
-        Style::default().fg(Color::DarkGray)
-    }
+        Color::DarkGray
+    };
+    Line::from(Span::styled(
+        title.to_string(),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    ))
 }
 
 /// Style for the `⚠ REDACTED` title-bar badge: a high-contrast danger block so a
@@ -856,12 +876,14 @@ pub async fn run<P: Provider>(
     recorder: Option<Arc<dyn Recorder>>,
     markdown: bool,
     channel: Arc<RedactionChannel>,
+    model: String,
 ) -> Result<TurnsSummary> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
     let mut app = App::new();
     app.markdown = markdown;
     app.channel = channel;
+    app.model = model;
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()
@@ -887,6 +909,7 @@ pub async fn run<P: Provider>(
             {
                 TurnEnd::Done(o) => {
                     add_usage(&mut summary.usage, &o.usage);
+                    add_usage(&mut app.usage, &o.usage); // drives the footer cost
                     summary.turns += 1;
                     summary.last_stop = Some(o.stop);
                     app.note_tokens(&o.usage);
@@ -1294,6 +1317,49 @@ mod tests {
         add_usage(&mut acc, &u);
         assert_eq!(acc.total_tokens, 14);
         assert_eq!(acc.prompt_tokens, 6);
+    }
+
+    fn footer_str(app: &App) -> String {
+        footer_line(app)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn footer_shows_running_cost_once_usage_known() {
+        let mut app = App::new();
+        app.model = "deepseek-flash".to_string(); // a priced model
+        // No usage yet ⇒ no cost span.
+        assert!(
+            !footer_str(&app).contains('$'),
+            "cost shown before any usage"
+        );
+        // After a turn reports usage, a cumulative ~$ estimate appears.
+        app.usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 500,
+            total_tokens: 1500,
+            ..Default::default()
+        };
+        let f = footer_str(&app);
+        assert!(f.contains("~$"), "running cost estimate missing: {f}");
+    }
+
+    #[test]
+    fn footer_omits_cost_for_unpriced_model() {
+        let mut app = App::new();
+        app.model = "some-unknown-model".to_string();
+        app.usage = Usage {
+            total_tokens: 100,
+            completion_tokens: 100,
+            ..Default::default()
+        };
+        assert!(
+            !footer_str(&app).contains('$'),
+            "priced an unknown model in the footer"
+        );
     }
 
     // -- Slice 4d: whole-TUI redaction + the badge --------------------------

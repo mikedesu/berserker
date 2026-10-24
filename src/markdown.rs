@@ -4,8 +4,10 @@
 //! [`Line`]s. Styling is **modifier-first** (BOLD / ITALIC / UNDERLINED /
 //! CROSSED_OUT) so it reads for a red/green-colorblind operator; color is a
 //! redundant second signal. Code — inline and fenced — is **verbatim**: markdown
-//! inside a code span is never re-interpreted. Tables render **best-effort plain**
-//! (bold header, cells joined with ` | `, no column alignment).
+//! inside a code span is never re-interpreted. Tables render as **aligned ASCII**
+//! columns: cells padded to each column's width, joined with ` | `, under a bold
+//! header and a `---+---` rule. ASCII (not box-drawing) so a table copies/pastes
+//! cleanly out of the terminal.
 //!
 //! It is pure and owns all its text (`Line<'static>`), so it is unit-tested
 //! without a terminal and re-parsed per frame by the renderer. Only **answer**
@@ -382,17 +384,54 @@ impl Renderer {
 
     fn flush_table(&mut self) {
         let Some(t) = self.table.take() else { return };
+        // Column count = the widest row (header or any body row).
+        let cols = t
+            .head
+            .len()
+            .max(t.body.iter().map(|r| r.len()).max().unwrap_or(0));
+        if cols == 0 {
+            return;
+        }
+        // Each column's width = the widest cell in it (header + body), by char count.
+        let mut widths = vec![0usize; cols];
+        for row in std::iter::once(&t.head).chain(t.body.iter()) {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+        // Left-justify each cell to its column width (missing cells → padding), then
+        // join with " | " so columns line up. ASCII, so the table copies cleanly.
+        let render_row = |row: &[String]| -> String {
+            (0..cols)
+                .map(|i| {
+                    let cell = row.get(i).map(String::as_str).unwrap_or("");
+                    let pad = widths[i].saturating_sub(cell.chars().count());
+                    format!("{cell}{}", " ".repeat(pad))
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
         if !t.head.is_empty() {
             let mut line = self.prefix();
             line.push(Span::styled(
-                t.head.join(" | "),
+                render_row(&t.head),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
+            self.lines.push(Line::from(line));
+            // Rule aligned to the header: dashes per column, joined with `-+-` so the
+            // `+` sits under each ` | `.
+            let rule = widths
+                .iter()
+                .map(|w| "-".repeat(*w))
+                .collect::<Vec<_>>()
+                .join("-+-");
+            let mut line = self.prefix();
+            line.push(Span::styled(rule, dim_style()));
             self.lines.push(Line::from(line));
         }
         for row in &t.body {
             let mut line = self.prefix();
-            line.push(Span::raw(row.join(" | ")));
+            line.push(Span::raw(render_row(row)));
             self.lines.push(Line::from(line));
         }
     }
@@ -509,14 +548,51 @@ mod tests {
     }
 
     #[test]
-    fn table_best_effort_plain() {
-        let md = "| A | B |\n|---|---|\n| 1 | 2 |";
+    fn table_renders_aligned_ascii() {
+        // Varying-width columns line up; a `-+-` rule sits under the bold header;
+        // all ASCII (no box-drawing) so the table copies/pastes cleanly.
+        let md = "| Name | Port |\n|------|------|\n| web | 443 |\n| database | 5432 |";
         let lines = to_lines(md);
         let texts: Vec<String> = lines.iter().map(text_of).collect();
-        assert!(texts.contains(&"A | B".to_string()), "{texts:?}");
-        assert!(texts.contains(&"1 | 2".to_string()), "{texts:?}");
-        // Header row is bold.
-        assert!(has(span_with(&lines, "A | B").style, Modifier::BOLD));
+
+        let bar = |s: &str| s.find('|');
+        let header = texts
+            .iter()
+            .find(|t| t.contains("Name"))
+            .expect("header row");
+        let col = bar(header).expect("header separator");
+        let web = texts.iter().find(|t| t.contains("web")).expect("web row");
+        let db = texts
+            .iter()
+            .find(|t| t.contains("database"))
+            .expect("db row");
+        assert_eq!(bar(web), Some(col), "web row misaligned: {texts:?}");
+        assert_eq!(bar(db), Some(col), "database row misaligned: {texts:?}");
+
+        let rule = texts
+            .iter()
+            .find(|t| t.starts_with("---"))
+            .expect("rule row");
+        assert_eq!(
+            rule.find('+'),
+            Some(col),
+            "rule '+' not under header '|': {rule}"
+        );
+
+        let header_line = lines.iter().find(|l| text_of(l).contains("Name")).unwrap();
+        assert!(
+            header_line
+                .spans
+                .iter()
+                .any(|s| has(s.style, Modifier::BOLD)),
+            "header row not bold"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.chars().any(|c| "│─┼┐┘┌└".contains(c))),
+            "box-drawing chars leaked into a table: {texts:?}"
+        );
     }
 
     #[test]
