@@ -119,6 +119,7 @@ async fn main() -> Result<()> {
                     prompted: cli.prompted,
                     remember: cli.remember,
                     channel: channel.clone(),
+                    tui: !cli.no_tui,
                 },
                 persist,
             )
@@ -154,6 +155,7 @@ async fn main() -> Result<()> {
                     prompted: cli.prompted,
                     remember: cli.remember,
                     channel: channel.clone(),
+                    tui: !cli.no_tui,
                 },
                 Some((store, id, persisted)),
             )
@@ -414,6 +416,7 @@ async fn run_agent(
         prompted,
         remember,
         channel,
+        tui,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
 
@@ -489,9 +492,28 @@ async fn run_agent(
         }
     }
 
-    let mut sink = TtySink::new(display, channel);
-    let outcome = agent.run(&mut messages, &mut sink).await?;
-    sink.finish();
+    // Default to the full-screen TUI for the agentic loop, but fall back to the
+    // plain streaming sink when stdout is not a terminal (pipes/redirects stay
+    // clean + capturable) or when redacting (4c's TUI is full-fidelity; the
+    // redacting CLI sink stays until 4d adds in-TUI masking — fail-closed).
+    let use_tui = tui && std::io::stdout().is_terminal() && !channel.is_on();
+    let outcome = if use_tui {
+        match berserker::tui::run(&agent, &mut messages).await? {
+            Some(o) => o,
+            None => {
+                eprintln!("[cancelled] exited the TUI before the run finished");
+                if let Some((_, id, _)) = &persist {
+                    eprintln!("[session] {id} saved — resume with: berserker resume {id}");
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        let mut sink = TtySink::new(display, channel);
+        let outcome = agent.run(&mut messages, &mut sink).await?;
+        sink.finish();
+        outcome
+    };
 
     if let Some((store, id, _)) = &persist {
         let status = match outcome.stop {
@@ -611,6 +633,8 @@ struct RunOpts {
     prompted: bool,
     remember: bool,
     channel: Arc<RedactionChannel>,
+    /// Use the full-screen TUI when possible (default; `--no-tui` turns it off).
+    tui: bool,
 }
 
 /// The current editable body: the raw `BERSERKER.md` contents if present and

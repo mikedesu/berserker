@@ -483,16 +483,28 @@ on today's CLI):** ✅ **DONE (uncommitted; 151 lib + 10 bin tests, `clippy -D` 
       assert lands in 4d.)
 
 **Slice 4c — ratatui/crossterm TUI shell (runnable: `berserker` renders the loop
-in a TUI, no redacted pane yet):**
-- [ ] crossterm raw-mode enter/leave with panic-safe teardown (terminal always
-      restored); an event loop over input + a channel of `EventSink` activity.
-- [ ] Layout: a streaming conversation pane + a tool-activity pane; scroll,
-      focus, resize, and a min-size guard. The glyph-first `Role` set (`src/style.rs`)
-      drives cell styling (operator is red/green colorblind — glyph primary).
-- [ ] Live streaming: the agent loop's events feed the panes in real time
-      (reuse the `EventSink` seam; the TUI is just another sink).
-- [ ] Tests: layout math / min-size guard; the activity→pane reducer; teardown
-      restores the terminal (no raw mode leak).
+in a TUI, no redacted pane yet):** ✅ **DONE (uncommitted; 166 lib + 10 bin tests,
+`clippy -D` + `fmt` clean).** `src/tui.rs`.
+- [x] crossterm raw-mode + alternate screen with panic-safe teardown: a
+      `TerminalGuard` (RAII `Drop`) **and** a panic hook both restore the terminal.
+      One async `tokio::select!` loop over {the agent future, `crossterm`
+      `EventStream`, the `mpsc` event channel} — no extra threads.
+- [x] `TuiSink` implements `EventSink`, forwarding each event to the loop over an
+      unbounded channel (the TUI is **just another sink**). Live streaming:
+      reasoning + answer accumulate in the conversation pane; tool calls/results +
+      blocked/compaction/trim notes in the activity pane; `[context]` in the footer.
+- [x] Layout: title bar (badge slot reserved for 4d) · conversation pane ·
+      tool-activity pane · footer; `Tab` toggles focus, `↑/↓`/`PgUp`/`PgDn`/`Home`/
+      `End` scroll (bottom-pinned, clamped via `line_count`), resize-aware,
+      min-size guard. Glyph-first `Role` drives cell styling (colorblind-safe).
+- [x] **Default** for `run`/`resume`; `--no-tui` opts out; auto-fallback to the
+      plain sink when stdout is not a TTY (pipes/redirects stay capturable) or when
+      `--redacted` (4c TUI is full-fidelity — redaction stays on the CLI sink until
+      4d). `q`/`Esc`/`Ctrl-C` quits (cancels a mid-run agent → `None`); on clean
+      exit the terminal is restored and the final answer echoes to stdout.
+- [x] Tests (pure logic): `apply` reducer (reasoning/answer blocks, activity,
+      context-latest); `key_action` mapping; `scroll_offset` bottom-pin + clamp;
+      min-size guard; quit/focus handling. (Raw-mode I/O is thin and operator-verified.)
 
 **Session logging — tee to files (operator-requested 2026-10-23).** Today
 `stdout` = the answer, `stderr` = activity (`[thinking]`, tool calls/results,

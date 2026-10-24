@@ -19,3 +19,4 @@ pub mod redact;
 pub mod session;
 pub mod style;
 pub mod tools;
+pub mod tui;

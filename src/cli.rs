@@ -59,6 +59,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub remember: bool,
 
+    /// Disable the full-screen TUI for `run`/`resume` and use plain streaming
+    /// output. (The TUI is also skipped automatically when stdout is not a
+    /// terminal, or when `--redacted` is set.)
+    #[arg(long = "no-tui", global = true)]
+    pub no_tui: bool,
+
     /// Redact streamed output (URLs, hosts, IPs, emails, tokens, program names)
     /// for safe livestreaming. Sticky one-way: cannot be turned off until exit.
     /// Forces buffered output; the model + session store keep full fidelity.
