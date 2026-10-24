@@ -572,20 +572,39 @@ with a `--no-markdown` opt-out (chosen over a runtime toggle); GFM tables render
 - Out of scope (unchanged): code syntax highlighting; markdown outside the answer
   pane (the plain CLI sink stays raw). A runtime toggle key is a possible follow-on.
 
-**Session logging — tee to files (operator-requested 2026-10-23).** Today
-`stdout` = the answer, `stderr` = activity (`[thinking]`, tool calls/results,
-`[context]`, usage); shell redirection *replaces* the display, so you can't both
-watch and keep a log. Add flags to **tee** each channel to a file while still
-displaying it — so a session is both live and logged. Likely `--log-out <FILE>`
-+ `--log-err <FILE>` (or a single `--log <DIR>` that writes `out`/`err`).
-**Default: append if the file exists, create if not** (never truncate). Useful on
-the CLI now and essential once the TUI owns the screen (the TUI can't be
-shell-redirected). **Redaction interaction (load-bearing):** a log file is a
-redaction **sink** — when `--redacted` is on, the tee writes the *redacted*
-(displayed) channel, fail-closed, so a redacted livestream leaves no
-full-fidelity artifact on disk. A separate, explicitly-opted-in full-fidelity
-operator log is a possible dual-channel extension (4b), not the default. Decide
-the slice home (here vs a small standalone logging slice) when we reach it.
+**Slice 4e — session logging tee.** ✅ **DONE (uncommitted; 203 lib + 10 bin
+tests, `clippy -D` + `fmt` clean).** Tee the live session to a plain-text
+transcript so the operator can both watch and keep a record — and so a TUI session
+(which can't be shell-redirected) is loggable at all. Flag shape chosen by operator
+(2026-10-24): a single **`--log <FILE>`** combined transcript (over the `--log-out`/
+`--log-err` split or `--log <DIR>` auto-naming).
+- [x] New `src/logging.rs`: `LogSink` implements `EventSink` — coalesces streaming
+      reasoning/answer deltas into blocks (a one-section `pending` buffer flushed on
+      section change / turn boundary) and **appends** a plain (no-ANSI) transcript.
+      Holds the `Arc<RedactionChannel>` and renders **every** string through it
+      before writing — **fail-closed**: the log is a redaction sink, never receives
+      raw text. `TeeSink` fans each `EventSink` call out to the display sink + the
+      log (agent::run already takes `&mut dyn EventSink`).
+- [x] `--log <FILE>` (global): open **append-not-truncate** (create if absent), with
+      a session header (RFC3339 stamp · model · redacted?). Open failure is fatal
+      (fail fast on an explicit request); mid-run write failure warns once then goes
+      quiet (never breaks a hunt). Flushed at each turn boundary + on drop.
+- [x] Wiring: the agentic **`run`/`resume`** path — non-TUI wraps `TtySink` + `LogSink`
+      in a `TeeSink`; the TUI mirrors each applied `UiEvent` into `App.log` (and logs
+      typed turns on submit, token totals + flush at each turn end). The current task
+      (last user turn) is logged up front. Operator free-text is masked **wholesale**
+      in the log when redacting (matching the input box / echo), never entity-only.
+- [x] Tests (5): block coalescing + event labels; redacted log masks entities +
+      user free-text (full fidelity when off); append-not-truncate (two headers);
+      `TeeSink` forwards to both sinks.
+- Out of scope (noted): `chat`/`repl` logging (they stream directly via
+      `stream_turn`, not the `EventSink`/agent loop — a small follow-on); the
+      `--log-out`/`--log-err` stdout/stderr split and `--log <DIR>` auto-naming; a
+      separate explicitly-opted-in full-fidelity operator log (dual-channel
+      extension). **Done when:** `berserker --log session.txt run "…"` (TUI or
+      `--no-tui`) both displays and writes a transcript; with `--redacted` the
+      transcript is fully masked. ✅ **MET** (offline unit tests; the live run is
+      operator-run).
 
 **Slice 4d — the live redacted surface + `⚠ REDACTED` badge (runnable: a task in
 `--redacted` renders a wholly-masked, capture-safe TUI).** ✅ **DONE (uncommitted;

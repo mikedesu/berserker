@@ -41,6 +41,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
 use crate::agent::{Agent, EventSink, RunOutcome, StopReason};
+use crate::logging::LogSink;
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
 use crate::session::Recorder;
@@ -225,6 +226,10 @@ pub struct App {
     /// The model id, used only to price `usage` (`pricing::estimate_usd`). Empty in
     /// `App::default`/tests (⇒ no cost shown); set by [`run`] from the config.
     model: String,
+    /// Optional session-log tee (`--log`). Every applied event is mirrored here
+    /// (redacted inside the sink); typed turns + per-turn token totals are logged
+    /// explicitly. `None` ⇒ no logging.
+    log: Option<LogSink>,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -251,6 +256,7 @@ impl Default for App {
             channel: Arc::new(RedactionChannel::disabled()),
             usage: Usage::default(),
             model: String::new(),
+            log: None,
         }
     }
 }
@@ -262,6 +268,28 @@ impl App {
 
     /// Fold one loop event into the state.
     pub fn apply(&mut self, ev: UiEvent) {
+        // Mirror the event into the session log first (it redacts internally), so
+        // the transcript records the same stream the panes show. Borrow ends before
+        // the pane updates below.
+        if let Some(l) = self.log.as_mut() {
+            match &ev {
+                UiEvent::Reasoning(t) => l.on_reasoning(t),
+                UiEvent::Content(t) => l.on_content(t),
+                UiEvent::ToolCall { name, args } => l.on_tool_call(name, args),
+                UiEvent::ToolResult { name, result, ok } => l.on_tool_result(name, result, *ok),
+                UiEvent::Blocked { name, reason } => l.on_blocked(name, reason),
+                UiEvent::Context {
+                    used,
+                    threshold,
+                    window,
+                } => l.on_context(*used, *threshold, *window),
+                UiEvent::Compaction {
+                    folded,
+                    summary_tokens,
+                } => l.on_compaction(*folded, *summary_tokens),
+                UiEvent::Trim { dropped } => l.on_trim(*dropped),
+            }
+        }
         match ev {
             UiEvent::Reasoning(t) => self.append_conv(ConvKind::Thinking, &t),
             UiEvent::Content(t) => self.append_conv(ConvKind::Answer, &t),
@@ -338,6 +366,27 @@ impl App {
                 u.prompt_tokens, u.completion_tokens, u.total_tokens
             ),
         ));
+    }
+
+    /// Log an operator turn to the session transcript (wholesale-masked in the sink
+    /// when redacting), if logging.
+    fn log_user_turn(&mut self, text: &str) {
+        if let Some(l) = self.log.as_mut() {
+            l.log_user(text);
+        }
+    }
+
+    /// End-of-turn log flush: record the turn's token totals (when the turn
+    /// produced usage), then flush the pending block + writer so a crash keeps the
+    /// transcript up to here.
+    fn log_turn_end(&mut self, usage: Option<&Usage>) {
+        let model = self.model.clone();
+        if let Some(l) = self.log.as_mut() {
+            if let Some(u) = usage {
+                l.log_tokens(u, &model);
+            }
+            l.flush_turn();
+        }
     }
 
     fn input_empty(&self) -> bool {
@@ -877,6 +926,7 @@ pub async fn run<P: Provider>(
     markdown: bool,
     channel: Arc<RedactionChannel>,
     model: String,
+    log: Option<LogSink>,
 ) -> Result<TurnsSummary> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -884,6 +934,7 @@ pub async fn run<P: Provider>(
     app.markdown = markdown;
     app.channel = channel;
     app.model = model;
+    app.log = log;
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()
@@ -916,6 +967,7 @@ pub async fn run<P: Provider>(
                     if o.stop == StopReason::MaxSteps {
                         app.note(Role::Error, "turn hit the tool-step budget");
                     }
+                    app.log_turn_end(Some(&o.usage));
                 }
                 TurnEnd::Cancelled => {
                     app.note(Role::Blocked, "turn cancelled by operator");
@@ -925,8 +977,12 @@ pub async fn run<P: Provider>(
                         r.on_message(&m);
                     }
                     messages.push(m);
+                    app.log_turn_end(None);
                 }
-                TurnEnd::Failed => { /* error already surfaced in the activity pane */ }
+                TurnEnd::Failed => {
+                    // Error already surfaced in the activity pane; flush the log.
+                    app.log_turn_end(None);
+                }
             }
             app.mode = Mode::Idle;
             guard.draw(&app)?;
@@ -950,6 +1006,7 @@ pub async fn run<P: Provider>(
                                 // Mask this prompt wherever the model quotes it back
                                 // in later agent output, not just in the echo above.
                                 app.channel.note_operator_input(&text);
+                                app.log_user_turn(&text);
                                 let m = Message::user(text);
                                 if let Some(r) = &recorder {
                                     r.on_message(&m);

@@ -26,6 +26,7 @@ use tracing_subscriber::EnvFilter;
 use berserker::agent::{Agent, EventSink, StopReason, ToolProtocol};
 use berserker::authorize::{Approver, EngagementPolicy};
 use berserker::config::{self, Config, Overrides};
+use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
 use berserker::pricing;
 use berserker::provider::{
@@ -122,6 +123,7 @@ async fn main() -> Result<()> {
                     channel: channel.clone(),
                     tui: !cli.no_tui,
                     markdown: !cli.no_markdown,
+                    log_path: cli.log.clone(),
                 },
                 persist,
             )
@@ -159,6 +161,7 @@ async fn main() -> Result<()> {
                     channel: channel.clone(),
                     tui: !cli.no_tui,
                     markdown: !cli.no_markdown,
+                    log_path: cli.log.clone(),
                 },
                 Some((store, id, persisted)),
             )
@@ -422,8 +425,25 @@ async fn run_agent(
         channel,
         tui,
         markdown,
+        log_path,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
+
+    // Session log (`--log`): a redacted plain-text transcript teed alongside the
+    // live display. Opened fail-fast (an explicit --log that can't be created is a
+    // hard error, before any model call); the current task (last user turn) is
+    // logged up front, matching what the display shows as the seed.
+    let mut log = match &log_path {
+        Some(p) => Some(LogSink::open(p, channel.clone(), &cfg.model)?),
+        None => None,
+    };
+    if let Some(l) = log.as_mut()
+        && let Some(last) = messages.last()
+        && last.role == "user"
+        && let Some(c) = last.content.as_deref()
+    {
+        l.log_user(c);
+    }
 
     // Redacted mode: register the operator's own input turns (the seed task + any
     // resumed user history) with the channel, so a prompt the model quotes back in
@@ -534,6 +554,7 @@ async fn run_agent(
             markdown,
             channel.clone(),
             cfg.model.clone(),
+            log,
         )
         .await?;
         if let Some((store, id, _)) = &persist {
@@ -556,8 +577,23 @@ async fn run_agent(
     }
 
     let mut sink = TtySink::new(display, channel);
-    let outcome = agent.run(&mut messages, &mut sink).await?;
+    // Tee the loop through the log when one is open (so the plain CLI sink and the
+    // transcript get the same events); otherwise drive the display sink directly.
+    let outcome = match log.as_mut() {
+        Some(l) => {
+            let mut tee = TeeSink {
+                display: &mut sink,
+                log: l,
+            };
+            agent.run(&mut messages, &mut tee).await?
+        }
+        None => agent.run(&mut messages, &mut sink).await?,
+    };
     sink.finish();
+    if let Some(l) = log.as_mut() {
+        l.log_tokens(&outcome.usage, &cfg.model);
+        l.flush_turn();
+    }
 
     if let Some((store, id, _)) = &persist {
         let status = match outcome.stop {
@@ -681,6 +717,8 @@ struct RunOpts {
     tui: bool,
     /// Render TUI answers as formatted markdown (default; `--no-markdown` off).
     markdown: bool,
+    /// Tee the session to a plain-text transcript file (`--log <FILE>`).
+    log_path: Option<PathBuf>,
 }
 
 /// The current editable body: the raw `BERSERKER.md` contents if present and

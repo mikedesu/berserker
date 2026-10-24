@@ -87,6 +87,14 @@ pub struct Cli {
     #[arg(long = "redact-words", global = true, value_name = "FILE")]
     pub redact_words: Option<PathBuf>,
 
+    /// Tee the session to a plain-text transcript file (append, never truncate)
+    /// while still displaying it. Essential for the TUI, which can't be
+    /// shell-redirected. Under `--redacted` the log records the *displayed*
+    /// (redacted) text — fail-closed, so a redacted livestream leaves no
+    /// full-fidelity artifact on disk.
+    #[arg(long = "log", global = true, value_name = "FILE")]
+    pub log: Option<PathBuf>,
+
     /// Override the model's context window in tokens (0 = unknown; disables auto-compaction).
     #[arg(long = "context-window", global = true)]
     pub context_window: Option<u64>,
