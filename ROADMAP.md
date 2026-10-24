@@ -506,6 +506,32 @@ in a TUI, no redacted pane yet):** ✅ **DONE (uncommitted; 166 lib + 10 bin tes
       context-latest); `key_action` mapping; `scroll_offset` bottom-pin + clamp;
       min-size guard; quit/focus handling. (Raw-mode I/O is thin and operator-verified.)
 
+**Slice 4c-ii — interactive multi-turn input (operator-requested 2026-10-24):**
+✅ **DONE (uncommitted; 167 lib + 10 bin tests, `clippy -D` + `fmt` clean).** The
+TUI was one-shot; now it is a real conversation.
+- [x] `tui-textarea` multi-line editor in a new input pane (`title · conversation
+      · activity · input · footer`); placeholder + plain cursor-line styling.
+- [x] Multi-turn driver: `run` runs the initial task, then cycles **Idle ⇄
+      Running** — on submit push `Message::user`, run one turn (`run_turn`, future
+      scoped per turn), return to Idle; `messages` accumulates; usage sums across
+      turns (`TurnsSummary`). The user's turns show in the conversation pane.
+- [x] Key model rewrite (`classify(key, mode, input_empty)`, pure+tested): **`q`
+      no longer quits** — it types. Quit = `Ctrl-C` (idle) / `Esc` on empty input;
+      during a turn `Ctrl-C`/`Esc` **cancel** it (and append a synthetic
+      `[interrupted]` assistant msg so roles stay alternating). `Enter` sends,
+      `Alt+Enter` = newline, `PgUp`/`PgDn` scroll, `Tab` switches pane.
+- [x] Session persistence per turn: the recorder is now `Arc<dyn Recorder>`
+      (shared), so each typed follow-up (and the synthetic interrupt) is recorded
+      at the loop's sequence — `--session` + `resume` keep working across turns.
+- [x] Tests: user/thinking/answer blocks; `classify` across mode×empty (type-vs-
+      quit, Enter send, Esc clear/quit, Ctrl-C quit/cancel, Alt+Enter newline);
+      editor edit+take; usage accumulation; scroll + min-size.
+
+> **Follow-ons (not this slice):** input **history** (↑/↓ recall), a Running
+> spinner, and markdown rendering of answers (its own slice — deferred here since
+> Phase 3). A provider error mid-conversation surfaces in the activity pane and
+> leaves the turn unanswered (no synthetic msg) — acceptable; revisit if needed.
+
 **Session logging — tee to files (operator-requested 2026-10-23).** Today
 `stdout` = the answer, `stderr` = activity (`[thinking]`, tool calls/results,
 `[context]`, usage); shell redirection *replaces* the display, so you can't both

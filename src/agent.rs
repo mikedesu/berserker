@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use futures_util::StreamExt;
 
@@ -216,7 +217,7 @@ pub struct Agent<P: Provider> {
     output_limits: OutputLimits,
     system: SystemPrompt,
     protocol: ToolProtocol,
-    recorder: Box<dyn Recorder>,
+    recorder: Arc<dyn Recorder>,
     budget: Budget,
     /// Verbatim tail kept beside a compaction digest (tokens).
     keep: u64,
@@ -246,7 +247,7 @@ impl<P: Provider> Agent<P> {
             system: SystemPrompt::default(),
             protocol: ToolProtocol::Native,
             // Safe default: persist nothing until a real recorder is wired in.
-            recorder: Box::new(NullRecorder),
+            recorder: Arc::new(NullRecorder),
             // Unknown window by default ⇒ no budgeting/compaction until configured.
             budget: Budget::new(0),
             keep: DEFAULT_KEEP_TOKENS,
@@ -306,7 +307,9 @@ impl<P: Provider> Agent<P> {
     }
 
     /// Persist the run through `recorder` (session save + per-step checkpoint).
-    pub fn with_recorder(mut self, recorder: Box<dyn Recorder>) -> Self {
+    /// An `Arc` so a multi-turn driver (the TUI) can keep a handle to record
+    /// typed user turns at the same sequence the loop uses.
+    pub fn with_recorder(mut self, recorder: Arc<dyn Recorder>) -> Self {
         self.recorder = recorder;
         self
     }
@@ -1203,7 +1206,7 @@ mod tests {
             ],
         ]);
         let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_recorder(
-            Box::new(CountingRecorder {
+            Arc::new(CountingRecorder {
                 messages: messages_n.clone(),
                 checkpoints: checkpoints_n.clone(),
                 last_step: last_step.clone(),
@@ -1384,7 +1387,7 @@ mod tests {
         )
         .with_compact_at(50)
         .with_keep(5)
-        .with_recorder(Box::new(DigestRec {
+        .with_recorder(Arc::new(DigestRec {
             digests: digests.clone(),
         }));
         let mut messages = vec![

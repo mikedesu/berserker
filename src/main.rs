@@ -32,7 +32,7 @@ use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
-use berserker::session::{SessionStatus, SqliteRecorder, Store};
+use berserker::session::{Recorder, SessionStatus, SqliteRecorder, Store};
 use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
@@ -464,7 +464,10 @@ async fn run_agent(
     agent = agent.with_system(berserker::prompt::SystemPrompt::new(body).with_memory(mem));
 
     // Persist the seed transcript (anything not already stored) and attach the
-    // recorder, so every message the loop appends lands in the session DB.
+    // recorder, so every message the loop appends lands in the session DB. The
+    // recorder is an `Arc` so the TUI can keep a handle to record typed follow-up
+    // turns at the same sequence the loop uses.
+    let mut turn_recorder: Option<Arc<dyn Recorder>> = None;
     if let Some((store, id, persisted)) = &persist {
         for (i, m) in messages.iter().enumerate().skip(*persisted) {
             store
@@ -474,8 +477,13 @@ async fn run_agent(
         store
             .set_status(id, SessionStatus::Running)
             .context("marking session running")?;
-        let recorder = SqliteRecorder::new(store.clone(), id.clone(), messages.len() as i64);
-        agent = agent.with_recorder(Box::new(recorder));
+        let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+            store.clone(),
+            id.clone(),
+            messages.len() as i64,
+        ));
+        agent = agent.with_recorder(recorder.clone());
+        turn_recorder = Some(recorder);
         // Capture the prompt body in effect for this run into version history
         // (dedups; non-fatal), so versions correlate with the sessions that used
         // them. Read commands never auto-snapshot, so `prompt diff` still shows
@@ -497,23 +505,32 @@ async fn run_agent(
     // clean + capturable) or when redacting (4c's TUI is full-fidelity; the
     // redacting CLI sink stays until 4d adds in-TUI masking — fail-closed).
     let use_tui = tui && std::io::stdout().is_terminal() && !channel.is_on();
-    let outcome = if use_tui {
-        match berserker::tui::run(&agent, &mut messages).await? {
-            Some(o) => o,
-            None => {
-                eprintln!("[cancelled] exited the TUI before the run finished");
-                if let Some((_, id, _)) = &persist {
-                    eprintln!("[session] {id} saved — resume with: berserker resume {id}");
-                }
-                return Ok(());
+    if use_tui {
+        // The TUI is multi-turn: it runs the initial task, then takes typed
+        // follow-ups until the operator quits. It returns a summary across turns.
+        let summary = berserker::tui::run(&agent, &mut messages, turn_recorder).await?;
+        if let Some((store, id, _)) = &persist {
+            if let Some(stop) = summary.last_stop {
+                let status = match stop {
+                    StopReason::Done => SessionStatus::Done,
+                    StopReason::MaxSteps => SessionStatus::MaxSteps,
+                };
+                store
+                    .set_status(id, status)
+                    .context("finalizing session status")?;
             }
+            eprintln!("[session] {id} saved — resume with: berserker resume {id}");
         }
-    } else {
-        let mut sink = TtySink::new(display, channel);
-        let outcome = agent.run(&mut messages, &mut sink).await?;
-        sink.finish();
-        outcome
-    };
+        if summary.last_stop == Some(StopReason::MaxSteps) {
+            eprintln!("[stopped] a turn reached the tool-step budget");
+        }
+        report_usage(cfg, Some(summary.usage));
+        return Ok(());
+    }
+
+    let mut sink = TtySink::new(display, channel);
+    let outcome = agent.run(&mut messages, &mut sink).await?;
+    sink.finish();
 
     if let Some((store, id, _)) = &persist {
         let status = match outcome.stop {
