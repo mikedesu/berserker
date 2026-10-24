@@ -87,6 +87,7 @@ async fn main() -> Result<()> {
         Commands::Chat { prompt } => {
             tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat");
             let provider = build_provider(&cfg)?;
+            channel.note_operator_input(&prompt);
             let outcome =
                 stream_turn(&provider, &[Message::user(prompt)], stream, &channel).await?;
             report_usage(&cfg, outcome.usage);
@@ -389,6 +390,7 @@ async fn run_repl(
         }
 
         history.push(Message::user(input.to_string()));
+        channel.note_operator_input(input);
         let outcome = stream_turn(provider, &history, stream, channel).await?;
         if !outcome.cancelled && !outcome.content.is_empty() {
             history.push(Message::assistant(outcome.content.clone()));
@@ -422,6 +424,19 @@ async fn run_agent(
         markdown,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
+
+    // Redacted mode: register the operator's own input turns (the seed task + any
+    // resumed user history) with the channel, so a prompt the model quotes back in
+    // its reasoning/answer is masked in agent output too — not just in the echo of
+    // the operator's own turn. A no-op when redaction is off. The TUI registers
+    // typed follow-ups per turn on this same (shared) channel.
+    for m in &messages {
+        if m.role == "user"
+            && let Some(c) = m.content.as_deref()
+        {
+            channel.note_operator_input(c);
+        }
+    }
 
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ShellTool));
@@ -505,13 +520,21 @@ async fn run_agent(
 
     // Default to the full-screen TUI for the agentic loop, but fall back to the
     // plain streaming sink when stdout is not a terminal (pipes/redirects stay
-    // clean + capturable) or when redacting (4c's TUI is full-fidelity; the
-    // redacting CLI sink stays until 4d adds in-TUI masking — fail-closed).
-    let use_tui = tui && std::io::stdout().is_terminal() && !channel.is_on();
+    // clean + capturable). Redacted mode now uses the TUI too (Slice 4d): the
+    // whole surface masks via the shared `channel`, so there is no full-fidelity
+    // frame to leak — the `--no-tui`/non-TTY path keeps the redacting CLI sink.
+    let use_tui = tui && std::io::stdout().is_terminal();
     if use_tui {
         // The TUI is multi-turn: it runs the initial task, then takes typed
         // follow-ups until the operator quits. It returns a summary across turns.
-        let summary = berserker::tui::run(&agent, &mut messages, turn_recorder, markdown).await?;
+        let summary = berserker::tui::run(
+            &agent,
+            &mut messages,
+            turn_recorder,
+            markdown,
+            channel.clone(),
+        )
+        .await?;
         if let Some((store, id, _)) = &persist {
             if let Some(stop) = summary.last_stop {
                 let status = match stop {

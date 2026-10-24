@@ -33,11 +33,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use regex::{Captures, Regex};
 
 /// One-per-char mask. Equal length preserves column widths (mask-before-truncate).
-pub const REDACT_GLYPH: &str = "*";
+/// `x`, not `*`: asterisk runs read as markdown emphasis to a human and get mangled
+/// if redacted output is ever rendered as markdown (a redacted sink may be copied /
+/// logged); `x` is unambiguous. Phase 6 makes this theme-configurable
+/// (`redacted_glyph`). Must stay a single character (callers assume one glyph/char).
+pub const REDACT_GLYPH: &str = "x";
 
 const MIN_SEED_TOKEN: usize = 3; // shortest program sub-token used as a redaction seed
 const MIN_WORD_LEN: usize = 2; // shortest custom word accepted (avoids masking everything)
 const SCOPE_SEED_MIN_LABEL: usize = 4; // shortest scope label auto-seeded (skips api/com/www/dev)
+const OPERATOR_MIN_PHRASE: usize = 6; // shortest operator-input line masked as a verbatim phrase
 
 const SECRET_MIN_LEN: usize = 20; // shortest run considered a possible secret
 const SECRET_MIN_ENTROPY: f64 = 3.0; // bits/char; english prose ~2.5–3, random base64/hex higher
@@ -114,6 +119,8 @@ enum Kind {
     Host,
     Secret,
     Program,
+    /// A verbatim run of the operator's own submitted input (see [`OperatorTerms`]).
+    Operator,
 }
 
 impl Kind {
@@ -129,6 +136,7 @@ impl Kind {
             Kind::Host => "HOST",
             Kind::Secret => "SECRET",
             Kind::Program => "NAME",
+            Kind::Operator => "INPUT",
         }
     }
 }
@@ -157,7 +165,7 @@ trait Replace {
     fn replace(&mut self, kind: Kind, matched: &str) -> String;
 }
 
-/// Equal-length `*` masking — stateless, layout-preserving.
+/// Equal-length [`REDACT_GLYPH`] masking — stateless, layout-preserving.
 struct MaskReplace;
 impl Replace for MaskReplace {
     fn replace(&mut self, _kind: Kind, matched: &str) -> String {
@@ -244,13 +252,31 @@ fn looks_secret(tok: &str) -> bool {
     mixed && shannon_entropy(tok) >= SECRET_MIN_ENTROPY
 }
 
+/// Verbatim phrases from the operator's own submitted input, accumulated at
+/// runtime (see [`Redactor::add_operator_input`]). The entity detectors catch the
+/// *structural* sensitive tokens (hosts/IPs/keys) and scope program names in agent
+/// output, but a reasoning model routinely **quotes the operator's prompt back** in
+/// its `[thinking]`/answer — and ordinary prose the operator typed is not an
+/// entity, so it would leak. Masking each submitted line as a case-insensitive
+/// substring pattern closes that: a quoted prompt (verbatim, or embedded in a
+/// larger sentence) is masked, while the model's genuine paraphrase stays readable
+/// (entities within it still masked). For specific terms the operator wants masked
+/// regardless of phrasing, `--redact-words` is the precise tool. Behind a mutex so
+/// the shared channel can extend it per turn.
+#[derive(Default)]
+struct OperatorTerms {
+    phrases: Vec<String>,
+    regex: Option<Regex>,
+}
+
 /// Compiled matchers for redacted mode. The simple whole-match detectors
 /// (`passes`: URL, email, JWT, key, IPv4) carry their [`Kind`]; `ipv6` and `host`
 /// get validated closures (neighbor/identifier rejection, code-file sparing);
 /// `secret` is entropy-gated; `seeds` is the program-name alternation (absent
 /// until a program is in scope); `extra` is the operator word-list mangle
-/// alternation (absent unless a list was supplied). Applied in order, each handing
-/// matches to a [`Replace`] policy.
+/// alternation (absent unless a list was supplied); `operator` is the per-run set
+/// of the operator's own input lines (absent until input arrives). Applied in
+/// order, each handing matches to a [`Replace`] policy.
 pub struct Redactor {
     passes: Vec<(Kind, Regex)>,
     ipv6: Regex,
@@ -258,6 +284,7 @@ pub struct Redactor {
     secret: Regex,
     seeds: Option<Regex>,
     extra: Option<Regex>,
+    operator: Mutex<OperatorTerms>,
 }
 
 impl Redactor {
@@ -267,9 +294,42 @@ impl Redactor {
         self.apply(s, &mut MaskReplace)
     }
 
+    /// Register the operator's own submitted input so each of its lines is masked
+    /// wherever it recurs in agent output (a reasoning model quoting the prompt
+    /// back — see [`OperatorTerms`]). Lines shorter than [`OPERATOR_MIN_PHRASE`] are
+    /// ignored (too short to be a safe substring). Idempotent per line; rebuilds the
+    /// phrase regex only when a new line is added.
+    pub fn add_operator_input(&self, text: &str) {
+        let mut ot = self.operator.lock().expect("operator terms mutex poisoned");
+        let mut changed = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.chars().count() < OPERATOR_MIN_PHRASE {
+                continue;
+            }
+            if !ot.phrases.iter().any(|p| p == line) {
+                ot.phrases.push(line.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            ot.regex = build_operator_regex(&ot.phrases);
+        }
+    }
+
     /// Walk the detector passes in order, rewriting each match through `rep`.
     fn apply(&self, s: &str, rep: &mut dyn Replace) -> String {
         let mut out = s.to_string();
+        // Operator-input phrases first: mask a quoted prompt as one block *before*
+        // the entity passes break it up. If a host inside a quote were masked first,
+        // the surrounding prose the operator typed would stay exposed.
+        if let Ok(ot) = self.operator.lock()
+            && let Some(re) = &ot.regex
+        {
+            out = re
+                .replace_all(&out, |c: &Captures| rep.replace(Kind::Operator, &c[0]))
+                .into_owned();
+        }
         for (kind, re) in &self.passes {
             let kind = *kind;
             out = re
@@ -364,6 +424,33 @@ fn build_seed_regex(seeds: &BTreeSet<String>) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
+/// Case-insensitive alternation of the operator's input lines as **literal
+/// substrings** (each escaped; longest-first so a longer quote wins over a shorter
+/// one it contains). `None` when empty. Substring (not word-bounded) so a prompt
+/// quoted inside a larger model sentence still matches; the [`OPERATOR_MIN_PHRASE`]
+/// floor in [`Redactor::add_operator_input`] keeps a too-short line from matching
+/// fragments of unrelated words.
+fn build_operator_regex(phrases: &[String]) -> Option<Regex> {
+    if phrases.is_empty() {
+        return None;
+    }
+    let mut ps: Vec<&String> = phrases.iter().collect();
+    ps.sort_by(|a, b| {
+        b.chars()
+            .count()
+            .cmp(&a.chars().count())
+            .then_with(|| a.cmp(b))
+    });
+    let pattern = format!(
+        "(?i)({})",
+        ps.iter()
+            .map(|p| regex::escape(p))
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    Regex::new(&pattern).ok()
+}
+
 /// Leet / homoglyph expansions for a lowercase letter (the letter itself is added
 /// by the caller; case is handled by the `(?i)` flag on the whole pattern).
 fn leet_extra(c: char) -> &'static str {
@@ -446,6 +533,7 @@ pub fn build(seeds: &BTreeSet<String>, extra_words: &[String]) -> Redactor {
         secret: Regex::new(SECRET_PATTERN).expect("static secret pattern is valid"),
         seeds: build_seed_regex(seeds),
         extra: build_extra_regex(extra_words),
+        operator: Mutex::new(OperatorTerms::default()),
     }
 }
 
@@ -504,7 +592,7 @@ pub fn parse_wordlist(contents: &str) -> Vec<String> {
 /// How a redacted span is rewritten. Operator-selectable (`--redact-style`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RedactStyle {
-    /// Equal-length `*` runs. Conservative, layout-preserving. The default.
+    /// Equal-length [`REDACT_GLYPH`] runs. Conservative, layout-preserving. The default.
     #[default]
     Mask,
     /// Entity-consistent labels (`HOST-1`, `IP-2`) so the stream stays followable.
@@ -572,12 +660,26 @@ impl RedactionChannel {
             pseudonyms: Mutex::new(Pseudonymizer::default()),
         }
     }
+
+    /// A channel that never redacts: off, with a trivial (scope-less) detector.
+    /// For `App::default`, tests, and any display sink constructed before the real
+    /// channel is wired — [`render`](Self::render) is then a pure pass-through.
+    pub fn disabled() -> Self {
+        Self::new(build(&BTreeSet::new(), &[]), RedactStyle::Mask, false)
+    }
     pub fn is_on(&self) -> bool {
         self.state.is_on()
     }
     /// Activate redaction (sticky — never turns back off).
     pub fn activate(&self) {
         self.state.activate();
+    }
+    /// Register the operator's own submitted input, so a prompt the model quotes
+    /// back is masked in agent output (`[thinking]`/answer/activity) too, not just
+    /// in the operator's own turn echo (see [`OperatorTerms`]). Safe to call when
+    /// redaction is off (it only affects rendering, which is a pass-through then).
+    pub fn note_operator_input(&self, text: &str) {
+        self.redactor.add_operator_input(text);
     }
     /// Render `s` for the presentation channel: redact when on, pass through when
     /// off. Callers route **every** displayed/exported string through this and
@@ -777,10 +879,13 @@ mod tests {
     #[test]
     fn seed_masks_full_name_and_subtokens_case_insensitively() {
         let r = redactor_for(&["acme-corp"]);
-        assert_eq!(r.mask("acme-corp"), "*********");
-        assert_eq!(r.mask("ACME-Corp"), "*********");
+        assert_eq!(r.mask("acme-corp"), REDACT_GLYPH.repeat(9));
+        assert_eq!(r.mask("ACME-Corp"), REDACT_GLYPH.repeat(9));
         // embedded in a username (not a hostname): only the seed token masks
-        assert_eq!(r.mask("claude-acme-003"), "claude-****-003");
+        assert_eq!(
+            r.mask("claude-acme-003"),
+            format!("claude-{}-003", REDACT_GLYPH.repeat(4))
+        );
         assert_eq!(r.mask("hello world"), "hello world");
     }
 
@@ -804,8 +909,14 @@ mod tests {
             &[],
         );
         // bare program names in prose are masked
-        assert_eq!(r.mask("the acme login"), "the **** login");
-        assert_eq!(r.mask("example portal"), "******* portal");
+        assert_eq!(
+            r.mask("the acme login"),
+            format!("the {} login", REDACT_GLYPH.repeat(4))
+        );
+        assert_eq!(
+            r.mask("example portal"),
+            format!("{} portal", REDACT_GLYPH.repeat(7))
+        );
         // generic/TLD labels are not seeded (would mangle prose)
         assert_eq!(r.mask("the api is slow"), "the api is slow");
         assert_eq!(r.mask("dotcom era"), "dotcom era"); // 'com' not seeded
@@ -889,7 +1000,10 @@ mod tests {
     fn mask_opt_passthrough_when_off() {
         let r = redactor_for(&[]);
         assert_eq!(mask_opt(None, "https://acme.com"), "https://acme.com");
-        assert_eq!(mask_opt(Some(&r), "https://acme.com"), "****************");
+        assert_eq!(
+            mask_opt(Some(&r), "https://acme.com"),
+            REDACT_GLYPH.repeat(16)
+        );
     }
 
     #[test]
@@ -922,7 +1036,7 @@ mod tests {
         assert_eq!(off.render("https://acme.com"), "https://acme.com");
         // Full-fidelity (off) vs redacted (on) is the dual channel.
         let on = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, true);
-        assert_eq!(on.render("https://acme.com"), "****************");
+        assert_eq!(on.render("https://acme.com"), REDACT_GLYPH.repeat(16));
     }
 
     #[test]
@@ -930,7 +1044,7 @@ mod tests {
         let c = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, false);
         assert_eq!(c.render("acme.com"), "acme.com");
         c.activate();
-        assert_eq!(c.render("acme.com"), "********");
+        assert_eq!(c.render("acme.com"), REDACT_GLYPH.repeat(8));
         // No way back: still redacting.
         assert!(c.is_on());
     }
@@ -976,5 +1090,65 @@ mod tests {
             out.contains("EMAIL-1") && out.contains("URL-1"),
             "labels missing: {out}"
         );
+    }
+
+    // -- operator-input phrases (prompt quoted back in agent output) --------
+
+    #[test]
+    fn operator_input_is_masked_when_quoted_in_agent_output() {
+        let c = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, true);
+        // A model restating the operator's prose (no structural entity) leaks it...
+        let quote = "The user wants me to enumerate the staging dashboard thoroughly.";
+        assert!(c.render(quote).contains("enumerate the staging dashboard"));
+        // ...until the operator's input is registered; then the quoted phrase masks
+        // wherever it appears (here embedded in a larger model sentence).
+        c.note_operator_input("enumerate the staging dashboard thoroughly");
+        let out = c.render(quote);
+        assert!(
+            !out.contains("enumerate the staging dashboard"),
+            "operator prompt leaked in agent output: {out}"
+        );
+        // Equal-length; prose outside the quote survives.
+        assert_eq!(out.chars().count(), quote.chars().count());
+        assert!(out.starts_with("The user wants me to "));
+    }
+
+    #[test]
+    fn operator_input_masked_before_entities_so_whole_quote_masks() {
+        // A quote containing a scope entity masks as ONE block, not just the entity
+        // — the operator pass runs before the entity passes.
+        let c = RedactionChannel::new(
+            build_for(&["*.acme.com".to_string()], &[]),
+            RedactStyle::Mask,
+            true,
+        );
+        c.note_operator_input("test the acme login flow");
+        let out = c.render("Plan: test the acme login flow next.");
+        assert!(
+            !out.contains("test the") && !out.contains("login") && !out.contains("acme"),
+            "quote not fully masked: {out}"
+        );
+        assert!(out.starts_with("Plan: ") && out.ends_with(" next."));
+    }
+
+    #[test]
+    fn operator_input_short_lines_are_not_seeded() {
+        // A too-short line must not become a substring mask (would hit "ok" inside
+        // "booking"); the OPERATOR_MIN_PHRASE floor prevents fragment matches.
+        let c = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Mask, true);
+        c.note_operator_input("ok");
+        assert_eq!(c.render("booking okay today"), "booking okay today");
+    }
+
+    #[test]
+    fn operator_input_pseudonym_is_consistent() {
+        let c = RedactionChannel::new(build_for(&[], &[]), RedactStyle::Pseudonym, true);
+        c.note_operator_input("probe the internal metrics endpoint");
+        let out = c.render("Reasoning: probe the internal metrics endpoint, then report.");
+        assert!(
+            !out.contains("probe the internal metrics endpoint"),
+            "operator prompt leaked: {out}"
+        );
+        assert!(out.contains("INPUT-1"), "operator label missing: {out}");
     }
 }

@@ -588,18 +588,113 @@ operator log is a possible dual-channel extension (4b), not the default. Decide
 the slice home (here vs a small standalone logging slice) when we reach it.
 
 **Slice 4d — the live redacted surface + `⚠ REDACTED` badge (runnable: a task in
-`--redacted` renders a wholly-masked, capture-safe TUI):**
-- [ ] In `--redacted`, the **entire** TUI render routes through the 4b chokepoint
-      before any cell is drawn; an always-visible `⚠ REDACTED` badge in the title
-      bar (themeable `redacted_glyph` seam for Phase 6).
-- [ ] No unredacted first frame (mask before the first draw); the badge cannot be
-      hidden while redacted.
-- [ ] Tests: every rendered cell in redacted mode is masked (golden-frame assert);
-      the badge is present from frame 0; sticky holds inside the TUI event loop.
+`--redacted` renders a wholly-masked, capture-safe TUI).** ✅ **DONE (uncommitted;
+189 lib + 10 bin tests, `clippy -D` + `fmt` clean).** Lifted 4c's "`--redacted` ⇒
+plain CLI sink" fallback so the TUI itself masks. **Grounding:** `main.rs` previously
+disabled the TUI when redacted
+(`use_tui = tui && is_terminal() && !channel.is_on()`); the `RedactionChannel`
+(4b) is the single chokepoint (`render(&self,&str)->String`, `is_on()`,
+`activate()`, already sticky one-way). **Fail-closed rule that shapes the whole
+slice:** redaction must run on the **full logical line, never per span** — markdown
+and activity split text into many small spans, and a host split across styled spans
+would slip a per-span pass. So redacted mode **bypasses markdown + sub-line
+styling** and masks whole lines (redaction forcing the simple path, exactly as 4a
+forced buffered output).
+
+Wiring:
+- [x] `App` gained `channel: Arc<RedactionChannel>`; `tui::run(.., channel)` sets it.
+      Added `RedactionChannel::disabled()` (off, trivial redactor) for `App::default`
+      / tests so existing `App::new()` call sites compile unchanged.
+- [x] `main.rs`: `use_tui = tui && is_terminal()` (dropped the redacted exclusion);
+      passes `channel.clone()` into `tui::run`. The plain redacting CLI sink stays for
+      `--no-tui` / non-TTY.
+
+Redacted render path (whole-TUI, one chokepoint):
+- [x] When `channel.is_on()`, every agent-sourced string passes through
+      `channel.render()` on the **full line**: conversation pane bypasses markdown →
+      plain lines (label + `text.lines()`), each whole line redacted → one span/line
+      (role color kept, sub-line styling dropped); activity pane redacts each line
+      body (glyph + role style kept); error text redacted (composed then masked);
+      footer context line is token counts/window only (no target data) → left
+      unmasked, as 4a left `[context]`; title bar is static → gains the badge. The
+      post-exit stdout echo of the last answer is also routed through `channel`.
+- [x] **Operator free-text masked wholesale** (operator decision — see below): both
+      the input box **and the submitted turn's conversation echo** are masked **every
+      char** via `mask_fully` (not the entity detector), because a novel/unseeded
+      target is likeliest to appear in what the operator types — and routing the echo
+      through the entity detector let typed prose through in plaintext on Enter
+      (found in testing 2026-10-24, fixed). Agent-sourced blocks (thinking/answer)
+      still use the entity detector so they stay readable. The empty-input
+      placeholder still shows (static chrome). **Intended
+      workflow (operator, 2026-10-24):** compose input in an external editor, then
+      **paste** it in — you see mask glyphs (confirming no leak) and press Enter to
+      send. This needed **bracketed paste**: `TerminalGuard` now pushes
+      `EnableBracketedPaste` (popped on teardown/panic) and the idle loop handles
+      `Event::Paste` via `TextArea::insert_str`, so a multi-line paste keeps its
+      newlines and never submits early on the first one. The full-fidelity buffer
+      (what the model receives on submit) is retained; only the render masks.
+- [x] **Operator-input phrases masked in agent output** (found in testing
+      2026-10-24, fixed): a reasoning model quotes the operator's prompt back in its
+      `[thinking]`/answer, and that prose is not a structural entity, so the entity
+      detector (correctly masking scope entities there) let the quoted prompt leak.
+      Fix: `RedactionChannel::note_operator_input` registers each submitted input
+      line (≥ `OPERATOR_MIN_PHRASE`) as a case-insensitive **substring** phrase in a
+      new `Redactor` operator pass that runs **before** the entity passes (so a quote
+      containing a scope host masks as one block). Wired at every operator-input
+      entry: the TUI seed + each typed follow-up, and `run`/`chat`/`repl` on the CLI
+      sink. Genuine model *paraphrase* stays readable (entities within it still
+      masked); for specific terms masked regardless of phrasing, `--redact-words`
+      remains the precise tool. (Redaction glyph is now `x`, not `*` — asterisks read
+      as markdown emphasis and mangle in a markdown sink.)
+- [x] Badge: `⚠ REDACTED` in the title bar whenever `is_on()` (right-aligned, danger
+      style via `badge_style()`), no code path hides it while on (reserves a
+      `redacted_glyph` seam for Phase 6 theming).
+
+Safety invariants:
+- [x] No unredacted first frame: redaction is sticky-on from process start under
+      `--redacted`, so the first `guard.draw()` already uses the redacted path (true
+      by construction; pinned by `golden_frame_is_redacted_and_badged`).
+- [x] Streaming is render-buffered: the TUI redacts the full accumulated block text
+      each frame (not per token), so a token split across SSE chunks is re-joined
+      before masking. Accepted best-effort caveat (operator-confirmed): a
+      partially-arrived entity (e.g. `example.co` before `.com`) may flash for one
+      frame — consistent with the roadmap's "best-effort for streaming" stance.
+- [x] Model + session store stay full fidelity (unchanged — redaction is
+      render-only; the invariant at the top of Phase 4).
+
+Tests (6 new, all green):
+- [x] `conversation_redacts_whole_lines_when_on` / `activity_redacts_when_on` redact
+      whole-line content when on, pass through when off.
+- [x] **Golden frame** via `ratatui::backend::TestBackend`
+      (`golden_frame_is_redacted_and_badged`): render an App whose conversation +
+      activity contain a sensitive host → assert the rendered buffer contains **no**
+      sensitive substring and **does** contain the badge text.
+- [x] `badge_absent_when_redaction_off`; `markdown_bypassed_when_redacted` (a
+      `# heading acme.com` answer renders redacted-plain — `#` survives, host masked —
+      not parsed/styled); `redacted_input_box_masks_free_text` (a novel codename the
+      detector would miss is still masked). Sticky-no-off is pinned by 4b's
+      `activation_is_sticky_one_way`.
+
+Decisions (RESOLVED 2026-10-24 via AskUserQuestion; ⟶ = operator's choice):
+- Input box when redacted ⟶ **masked wholesale** (operator chose zero-leak over the
+  recommended full-fidelity: their own free-text is where a novel, unseeded target
+  is likeliest, so fail closed; editing is "blind" — accepted). Implemented as
+  `mask_fully` (every char), distinct from the entity detector used elsewhere.
+- Markdown when redacted ⟶ **bypass to redacted-plain lines** (locked by the
+  fail-closed whole-line rule; per-span redact would be unsafe — not offered).
+- Runtime "activate redaction now" hotkey ⟶ **deferred** (keep 4d focused;
+  `--redacted` at launch covers the need; the sticky `activate()` seam remains).
+- Partial-token flash ⟶ **accept best-effort** (matches the roadmap streaming stance).
+
+Out of scope: split-pane / separate OBS source (deferred Phase 6); the
+session-logging tee (its own slice, above); theme palette (Phase 6 — only the
+`redacted_glyph` seam is reserved here).
 
 **Done when:** you can run a live task in `--redacted` and screen-capture the
 whole terminal with sensitive strings masked everywhere, full fidelity intact in
-the local session store.
+the local session store. ✅ **MET** — code-complete, the golden-frame test proves
+the rendered buffer carries no sensitive substring and shows the badge; the live
+screen-capture is operator-run (needs a key + a real terminal).
 
 ## Phase 5 — Autonomy modes (the reason this exists)
 

@@ -6,18 +6,25 @@
 //! runs another turn, repeat — until the operator quits. A [`TerminalGuard`] (RAII
 //! + a panic hook) always restores the terminal.
 //!
-//! This renders **full fidelity**; redacted mode stays on the plain CLI sink until
-//! Slice 4d adds whole-TUI masking + the `⚠ REDACTED` badge (the title bar
-//! reserves the slot). Answer blocks render as formatted markdown
-//! (`crate::markdown`, Slice 4c-iii) unless `--no-markdown` is set.
+//! Answer blocks render as formatted markdown (`crate::markdown`, Slice 4c-iii)
+//! unless `--no-markdown` is set.
+//!
+//! **Redacted mode (Slice 4d):** when the [`RedactionChannel`] is on, the *whole*
+//! surface masks — every agent-sourced string passes through `channel.render()` on
+//! its **full logical line** (never per span, so an entity split across styled
+//! spans can't slip), markdown is bypassed to redacted-plain lines, the operator's
+//! input box is masked wholesale (free-text is the likeliest place a novel,
+//! unseeded target appears), and a `⚠ REDACTED` badge rides the title bar. The
+//! model + session store keep full fidelity (redaction is render-only).
 
 use std::io::{self, Stdout};
 use std::sync::Arc;
 
 use anyhow::Result;
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -35,6 +42,7 @@ use tui_textarea::TextArea;
 
 use crate::agent::{Agent, EventSink, RunOutcome, StopReason};
 use crate::provider::{Message, Provider, Usage};
+use crate::redact::RedactionChannel;
 use crate::session::Recorder;
 use crate::style::Role;
 
@@ -207,6 +215,10 @@ pub struct App {
     error: Option<String>,
     /// Render answer blocks as formatted markdown (off ⇒ raw text; `--no-markdown`).
     markdown: bool,
+    /// The redaction chokepoint. When on, every rendered agent-sourced line routes
+    /// through it (whole-line, markdown bypassed) and the title gains the badge;
+    /// off ⇒ pure pass-through. Shared (`Arc`) so it is the one sink for the TUI.
+    channel: Arc<RedactionChannel>,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -230,6 +242,7 @@ impl Default for App {
             input: fresh_input(),
             error: None,
             markdown: true,
+            channel: Arc::new(RedactionChannel::disabled()),
         }
     }
 }
@@ -475,6 +488,18 @@ fn scroll_offset(total: usize, viewport: u16, from_bottom: u16) -> u16 {
 }
 
 fn conversation_text(app: &App) -> Text<'static> {
+    // Redacted mode masks the **full logical line** (never per span), so a
+    // sensitive token split across styled spans can't leak — and markdown is
+    // bypassed for the same reason (its inline spans would defeat a per-line pass).
+    let redacted = app.channel.is_on();
+    let line_of = |l: &str| -> String {
+        if redacted {
+            app.channel.render(l)
+        } else {
+            l.to_string()
+        }
+    };
+    let dim = Style::default().fg(Color::DarkGray);
     let mut lines: Vec<Line> = Vec::new();
     for block in &app.conversation {
         match block.kind {
@@ -486,24 +511,35 @@ fn conversation_text(app: &App) -> Text<'static> {
                         .add_modifier(Modifier::BOLD),
                 ));
                 for l in block.text.lines() {
-                    lines.push(Line::raw(l.to_string()));
+                    // Operator free-text is masked **wholesale** here too — the same
+                    // as the input box — NOT via the entity detector. Routing the
+                    // echo through `channel.render()` would let typed prose (and any
+                    // novel/unseeded target) through in plaintext the moment Enter is
+                    // pressed, defeating the masked input box. Agent-sourced blocks
+                    // (thinking/answer) still use the entity detector, so they stay
+                    // readable; only the operator's own turns get the full mask.
+                    let shown = if redacted {
+                        mask_fully(l)
+                    } else {
+                        l.to_string()
+                    };
+                    lines.push(Line::raw(shown));
                 }
                 lines.push(Line::raw(""));
             }
             ConvKind::Thinking => {
-                lines.push(Line::styled(
-                    "[thinking]",
-                    Style::default().fg(Color::DarkGray),
-                ));
+                lines.push(Line::styled("[thinking]", dim));
                 for l in block.text.lines() {
-                    lines.push(Line::styled(
-                        l.to_string(),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    lines.push(Line::styled(line_of(l), dim));
                 }
             }
             ConvKind::Answer => {
-                if app.markdown {
+                if redacted {
+                    // Whole-line redacted plain (markdown bypassed, fail-closed).
+                    for l in block.text.lines() {
+                        lines.push(Line::raw(line_of(l)));
+                    }
+                } else if app.markdown {
                     // Re-parse the full answer each frame; partial markdown mid-stream
                     // renders literally until a construct closes.
                     lines.extend(crate::markdown::to_lines(&block.text));
@@ -516,8 +552,9 @@ fn conversation_text(app: &App) -> Text<'static> {
         }
     }
     if let Some(err) = &app.error {
+        // Compose then redact the whole line, so a host in the message masks too.
         lines.push(Line::styled(
-            format!("error: {err}"),
+            line_of(&format!("error: {err}")),
             role_style(Role::Error),
         ));
     }
@@ -525,13 +562,21 @@ fn conversation_text(app: &App) -> Text<'static> {
 }
 
 fn activity_text(app: &App) -> Text<'static> {
+    let redacted = app.channel.is_on();
     let lines: Vec<Line> = app
         .activity
         .iter()
         .map(|(role, body)| {
+            // Glyph + role style stay; the body (tool args/results — may carry a
+            // host/token) is redacted as one whole line when on.
+            let body = if redacted {
+                app.channel.render(body)
+            } else {
+                body.clone()
+            };
             Line::from(vec![
                 Span::styled(format!("{} ", role.glyph()), role_style(*role)),
-                Span::styled(body.clone(), role_style(*role)),
+                Span::styled(body, role_style(*role)),
             ])
         })
         .collect();
@@ -584,7 +629,8 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     ])
     .areas(area);
 
-    // Title bar (badge slot reserved on the right for Slice 4d).
+    // Title bar: name on the left, and the redaction badge on the right whenever
+    // the channel is on (no code path hides it while redacting — pinned by a test).
     let title_line = Line::from(vec![
         Span::styled(
             " berserker ",
@@ -595,6 +641,14 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         Span::styled("run", Style::default().fg(Color::DarkGray)),
     ]);
     frame.render_widget(Paragraph::new(title_line), title);
+    if app.channel.is_on() {
+        // Right-aligned over the same row: a short badge only paints the rightmost
+        // cells, so it never collides with the (left) name. `redacted_glyph` is a
+        // Phase 6 theming seam; the `⚠` is the default.
+        let badge =
+            Paragraph::new(Line::styled(" ⚠ REDACTED ", badge_style())).alignment(Alignment::Right);
+        frame.render_widget(badge, title);
+    }
 
     // Conversation pane.
     let conv_block = Block::default()
@@ -635,7 +689,22 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
                 .border_style(Style::default().fg(Color::Cyan));
             let inner = in_block.inner(input);
             frame.render_widget(in_block, input);
-            frame.render_widget(&app.input, inner);
+            if app.channel.is_on() && !app.input_empty() {
+                // Redacted: mask the operator's free-text **wholesale** (every
+                // char), not through the entity detector — a novel, unseeded target
+                // is likeliest to appear here, so fail closed. Editing is "blind"
+                // (the operator's choice); equal-length glyphs preserve the layout.
+                let masked = Text::from(
+                    app.input
+                        .lines()
+                        .iter()
+                        .map(|l| Line::raw(mask_fully(l)))
+                        .collect::<Vec<_>>(),
+                );
+                frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), inner);
+            } else {
+                frame.render_widget(&app.input, inner);
+            }
         }
         Mode::Running => {
             let in_block = Block::default()
@@ -661,6 +730,22 @@ fn pane_border(focused: bool) -> Style {
     } else {
         Style::default().fg(Color::DarkGray)
     }
+}
+
+/// Style for the `⚠ REDACTED` title-bar badge: a high-contrast danger block so a
+/// redacted livestream is unmistakable. (Phase 6 moves this into the theme.)
+fn badge_style() -> Style {
+    Style::default()
+        .fg(Color::White)
+        .bg(Color::Red)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Mask a line wholesale — one equal-length run of [`redact::REDACT_GLYPH`],
+/// preserving width. Used for the redacted input box (operator free-text is masked
+/// in full, not entity-detected; see the input-pane render).
+fn mask_fully(line: &str) -> String {
+    crate::redact::REDACT_GLYPH.repeat(line.chars().count())
 }
 
 // ---------------------------------------------------------------------------
@@ -689,6 +774,13 @@ impl TerminalGuard {
         }));
         let mut out = io::stdout();
         crossterm::execute!(out, EnterAlternateScreen)?;
+        // Bracketed paste: supporting terminals deliver a paste as one
+        // `Event::Paste(String)` instead of a burst of keystrokes, so a multi-line
+        // paste (e.g. composed in an external editor) keeps its newlines and never
+        // submits early on the first one. Widely supported (VTE/xterm/kitty/…);
+        // terminals that don't understand it ignore the sequence and fall back to
+        // keystrokes. Disabled again on teardown.
+        crossterm::execute!(out, EnableBracketedPaste)?;
         if enhanced {
             crossterm::execute!(
                 out,
@@ -717,6 +809,7 @@ fn restore_terminal(enhanced: bool) -> io::Result<()> {
     if enhanced {
         let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
     let _ = disable_raw_mode();
     crossterm::execute!(io::stdout(), LeaveAlternateScreen)?;
     Ok(())
@@ -753,16 +846,22 @@ enum TurnEnd {
 /// task (already the last message) runs first; then the operator types follow-ups
 /// until they quit. Returns a cross-turn summary. The terminal is always restored
 /// before returning.
+///
+/// `channel` is the redaction chokepoint (Slice 4d): when it is on, the whole
+/// surface renders masked and the `⚠ REDACTED` badge shows. It is sticky-on from
+/// process start under `--redacted`, so the very first frame is already redacted.
 pub async fn run<P: Provider>(
     agent: &Agent<P>,
     messages: &mut Vec<Message>,
     recorder: Option<Arc<dyn Recorder>>,
     markdown: bool,
+    channel: Arc<RedactionChannel>,
 ) -> Result<TurnsSummary> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
     let mut app = App::new();
     app.markdown = markdown;
+    app.channel = channel;
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()
@@ -825,6 +924,9 @@ pub async fn run<P: Provider>(
                             let text = app.take_input();
                             if !text.trim().is_empty() {
                                 app.push_user(&text);
+                                // Mask this prompt wherever the model quotes it back
+                                // in later agent output, not just in the echo above.
+                                app.channel.note_operator_input(&text);
                                 let m = Message::user(text);
                                 if let Some(r) = &recorder {
                                     r.on_message(&m);
@@ -843,6 +945,13 @@ pub async fn run<P: Provider>(
                 }
                 guard.draw(&app)?;
             }
+            // Bracketed paste (e.g. pasted from an external editor): insert the
+            // whole block verbatim — embedded newlines become real lines, so a
+            // multi-line paste never submits early. Masked on render when redacting.
+            Some(Ok(Event::Paste(data))) => {
+                app.input.insert_str(&data);
+                guard.draw(&app)?;
+            }
             Some(Ok(Event::Resize(_, _))) => guard.draw(&app)?,
             Some(Ok(_)) => {}
             Some(Err(_)) | None => break 'outer,
@@ -853,7 +962,8 @@ pub async fn run<P: Provider>(
     if let Some(answer) = app.last_answer()
         && !answer.trim().is_empty()
     {
-        println!("{answer}");
+        // stdout after the alt screen is a redaction sink too — mask when on.
+        println!("{}", app.channel.render(&answer));
     }
     Ok(summary)
 }
@@ -1184,5 +1294,235 @@ mod tests {
         add_usage(&mut acc, &u);
         assert_eq!(acc.total_tokens, 14);
         assert_eq!(acc.prompt_tokens, 6);
+    }
+
+    // -- Slice 4d: whole-TUI redaction + the badge --------------------------
+
+    /// A redaction channel over `names` (scope seeds), on or off, mask style.
+    fn chan(on: bool, names: &[&str]) -> Arc<RedactionChannel> {
+        let scope: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        Arc::new(RedactionChannel::new(
+            crate::redact::build_for(&scope, &[]),
+            crate::redact::RedactStyle::Mask,
+            on,
+        ))
+    }
+
+    /// Flatten rendered `Text` to a plain string (all spans, lines `\n`-joined).
+    fn flatten(text: &Text) -> String {
+        text.lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Concatenate the whole rendered frame into one string (row-major) for
+    /// substring assertions — the golden-frame check.
+    fn frame_string(app: &App, w: u16, h: u16) -> String {
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn conversation_redacts_whole_lines_when_on() {
+        let mut app = App::new();
+        app.channel = chan(true, &["acme.com"]);
+        app.push_user("target is acme.com");
+        app.apply(UiEvent::Reasoning("probing acme.com".into()));
+        app.apply(UiEvent::Content("found admin@acme.com".into()));
+        let s = flatten(&conversation_text(&app));
+        assert!(!s.contains("acme"), "sensitive host leaked: {s}");
+        // Static labels + surrounding prose survive the whole-line pass.
+        assert!(
+            s.contains("you ›") && s.contains("[thinking]") && s.contains("found"),
+            "labels/prose missing: {s}"
+        );
+
+        // Off ⇒ full fidelity (the dual channel).
+        let mut off = App::new();
+        off.push_user("target is acme.com");
+        let s2 = flatten(&conversation_text(&off));
+        assert!(
+            s2.contains("acme.com"),
+            "off channel must pass through: {s2}"
+        );
+    }
+
+    #[test]
+    fn markdown_bypassed_when_redacted() {
+        // markdown ON + redaction ON ⇒ a heading is NOT parsed (the `#` survives)
+        // and the host is masked: proof the markdown path yields to whole-line
+        // redaction (fail-closed across inline spans).
+        let mut app = App::new();
+        app.channel = chan(true, &["acme.com"]);
+        assert!(app.markdown, "markdown is on by default");
+        app.apply(UiEvent::Content("# hello acme.com".into()));
+        let s = flatten(&conversation_text(&app));
+        assert!(
+            s.contains("# hello"),
+            "markdown not bypassed (heading parsed?): {s}"
+        );
+        assert!(!s.contains("acme"), "host leaked: {s}");
+    }
+
+    #[test]
+    fn activity_redacts_when_on() {
+        let mut app = App::new();
+        app.channel = chan(true, &[]);
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "curl https://evil.example.net/x".into(),
+        });
+        let s = flatten(&activity_text(&app));
+        assert!(
+            !s.contains("example") && !s.contains("evil"),
+            "tool args leaked: {s}"
+        );
+        // The glyph/role prefix is still present (only the body is redacted).
+        assert!(s.contains(Role::ToolCall.glyph()), "glyph dropped: {s}");
+    }
+
+    #[test]
+    fn redacted_input_box_masks_free_text() {
+        // The operator's free-text is masked wholesale — even a novel codename the
+        // entity detector would NOT catch (scope is empty here). Routing it through
+        // the entity detector instead would leak it; `mask_fully` does not.
+        let mut app = App::new();
+        app.channel = chan(true, &[]);
+        app.mode = Mode::Idle;
+        for c in "projectzeta".chars() {
+            app.edit(key(KeyCode::Char(c)));
+        }
+        let screen = frame_string(&app, 80, 24);
+        assert!(
+            !screen.contains("projectzeta"),
+            "input free-text leaked to the frame"
+        );
+    }
+
+    #[test]
+    fn golden_frame_is_redacted_and_badged() {
+        let mut app = App::new();
+        app.channel = chan(true, &["acme.com"]);
+        app.mode = Mode::Idle;
+        app.push_user("check acme.com");
+        app.apply(UiEvent::Content("visit https://acme.com/login now".into()));
+        app.apply(UiEvent::ToolCall {
+            name: "http_fetch".into(),
+            args: "https://acme.com/robots.txt".into(),
+        });
+        let screen = frame_string(&app, 80, 24);
+        assert!(
+            !screen.contains("acme"),
+            "sensitive host leaked to the rendered frame"
+        );
+        assert!(
+            !screen.contains("robots"),
+            "url path leaked to the rendered frame"
+        );
+        assert!(
+            screen.contains("REDACTED"),
+            "badge missing from a redacted frame"
+        );
+    }
+
+    #[test]
+    fn badge_absent_when_redaction_off() {
+        // App::new() carries a disabled channel: no badge, full-fidelity text.
+        let mut app = App::new();
+        app.mode = Mode::Idle;
+        app.apply(UiEvent::Content("see acme.com".into()));
+        let screen = frame_string(&app, 80, 24);
+        assert!(
+            !screen.contains("REDACTED"),
+            "badge shown while redaction is off"
+        );
+        assert!(
+            screen.contains("acme.com"),
+            "off channel must render full fidelity: {screen}"
+        );
+    }
+
+    #[test]
+    fn pasted_multiline_input_is_full_fidelity_but_masked_on_screen() {
+        // Simulates a bracketed paste from an external editor: `insert_str` keeps
+        // the newlines (real multi-line input), the internal buffer stays full
+        // fidelity (what the model gets on submit), and the rendered frame masks
+        // every line wholesale while redacting — nothing leaks before Enter.
+        let pasted = "curl https://secret.example.com/a\n  --header 'X: y'";
+        let mut app = App::new();
+        app.channel = chan(true, &[]);
+        app.mode = Mode::Idle;
+        app.input.insert_str(pasted);
+        // Full-fidelity buffer: two real lines, newline preserved.
+        assert_eq!(app.input.lines().len(), 2);
+        assert_eq!(app.take_input(), pasted);
+
+        // Re-paste (take_input reset the editor) and assert the frame masks it.
+        app.input.insert_str(pasted);
+        let screen = frame_string(&app, 80, 24);
+        assert!(
+            !screen.contains("secret") && !screen.contains("example") && !screen.contains("header"),
+            "pasted multi-line input leaked to the frame: {screen}"
+        );
+    }
+
+    #[test]
+    fn user_turn_echo_is_masked_wholesale_when_redacted() {
+        // Regression: the operator's submitted turn echoed in the conversation must
+        // be masked the same as the input box (wholesale), NOT entity-detected —
+        // otherwise ordinary prose (and novel/unseeded targets the detector misses)
+        // appears in plaintext the moment Enter is pressed, defeating the point.
+        let mut app = App::new();
+        app.channel = chan(true, &[]); // empty scope: the detector catches nothing here
+        app.push_user("attack projectzeta admin portal now");
+        let s = flatten(&conversation_text(&app));
+        assert!(s.contains("you ›"), "user label missing: {s}");
+        assert!(
+            !s.contains("attack") && !s.contains("projectzeta") && !s.contains("portal"),
+            "user free-text leaked unredacted in the conversation echo: {s}"
+        );
+
+        // Off ⇒ the operator's turn shows in full (the dual channel).
+        let mut off = App::new();
+        off.push_user("attack projectzeta now");
+        let s2 = flatten(&conversation_text(&off));
+        assert!(
+            s2.contains("projectzeta"),
+            "off channel must pass through: {s2}"
+        );
+    }
+
+    #[test]
+    fn operator_input_quoted_in_thinking_is_masked() {
+        // The reported leak: the model echoes the operator's prompt in its
+        // `[thinking]`. Once the input is registered on the channel, that quote is
+        // masked in the (agent-sourced) thinking block too, not just the user echo.
+        let app_chan = chan(true, &[]);
+        app_chan.note_operator_input("enumerate the staging dashboard");
+        let mut app = App::new();
+        app.channel = app_chan;
+        app.apply(UiEvent::Reasoning(
+            "The user asked me to enumerate the staging dashboard first".into(),
+        ));
+        let s = flatten(&conversation_text(&app));
+        assert!(
+            !s.contains("enumerate the staging dashboard"),
+            "operator prompt leaked in the [thinking] block: {s}"
+        );
     }
 }
