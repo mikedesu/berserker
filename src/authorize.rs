@@ -110,29 +110,33 @@ impl Approver for DenyingApprover {
 
 /// The engagement policy: the real authorizer `berserker run` uses.
 ///
-/// Slice 2b-i enforces two local policies:
+/// It enforces two *local* safety policies — and deliberately does **not** gate
+/// web traffic:
 /// * **write confinement** — `write_file`/`edit_file` inside the workspace root
 ///   run silently; outside the root they need an operator-approved whitelist
 ///   entry (per exact file, never a directory), otherwise `Ask`.
 /// * **catastrophic `shell` guard** — a coarse argv denylist refuses a handful
 ///   of unrecoverable commands.
-/// * **scope gate** — `http_fetch` to a host not in `scope` is denied (and an
-///   empty scope denies everything: fail-closed). The self-ID header and
-///   per-host rate limit are enforced inside the `http_fetch` tool itself.
+///
+/// **No scope gate on network access** (operator decision, 2026-10-23): the
+/// operator asserts authorization, and `shell` can already run `curl` to any
+/// host, so gating `http_fetch` only crippled the better tool. `http_fetch` may
+/// reach any URL (`_ => allow`); `scope` now only seeds redaction and, later,
+/// an *optional* leash for unattended full-auto. The self-ID header and the
+/// per-host rate limit live inside the `http_fetch` tool itself (the rate limit
+/// is pacing, not a gate — it never refuses). Sending exploit traffic only to
+/// authorized targets is doctrine the agent follows (prompt), not a hard gate.
 pub struct EngagementPolicy {
     workspace_root: PathBuf,
     write_whitelist: Mutex<HashSet<PathBuf>>,
-    scope: Vec<String>,
 }
 
 impl EngagementPolicy {
-    /// `workspace_root` should be absolute (ideally canonicalized). `scope` is
-    /// the in-scope host list (exact or `*.domain`); empty = fail-closed.
-    pub fn new(workspace_root: PathBuf, scope: Vec<String>) -> Self {
+    /// `workspace_root` should be absolute (ideally canonicalized).
+    pub fn new(workspace_root: PathBuf) -> Self {
         EngagementPolicy {
             workspace_root,
             write_whitelist: Mutex::new(HashSet::new()),
-            scope,
         }
     }
 
@@ -175,20 +179,8 @@ impl Authorizer for EngagementPolicy {
                     None => Decision::allow(),
                 }
             }
-            "http_fetch" => {
-                let url = call.args.get("url").and_then(Value::as_str).unwrap_or("");
-                match host_of(url) {
-                    None => Decision::deny("http_fetch needs a valid absolute URL with a host"),
-                    Some(host) if self.scope.is_empty() => Decision::deny(format!(
-                        "out of scope: {host} — no scope configured; set engagement.scope or --scope"
-                    )),
-                    Some(host) if host_in_scope(&host, &self.scope) => Decision::allow(),
-                    Some(host) => Decision::deny(format!(
-                        "out of scope: {host} (in scope: {})",
-                        self.scope.join(", ")
-                    )),
-                }
-            }
+            // `http_fetch` is intentionally un-gated — it falls through to allow,
+            // like `curl` in `shell`. The tool paces per host and self-IDs.
             _ => Decision::allow(),
         }
     }
@@ -215,26 +207,6 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// The host of an absolute URL, if it parses and has one.
-fn host_of(url: &str) -> Option<String> {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-}
-
-/// Whether `host` matches any scope pattern. Patterns are exact (`example.com`)
-/// or wildcard (`*.example.com`, which also matches the apex `example.com`).
-fn host_in_scope(host: &str, scope: &[String]) -> bool {
-    let host = host.to_ascii_lowercase();
-    scope.iter().any(|pattern| {
-        let pattern = pattern.trim().to_ascii_lowercase();
-        match pattern.strip_prefix("*.") {
-            Some(suffix) => host == suffix || host.ends_with(&format!(".{suffix}")),
-            None => host == pattern,
-        }
-    })
 }
 
 /// A tiny, high-precision denylist of unrecoverable shell commands. Returns the
@@ -304,7 +276,7 @@ mod tests {
     }
 
     fn policy() -> EngagementPolicy {
-        EngagementPolicy::new(PathBuf::from("/work/proj"), vec![])
+        EngagementPolicy::new(PathBuf::from("/work/proj"))
     }
 
     #[test]
@@ -393,43 +365,20 @@ mod tests {
     }
 
     #[test]
-    fn http_fetch_scope_gate() {
-        let p = EngagementPolicy::new(PathBuf::from("/work/proj"), vec!["*.example.com".into()]);
-        let allow = p.authorize(&Invocation {
-            tool: "http_fetch",
-            args: &json!({"url": "https://api.example.com/x"}),
-        });
-        assert_eq!(allow.effect, Effect::Allow);
-        let apex = p.authorize(&Invocation {
-            tool: "http_fetch",
-            args: &json!({"url": "https://example.com/"}),
-        });
-        assert_eq!(apex.effect, Effect::Allow);
-        let deny = p.authorize(&Invocation {
-            tool: "http_fetch",
-            args: &json!({"url": "https://evil.test/"}),
-        });
-        assert_eq!(deny.effect, Effect::Deny);
-    }
-
-    #[test]
-    fn http_fetch_empty_scope_is_fail_closed() {
-        let d = policy().authorize(&Invocation {
-            tool: "http_fetch",
-            args: &json!({"url": "https://example.com/"}),
-        });
-        assert_eq!(d.effect, Effect::Deny);
-    }
-
-    #[test]
-    fn host_in_scope_matching() {
-        assert!(host_in_scope("example.com", &["example.com".into()]));
-        assert!(host_in_scope("a.example.com", &["*.example.com".into()]));
-        assert!(host_in_scope("example.com", &["*.example.com".into()]));
-        assert!(!host_in_scope("notexample.com", &["example.com".into()]));
-        assert!(!host_in_scope(
-            "example.com.evil.test",
-            &["*.example.com".into()]
-        ));
+    fn http_fetch_is_never_gated() {
+        // Web traffic is un-gated by design (operator decision): any host allowed,
+        // with or without scope configured. Pacing + self-ID live in the tool.
+        let p = policy();
+        for url in [
+            "https://example.com/",
+            "https://www.google.com/search?q=acme",
+            "https://evil.test/",
+        ] {
+            let d = p.authorize(&Invocation {
+                tool: "http_fetch",
+                args: &json!({ "url": url }),
+            });
+            assert_eq!(d.effect, Effect::Allow, "http_fetch must allow: {url}");
+        }
     }
 }

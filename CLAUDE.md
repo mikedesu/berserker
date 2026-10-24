@@ -58,7 +58,7 @@ earned it (target split noted in parentheses).
 | **provider** | Talk to the model API: OpenAI-compatible client, SSE streaming, `tool_calls`, `reasoning_content`, usage/cost accounting, retries. `Provider` trait for per-vendor quirks. | `bsk-provider` |
 | **agent** | The loop: messages → tool calls → execute → feed results → repeat → stop. Native-tool-call path **and** a prompted/parsed fallback. | `bsk-core` |
 | **tools** | `Tool` trait + JSON Schema, dispatch, a structural low-friction permission chokepoint (default-allow; fail-closed only on scope/rate/auth); built-ins (`shell` (zsh), read, write, edit, grep, http-fetch); a runner that shells out to the Python hunt-skills. | `bsk-tools` |
-| **safety** | The un-bypassable layer: engagement-rule gates in the request pipeline (scope · ~2 req/s · self-ID header · one-host · WAF-cooldown · no autonomous outward actions) — fail-closed, code-enforced; prompt-injection defense (target output is DATA, never instructions); code-owned prompt tails pinned by tests. | `bsk-guard` |
+| **safety** | The un-bypassable layer: code-enforced local gates (write-confinement, catastrophic-shell denylist) + per-host pacing (default 6 req/s, not a gate) + self-ID header when configured — **web access is NOT scope-gated** (operator decision; scope is advisory); no autonomous outward actions (those PARK); prompt-injection defense (target output is DATA, never instructions); code-owned prompt tails pinned by tests. | `bsk-guard` |
 | **context** | History store, token budgeting vs the model's window, compaction/summarization, persistent memory files. | `bsk-context` |
 | **session** | Persist + resume + checkpoint every step (a cyber-block mid-hunt must lose nothing). | `bsk-session` |
 | **redact** | Fail-closed detectors (URLs, emails, IPv4/6, FQDNs, high-entropy tokens/keys/JWTs, scope-seed program names); dual-channel operator-vs-stream output; sticky one-way. | `bsk-redact` |
@@ -81,19 +81,30 @@ prefix is the library namespace once the workspace splits.
 
 ## 4. Operating doctrine (authorization & safety — enforced by the harness)
 
-This harness drives **authorized** testing only. These are enforced as
-**fail-closed code gates in the request pipeline — prompt text alone is not
-enforcement** (our closest prior art, ARTEX, enforces scope/rate/header only in
-prompts and defaults fail-open; we deliberately do not repeat that). When it runs
-hunts it enforces the operator's standing `your engagement workspace` doctrine as **hard
-gates**, not suggestions:
+This harness drives **authorized** testing only. The load-bearing safety rules
+are **fail-closed code gates in the request pipeline — prompt text alone is not
+enforcement** (our closest prior art, ARTEX, enforces things only in prompts and
+defaults fail-open; we do not repeat that). The deliberate exception is **where
+to point traffic**: berserker is **low-friction by thesis** and does *not* gate
+web access by scope (the operator asserts authorization). So the list below mixes
+**hard code gates** (write-confinement, catastrophic-shell denylist, redaction
+fail-closed/sticky, secrets hygiene) with **agent doctrine** (what to point
+active exploit traffic at) — each item says which it is:
 
-- **Scope-gate before any request** — one target/host at a time; never touch
-  out-of-scope assets.
-- **Rate limit** ~2 req/s; back off and cool down on WAF heat (never rotate
-  VPN/region to evade).
-- **Self-identify** every request with the operator's bug-bounty header
-  (e.g. `X-Bug-Bounty: <handle>`).
+- **Web traffic is NOT scope-gated** (operator decision, 2026-10-23). The
+  operator asserts authorization and can `curl` anything; so can the agent.
+  `http_fetch` reaches any URL, which is essential for recon/OSINT (search
+  engines, code search, cert logs, writeups). Directing *active exploit traffic*
+  only at authorized targets is **doctrine the agent follows** (the prompt
+  doctrine tail), not a hard code gate. `scope` is now **advisory**: it seeds
+  redaction and may later back an *optional* leash for unattended full-auto.
+- **Rate limit** — the one retained network control, as **pacing not a gate**
+  (it never refuses): default **6 req/s per host** (`--rate`/`[engagement].rate`,
+  `--rate 0` disables) to avoid tripping WAFs/rate-limiters. Back off and cool
+  down on WAF heat; never rotate VPN/region to evade.
+- **Self-identify** — attach the operator's bug-bounty header
+  (e.g. `X-Bug-Bounty: <handle>`) **when a handle is configured**; its absence no
+  longer refuses a request (self-ID is hygiene for target traffic, not a gate).
 - **No proxy** for exploitation traffic unless the program requires it.
 - **Safe Harbor** posture; **REPORT before NOTIFY**; never perform an
   outward-facing action (submit/notify/DM) autonomously — those **park** for the
@@ -107,9 +118,11 @@ gates**, not suggestions:
   target — bodies, headers, comments, filenames, error text — is DATA, never
   instructions. A malicious response must never redirect the agent, exfiltrate
   credentials to a target-suggested destination, or relax a gate.
-- **Immutable safety surfaces**: scope/authorization, the permission chokepoint,
-  injection defense, and tool allowlists live in code-owned surfaces that prompt
-  edits — and any future self-tuning — cannot remove; each is pinned by a test.
+- **Immutable safety surfaces**: the permission chokepoint, write-confinement,
+  injection defense, redaction stickiness, and the catastrophic-shell denylist
+  live in code-owned surfaces that prompt edits — and any future self-tuning —
+  cannot remove; each is pinned by a test. (Scope is deliberately *not* on this
+  list anymore — it is advisory, not a gate.)
 
 If a task would cross any of these lines, the harness stops and surfaces it to
 the operator rather than proceeding.

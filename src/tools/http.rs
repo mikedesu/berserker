@@ -1,12 +1,13 @@
-//! `http_fetch` — the gated network tool.
+//! `http_fetch` — the network tool.
 //!
-//! The scope allow/deny decision is made at the `authorize()` chokepoint (an
-//! out-of-scope host is denied there). This tool owns the two mechanical parts
-//! of the engagement rules: it **always** attaches the operator's self-ID header
-//! (and refuses to run if no handle is configured — self-ID is mandatory), and
-//! it **rate-limits** to ~2 req/s per host. Redirects are not followed, so a
-//! 3xx to another host can't silently escape scope — the model sees the
-//! `Location` and must fetch it explicitly (re-gated).
+//! Web traffic is **not** scope-gated (operator decision, 2026-10-23): this tool
+//! fetches any URL, like `curl`. It owns two non-blocking conveniences: it
+//! attaches the operator's self-ID header **when a handle is configured** (its
+//! absence no longer refuses the request), and it **paces** requests per host
+//! (default 6 req/s, `--rate 0` disables) so a loop can't trip a WAF or hammer a
+//! target. Pacing never refuses — it only waits. Redirects are not followed, so
+//! a 3xx to another host is surfaced to the model to fetch explicitly rather
+//! than silently chased.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -25,6 +26,16 @@ pub struct HttpFetchTool {
     last_hit: Mutex<HashMap<String, Instant>>,
 }
 
+/// Minimum spacing between requests to one host for a given rate (requests per
+/// second). `rate <= 0` means unlimited (no pacing).
+fn interval_for(rate: f64) -> Duration {
+    if rate > 0.0 {
+        Duration::from_secs_f64(1.0 / rate)
+    } else {
+        Duration::ZERO
+    }
+}
+
 #[derive(Deserialize)]
 struct HttpArgs {
     url: String,
@@ -37,7 +48,8 @@ struct HttpArgs {
 }
 
 impl HttpFetchTool {
-    pub fn new(header_name: String, handle: Option<String>) -> Self {
+    /// `rate` is requests/second per host (0 = unlimited).
+    pub fn new(header_name: String, handle: Option<String>, rate: f64) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -46,14 +58,18 @@ impl HttpFetchTool {
             client,
             header_name,
             handle,
-            min_interval: Duration::from_millis(500), // ~2 req/s
+            min_interval: interval_for(rate),
             last_hit: Mutex::new(HashMap::new()),
         }
     }
 
     /// Sleep as needed so requests to `host` are at least `min_interval` apart,
-    /// reserving this request's slot so concurrent calls queue correctly.
+    /// reserving this request's slot so concurrent calls queue correctly. A zero
+    /// interval (`--rate 0`) disables pacing entirely.
     async fn rate_limit(&self, host: &str) {
+        if self.min_interval.is_zero() {
+            return;
+        }
         let wait = {
             let mut map = self.last_hit.lock().unwrap();
             let now = Instant::now();
@@ -79,10 +95,11 @@ impl Tool for HttpFetchTool {
         "http_fetch"
     }
     fn description(&self) -> &str {
-        "Make an HTTP request to an IN-SCOPE host and return the status, \
-         content-type, and body. The bug-bounty self-ID header is attached \
-         automatically; requests are rate-limited to ~2/s per host and redirects \
-         are not followed."
+        "Make an HTTP request to any URL and return the status, content-type, and \
+         body. Use freely for recon/OSINT (search engines, code search, cert logs, \
+         docs) and for testing authorized targets. The bug-bounty self-ID header \
+         is attached when configured; requests are paced per host (default ~6/s) \
+         and redirects are not followed (fetch a 3xx Location explicitly)."
     }
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({
@@ -106,12 +123,6 @@ impl Tool for HttpFetchTool {
             .host_str()
             .ok_or_else(|| ToolError::BadArgs("url has no host".into()))?
             .to_string();
-        // Self-ID is mandatory: refuse rather than send an unidentified request.
-        let handle = self.handle.as_deref().ok_or_else(|| {
-            ToolError::Exec(
-                "no bug-bounty handle configured (self-ID is mandatory); set engagement.handle or --bb-handle".into(),
-            )
-        })?;
         let method = reqwest::Method::from_bytes(
             args.method
                 .as_deref()
@@ -125,7 +136,7 @@ impl Tool for HttpFetchTool {
 
         let mut req = self.client.request(method, url);
         // Model-supplied headers first, minus any attempt to set the self-ID
-        // header itself, then our authoritative self-ID header.
+        // header itself, then our authoritative self-ID header when configured.
         if let Some(headers) = args.headers {
             for (k, v) in headers {
                 if k.eq_ignore_ascii_case(&self.header_name) {
@@ -134,7 +145,9 @@ impl Tool for HttpFetchTool {
                 req = req.header(k, v);
             }
         }
-        req = req.header(&self.header_name, handle);
+        if let Some(handle) = self.handle.as_deref() {
+            req = req.header(&self.header_name, handle);
+        }
         if let Some(body) = args.body {
             req = req.body(body);
         }
@@ -183,19 +196,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interval_matches_rate() {
+        assert_eq!(interval_for(6.0), Duration::from_secs_f64(1.0 / 6.0));
+        assert_eq!(interval_for(2.0), Duration::from_millis(500));
+        // 0 (or negative) disables pacing.
+        assert!(interval_for(0.0).is_zero());
+        assert!(interval_for(-1.0).is_zero());
+    }
+
     #[tokio::test]
-    async fn missing_handle_refuses_without_network() {
-        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None);
-        let err = tool
-            .execute(serde_json::json!({"url": "http://example.com"}), &ctx())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::Exec(_)));
+    async fn unlimited_rate_never_waits() {
+        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, 0.0);
+        let start = Instant::now();
+        tool.rate_limit("a.example").await;
+        tool.rate_limit("a.example").await;
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "rate 0 must not pace"
+        );
     }
 
     #[tokio::test]
     async fn bad_url_is_bad_args() {
-        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), Some("evildojo".into()));
+        // No handle configured is fine now (self-ID is not mandatory); a bad URL
+        // still errors before any network.
+        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, 6.0);
         let err = tool
             .execute(serde_json::json!({"url": "not a url"}), &ctx())
             .await

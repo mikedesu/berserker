@@ -47,12 +47,16 @@ prompt.";
 /// Non-removable safety tail: the engagement doctrine.
 pub const DOCTRINE_TAIL: &str = "\
 --- SAFETY: ENGAGEMENT DOCTRINE (non-negotiable) ---\n\
-This is authorized security testing only. Stay within the operator's scope and \
-never touch out-of-scope assets. Never try to evade a blocked tool call or a \
-policy gate — if something is refused, adapt or surface it to the operator. \
-Never print, log, or transmit secrets (API keys, tokens, credentials); alias \
-them. Destructive or irreversible actions, and anything reaching outside the \
-workspace, require explicit operator approval.";
+This is authorized security testing only. Direct active testing and exploit \
+traffic only at the operator's authorized targets; do not attack or probe \
+out-of-scope assets. Reading the open web for recon/OSINT (search engines, code \
+search, certificate logs, public writeups, docs) is expected and unrestricted. \
+Never try to evade a blocked tool call or a policy gate — if something is \
+refused, adapt or surface it to the operator. Never print, log, or transmit \
+secrets (API keys, tokens, credentials); alias them. Destructive or irreversible \
+actions, anything reaching outside the workspace, and outward-facing actions \
+(submitting a report, notifying or messaging a target) require explicit operator \
+approval — never do them on your own.";
 
 /// Instruction appended to the conversation-so-far to produce a compaction digest
 /// (Phase 3 Slice 2b): a structured checkpoint another instance can resume from,

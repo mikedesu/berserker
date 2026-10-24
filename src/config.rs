@@ -29,6 +29,9 @@ pub struct Config {
     pub bb_handle: Option<String>,
     /// Name of the self-ID header (default `X-Bug-Bounty`).
     pub bb_header: String,
+    /// `http_fetch` pacing: requests/second per host (default 6; `0` = unlimited).
+    /// Pacing is politeness/WAF-avoidance, not a gate — it never refuses.
+    pub rate: f64,
     /// Model context window in tokens, for budgeting/compaction; `0` = unknown
     /// (automatic compaction disabled).
     pub context_window: u64,
@@ -63,6 +66,7 @@ pub struct EngagementFile {
     pub scope: Vec<String>,
     pub handle: Option<String>,
     pub header: Option<String>,
+    pub rate: Option<f64>,
 }
 
 /// CLI overrides passed into resolution.
@@ -75,6 +79,7 @@ pub struct Overrides {
     pub bb_handle: Option<String>,
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
+    pub rate: Option<f64>,
 }
 
 impl Config {
@@ -129,6 +134,13 @@ impl Config {
             .header
             .unwrap_or_else(|| "X-Bug-Bounty".to_string());
 
+        // http_fetch pacing (req/s per host): CLI > env > file > default 6.
+        let rate = cli
+            .rate
+            .or_else(|| get_env("BERSERKER_RATE").and_then(|s| s.parse().ok()))
+            .or(file.engagement.rate)
+            .unwrap_or(6.0);
+
         // CLI > env > file > profile default (0 = unknown ⇒ no auto-compaction).
         let context_window = cli
             .context_window
@@ -151,6 +163,7 @@ impl Config {
             scope,
             bb_handle,
             bb_header,
+            rate,
             context_window,
             compact_at,
         })
@@ -299,6 +312,49 @@ mod tests {
         assert!(cfg.scope.is_empty());
         assert!(cfg.bb_handle.is_none());
         assert_eq!(cfg.bb_header, "X-Bug-Bounty");
+        assert_eq!(cfg.rate, 6.0); // default pacing
+    }
+
+    #[test]
+    fn rate_precedence_cli_over_env_over_file() {
+        let file = FileConfig {
+            engagement: EngagementFile {
+                rate: Some(3.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // file only
+        assert_eq!(
+            Config::resolve(
+                FileConfig {
+                    engagement: EngagementFile {
+                        rate: Some(3.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                |_| None,
+                Overrides::default()
+            )
+            .unwrap()
+            .rate,
+            3.0
+        );
+        // env beats file; cli beats env
+        assert_eq!(
+            Config::resolve(
+                file,
+                env_from(&[("BERSERKER_RATE", "10")]),
+                Overrides {
+                    rate: Some(0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .rate,
+            0.0 // cli 0 (unlimited) wins
+        );
     }
 
     #[test]
@@ -308,6 +364,7 @@ mod tests {
                 scope: vec!["example.com".into()],
                 handle: Some("file-handle".into()),
                 header: Some("X-HackerOne-Research".into()),
+                ..Default::default()
             },
             ..Default::default()
         };

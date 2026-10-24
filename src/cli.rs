@@ -47,6 +47,10 @@ pub struct Cli {
     #[arg(long = "bb-handle", global = true)]
     pub bb_handle: Option<String>,
 
+    /// http_fetch pacing in requests/second per host (default 6; 0 = unlimited).
+    #[arg(long, global = true)]
+    pub rate: Option<f64>,
+
     /// Use the prompted text tool-call protocol (for models without native tool calls).
     #[arg(long, global = true)]
     pub prompted: bool,
