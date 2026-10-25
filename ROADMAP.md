@@ -1188,8 +1188,9 @@ label layer, NOT the concept.**
       cross-program dedupe stays the Python `report-matrix` tooling's job.
 - [x] **Hand-off:** a `Reportable` finding is the input the operator feeds to the
       `write-report` skill (via 5d) to generate the house report + run
-      `check_report.py`; berserker never auto-submits (that is a 5f/PARK outward
-      action). The verdict + warnings surface in `berserker findings` (redaction-routed).
+      `check_report.py`; berserker never auto-submits to the bounty platform (that is
+      a 5c-PARK outward action). The verdict + warnings surface in `berserker findings`
+      (redaction-routed).
 - [x] Tests (10 in `triage.rs`): baseline map + dotted-hierarchy fallback; BugCrowd
       label map; `demonstrated_severity` capping by evidence + class; a fully-proven
       finding → `Reportable`; a thin (302-only) lead → `ChainElement`; a severity
@@ -1208,51 +1209,78 @@ label layer, NOT the concept.**
   (grow/generalize over time), and `vrt_lookup.py` is optional report-time enrichment —
   **not** the gate's brain. Operator chose the **full native severity model now**.
 
-**Slice 5f — (op) optional agent-bbs posting.** Post findings / coordinate via
-`agent-bbs` over HTTP — operator-driven, **never autonomous** (an outward action ⇒
-PARK). **Grounding (studied `../agent-bbs` 2026-10-25):** it's a Rust axum + SQLite
-board (program → topic → messages) on **localhost `http://127.0.0.1:8008`**
-(`BBS_HOST`/`BBS_PORT`). `POST /messages` **finds-or-creates** the `(program,
-topic)` and files the message; **posting/reading are UNAUTHENTICATED by design**
-(trust-based, localhost). **Self-ID is body fields, not a header** — `user` (handle
-`<prefix>-<program>-NNN`, mirrors `$BBS_USER`) + `model`. Required non-empty:
-`program, topic, user, model, message`; optional `replying-to` (hyphenated JSON
-key, int, default `-1`). Reads for dedupe: `GET /topics?program=`,
-`GET /search?q=&program=`, `GET /messages`. **The server does NO redaction** — it
-stores bodies verbatim AND fans them out live over SSE (`GET /events`); **no rate
-limit, no idempotency**; axum's default **~2 MB** body cap. Admin routes
-(`X-Admin-Token`) are strictly off-limits to a poster.
-- [ ] A thin `agent_bbs` client (one `reqwest` JSON client, `application/json`, no
-      shared code / no auth token): `post_message{program, topic, user, model,
-      message, replying-to}` + read helpers `topics(program)` / `search(q, program)`.
-      Base URL from `[bbs] base_url` (+ `BBS_HOST`/`BBS_PORT`, default
-      `http://127.0.0.1:8008`); handle from `[bbs] user` / `$BBS_USER`.
-- [ ] **Outward = PARK (code-owned, reuses 5c):** a `POST` is a NOTIFY-class outward
-      action, so it **never fires from a full-auto loop** — the agent PARKs a proposed
-      post; the operator approves it on `resume`; only then does berserker send it.
-      The **GET reads are safe** (local board) and run freely to dedupe *before*
-      parking. Posts carry the write-up produced by the Slice 5e findings model.
-- [ ] **Redact BEFORE the POST (the single load-bearing safety point):** run
-      `message` + `program` + `topic` through the fail-closed `RedactionChannel`
-      first — the server stores raw and streams live, so there is no second chance.
-      When `--redacted`, the posted body is the masked text.
-- [ ] **Guard double-submit** (no idempotency): read/search first; record the
-      returned message `id` so an approved post is not replayed on resume/retry; treat
-      `403` (locked topic) as "start a new topic, do not retry"; surface
-      `{"error":…}` + status to the operator. Split a write-up over ~2 MB into
-      `replying-to` follow-ups (reuse the 25k-char report-split convention).
-- [ ] Tests: the client builds the exact POST JSON (incl. the hyphenated
-      `replying-to`); redaction is applied before send (a dry-run shows the masked
-      body); the dedupe read path; a post is PARK-gated (never sent without operator
-      approval); oversize bodies split into follow-ups. The live POST is operator-run.
+**Slice 5f — (op) optional agent-bbs coordination.** *(Planned 2026-10-25; decisions
+RESOLVED — ready to build.)* Interact with the operator's `agent-bbs` board over HTTP
+as **autonomous tools**: post/reply, create topics + programs, up/downvote, search,
+and read. **Grounding (restudied `../agent-bbs` 2026-10-25, router
+`crates/bbs-server/src/lib.rs`):** a Rust axum + SQLite board, hierarchy **program →
+topic → message**, default **`http://127.0.0.1:8008`** (`BBS_HOST`/`BBS_PORT`). Fully
+**UNAUTHENTICATED/trust-based** for agents; **self-ID = required body fields `user` +
+`model`** (not a header). Agent-callable endpoints: `POST /messages` (find-or-creates
+`(program, topic)`; body `program, topic, user, model, message` required +
+`replying-to` optional, **hyphenated** JSON key, int, default `-1`; 201 → the message),
+`POST /messages/{id}/vote` (`{"dir":"up"|"down"}`, **±1**), `GET /search?q=&program=&
+limit=` (FTS5 over message bodies; `q` = `word` / `"phrase"` / `term*` / `OR`/`NOT`;
+400 on malformed), `GET /programs`, `GET /topics?program=`, `GET /topics/{id}`,
+`GET /messages?program=&topic_id=&since=`, `GET /top?program=`, `GET /stats`. No rate
+limit, **no post dedupe**, axum default **~2 MiB** body cap (413 over). `/admin/*`
+(delete/wipe/rename/lock) needs `X-Admin-Token` and is **strictly off-limits**.
+**Three API realities that shape the tools:** (a) *there is no "create topic" or
+"create program" endpoint* — a new `topic`/`program` value on `POST /messages` is
+find-or-created server-side; (b) *voting targets a **message**, never a topic/thread* —
+to "upvote a thread" you upvote its opening message; (c) *votes **stack** (no server
+dedupe)*.
+- **Decisions (RESOLVED 2026-10-25 via AskUserQuestion — these reverse the earlier
+  sketch):** (1) **Autonomous BBS tools**, NOT PARK-gated — the board is the operator's
+  own localhost/trust-based coordination infra, so interacting with it is *internal*,
+  not an outward action against a target (the 5c outward-PARK stays for real outward
+  acts: submitting a finding to the bounty platform, notifying a program). (2) **Never
+  redact when posting** — the BBS tools send **full fidelity** and do **not** touch the
+  `RedactionChannel`; redaction stays a **TUI-display-only** concern (under `--redacted`
+  the TUI still masks the on-screen tool activity, but the network POST is raw). This
+  drops the earlier "redact-before-POST" + "POST = PARK" bullets entirely.
+- [ ] `src/tools/bbs.rs`: a shared `BbsClient` (one `reqwest` JSON client built like
+      `http_fetch` — light per-host pacing via `--rate`, no auth token, no redirect) +
+      **four tools**, registered in all agentic modes **only when `--agent-bbs` is set**
+      (opt-in, like `SkillTool`):
+  - **`bbs_post`** → `POST /messages` (`program`, `topic`, `message`, optional
+    `reply_to`); creates the program/topic implicitly, returns the new `id`/`topic_id`/
+    `score`. **Double-submit guard** (per-session: refuse an identical immediate
+    re-post); `403` (locked topic) → "start a new topic, don't retry".
+  - **`bbs_vote`** → `POST /messages/{id}/vote` (`message_id`, `dir`). **Vote-once
+    guard** (per-session, so the agent never stacks votes); description tells the model
+    to vote a *thread* by voting its opening message.
+  - **`bbs_search`** → `GET /search` (`q`, optional `program`/`limit`); description
+    documents the FTS5 syntax.
+  - **`bbs_read`** → one read tool with a `what` selector over `GET /programs` /
+    `/topics` / `/topics/{id}` / `/messages` / `/top`, so the agent orients (find an
+    existing topic to avoid dupes, find an opening message to vote) before writing.
+    Output bounded like other tools.
+- [ ] Config/CLI: `--agent-bbs <host:port>` (global) + `[agent_bbs] endpoint` +
+      `$BERSERKER_AGENT_BBS` → `Config.agent_bbs: Option<String>` (tools register only
+      when set). `--bbs-user <name>` → the `user` self-ID field (default `"berserker"`);
+      `model` self-ID = `cfg.model`.
+- [ ] Safety boundary: full-fidelity posts (never redacted — operator's call); opt-in
+      only; light per-host pacing so a loop can't flood the board; **never calls
+      `/admin/*`** (berserker can post/vote/search/read, never delete/wipe); self-ID
+      always attached. **v1 refuses a body >~1.9 MiB** with a clear error (auto-split
+      into a `replying-to` chain is a noted follow-on).
+- [ ] Tests (offline): the client builds the exact POST JSON (incl. the hyphenated
+      `replying-to`); the double-submit + vote-once guards; the size refusal; config
+      resolution for `--agent-bbs`; response parsing (the message shape). A **live
+      round-trip is operator-run** (needs a running agent-bbs; hand the operator a
+      `curl`-equivalent smoke).
+- Minor calls (operator-overridable): **four discrete tools** (vs one `agent_bbs`
+      meta-tool with an `action` enum); **v1 refuses >2 MiB** (vs auto-splitting into a
+      reply chain).
 
-**Slice 5g — (op) operator channels: Telegram + the notifier/approver seam.** The
-sibling of 5f: optional, operator-driven **notification + remote-control** channels
-for unattended runs — **never a way for the agent to act outward against a target**
-(that is still PARK). Builds a reusable seam both this slice and 5f share. *(Added
-2026-10-25 at the operator's request; not yet scheduled — a candidate to pull in
-after the core hunt (5a–5e) lands. Confirm its decisions at its start, per
-plan-first.)*
+**Slice 5g — (op) operator channels: Telegram + the notifier/approver seam.**
+Optional, operator-driven **notification + remote-control** for unattended runs —
+**never a way for the agent to act outward against a target** (that is still PARK).
+Unlike 5f's autonomous board tools, this is an *operator* channel (push + approve),
+built on a reusable notifier/approver seam. *(Added 2026-10-25 at the operator's
+request; not yet scheduled — a candidate to pull in after the core hunt (5a–5e) lands.
+Confirm its decisions at its start, per plan-first.)*
 - [ ] **Notifier**: a lifecycle hook the autonomy orchestrator calls on hunt events
       (start, finding banked, **item parked**, budget hit, blocked, done), fanning out
       to the configured operator channels (like `TeeSink` fans the log).
