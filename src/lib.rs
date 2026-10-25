@@ -9,6 +9,7 @@
 
 pub mod agent;
 pub mod authorize;
+pub mod autonomy;
 pub mod config;
 pub mod context;
 pub mod logging;

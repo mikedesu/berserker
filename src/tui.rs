@@ -19,6 +19,7 @@
 
 use std::io::{self, Stdout};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
@@ -41,6 +42,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
 use crate::agent::{Agent, EventSink, RunOutcome, StopReason};
+use crate::autonomy::{Budget, Terminal as LoopTerminal, Tracker};
 use crate::logging::LogSink;
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
@@ -230,6 +232,14 @@ pub struct App {
     /// (redacted inside the sink); typed turns + per-turn token totals are logged
     /// explicitly. `None` ⇒ no logging.
     log: Option<LogSink>,
+    /// Autonomous loop mode (the `loop` subcommand): the orchestrator auto-advances
+    /// iterations on a budget instead of waiting for typed input. Drives the
+    /// input-pane status line, the footer hint, and the title label. `false` in
+    /// interactive `run`/`resume`.
+    auto: bool,
+    /// A short status line for auto mode (e.g. "iteration 3 — running", "sleeping
+    /// 300s — Ctrl-C stops"), shown in the input pane. `None` in interactive mode.
+    status: Option<String>,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -257,6 +267,8 @@ impl Default for App {
             usage: Usage::default(),
             model: String::new(),
             log: None,
+            auto: false,
+            status: None,
         }
     }
 }
@@ -641,9 +653,13 @@ fn activity_text(app: &App) -> Text<'static> {
 }
 
 fn footer_line(app: &App) -> Line<'static> {
-    let hint = match app.mode {
-        Mode::Idle => " Enter send · Ctrl-C quit · Tab pane · PgUp/PgDn scroll ",
-        Mode::Running => " working… · Ctrl-C cancel · Tab pane · PgUp/PgDn scroll ",
+    let hint = if app.auto {
+        " auto-loop · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
+    } else {
+        match app.mode {
+            Mode::Idle => " Enter send · Ctrl-C quit · Tab pane · PgUp/PgDn scroll ",
+            Mode::Running => " working… · Ctrl-C cancel · Tab pane · PgUp/PgDn scroll ",
+        }
     };
     let mut spans = vec![Span::styled(hint, Style::default().fg(Color::DarkGray))];
     if let Some((used, _, window)) = app.context {
@@ -668,9 +684,11 @@ fn footer_line(app: &App) -> Line<'static> {
     if app.usage.total_tokens > 0
         && let Some(cost) = crate::pricing::estimate_usd(&app.model, &app.usage)
     {
+        // Running cost gets its own highlight (yellow/gold) so it stands out from
+        // the dim footer chrome; still not target data, so it is never redacted.
         spans.push(Span::styled(
             format!("· ~${cost:.6} "),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Yellow),
         ));
     }
     Line::from(spans)
@@ -705,7 +723,10 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("run", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            if app.auto { "loop" } else { "run" },
+            Style::default().fg(Color::DarkGray),
+        ),
     ]);
     frame.render_widget(Paragraph::new(title_line), title);
     if app.channel.is_on() {
@@ -751,36 +772,54 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     );
     frame.render_widget(act_para.scroll((act_offset, 0)), act_body);
 
-    // Input pane: the editor when idle, a working notice while a turn runs.
+    // Input pane. In autonomous loop mode there is no editor (the operator doesn't
+    // type) — show the loop status line instead. Otherwise: the editor when idle, a
+    // working notice while a turn runs.
     let [in_head, in_body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(input);
-    match app.mode {
-        Mode::Idle => {
-            frame.render_widget(Paragraph::new(pane_header("message", true)), in_head);
-            if app.channel.is_on() && !app.input_empty() {
-                // Redacted: mask the operator's free-text **wholesale** (every
-                // char), not through the entity detector — a novel, unseeded target
-                // is likeliest to appear here, so fail closed. Editing is "blind"
-                // (the operator's choice); equal-length glyphs preserve the layout.
-                let masked = Text::from(
-                    app.input
-                        .lines()
-                        .iter()
-                        .map(|l| Line::raw(mask_fully(l)))
-                        .collect::<Vec<_>>(),
-                );
-                frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), in_body);
-            } else {
-                frame.render_widget(&app.input, in_body);
+    if app.auto {
+        let body = match app.mode {
+            Mode::Running => "⏳ working… · Ctrl-C stops the loop".to_string(),
+            Mode::Idle => app
+                .status
+                .clone()
+                .unwrap_or_else(|| "auto-loop".to_string()),
+        };
+        frame.render_widget(Paragraph::new(pane_header("auto-loop", false)), in_head);
+        frame.render_widget(
+            Paragraph::new(body).style(Style::default().fg(Color::DarkGray)),
+            in_body,
+        );
+    } else {
+        match app.mode {
+            Mode::Idle => {
+                frame.render_widget(Paragraph::new(pane_header("message", true)), in_head);
+                if app.channel.is_on() && !app.input_empty() {
+                    // Redacted: mask the operator's free-text **wholesale** (every
+                    // char), not through the entity detector — a novel, unseeded
+                    // target is likeliest to appear here, so fail closed. Editing is
+                    // "blind" (the operator's choice); equal-length glyphs preserve
+                    // the layout.
+                    let masked = Text::from(
+                        app.input
+                            .lines()
+                            .iter()
+                            .map(|l| Line::raw(mask_fully(l)))
+                            .collect::<Vec<_>>(),
+                    );
+                    frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), in_body);
+                } else {
+                    frame.render_widget(&app.input, in_body);
+                }
             }
-        }
-        Mode::Running => {
-            frame.render_widget(Paragraph::new(pane_header("running", false)), in_head);
-            frame.render_widget(
-                Paragraph::new("⏳ working… (Ctrl-C cancels)")
-                    .style(Style::default().fg(Color::DarkGray)),
-                in_body,
-            );
+            Mode::Running => {
+                frame.render_widget(Paragraph::new(pane_header("running", false)), in_head);
+                frame.render_widget(
+                    Paragraph::new("⏳ working… (Ctrl-C cancels)")
+                        .style(Style::default().fg(Color::DarkGray)),
+                    in_body,
+                );
+            }
         }
     }
 
@@ -888,12 +927,38 @@ fn restore_terminal(enhanced: bool) -> io::Result<()> {
 // The multi-turn run loop
 // ---------------------------------------------------------------------------
 
+/// Autonomous loop configuration (`loop` subcommand): the budget the code-owned
+/// [`Tracker`] enforces + an optional inter-iteration sleep. `None` ⇒ interactive
+/// `run`/`resume` (wait for typed input between turns).
+pub struct AutoConfig {
+    pub budget: Budget,
+    pub interval: Option<u64>,
+}
+
+/// Everything [`run`] needs beyond the agent + transcript. Bundled so the TUI entry
+/// point stays within clippy's argument-count bar, and so the interactive
+/// (`run`/`resume`) and autonomous (`loop`) callers share one shape.
+pub struct TuiConfig {
+    pub recorder: Option<Arc<dyn Recorder>>,
+    pub markdown: bool,
+    pub channel: Arc<RedactionChannel>,
+    pub model: String,
+    pub log: Option<LogSink>,
+    /// `Some` ⇒ autonomous loop mode (auto-advance on the budget); `None` ⇒ interactive.
+    pub auto: Option<AutoConfig>,
+}
+
 /// Summary accumulated across all turns of a TUI session.
 #[derive(Debug, Default)]
 pub struct TurnsSummary {
     pub usage: Usage,
     pub turns: usize,
     pub last_stop: Option<StopReason>,
+    /// Why the autonomy loop stopped (loop mode only; `None` in interactive runs).
+    pub terminal: Option<LoopTerminal>,
+    /// Completed loop iterations (loop mode only; excludes interactive follow-ups
+    /// the operator runs after the loop hands control back).
+    pub loop_iterations: u64,
 }
 
 fn add_usage(acc: &mut Usage, u: &Usage) {
@@ -922,12 +987,16 @@ enum TurnEnd {
 pub async fn run<P: Provider>(
     agent: &Agent<P>,
     messages: &mut Vec<Message>,
-    recorder: Option<Arc<dyn Recorder>>,
-    markdown: bool,
-    channel: Arc<RedactionChannel>,
-    model: String,
-    log: Option<LogSink>,
+    cfg: TuiConfig,
 ) -> Result<TurnsSummary> {
+    let TuiConfig {
+        recorder,
+        markdown,
+        channel,
+        model,
+        log,
+        auto,
+    } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
     let mut app = App::new();
@@ -935,6 +1004,17 @@ pub async fn run<P: Provider>(
     app.channel = channel;
     app.model = model;
     app.log = log;
+    app.auto = auto.is_some();
+    if app.auto {
+        app.status = Some("iteration 1 — running".to_string());
+    }
+    // Autonomy budget tracker (loop mode). Constructed with a default budget in
+    // interactive mode too, where the auto-advance block below is never entered.
+    let mut tracker = Tracker::new(auto.as_ref().map(|a| a.budget).unwrap_or_default());
+    // Whether the loop is still auto-advancing. Starts on in loop mode; when the
+    // loop ends (budget / Ctrl-C / failure) we flip it off and fall into interactive
+    // mode — keeping the TUI up so the operator can keep typing — rather than exiting.
+    let mut auto_active = auto.is_some();
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()
@@ -953,11 +1033,11 @@ pub async fn run<P: Provider>(
             pending_turn = false;
             app.mode = Mode::Running;
             guard.draw(&app)?;
-            match run_turn(
+            let turn_end = run_turn(
                 agent, messages, &mut sink, &mut app, &mut rx, &mut input, &mut guard,
             )
-            .await?
-            {
+            .await?;
+            match &turn_end {
                 TurnEnd::Done(o) => {
                     add_usage(&mut summary.usage, &o.usage);
                     add_usage(&mut app.usage, &o.usage); // drives the footer cost
@@ -984,6 +1064,85 @@ pub async fn run<P: Provider>(
                     app.log_turn_end(None);
                 }
             }
+
+            // Autonomous loop (loop mode): the orchestrator drives the next iteration
+            // on the budget instead of waiting for typed input. When the loop ends
+            // (budget hit, operator Ctrl-C, or a failed iteration) it does NOT exit
+            // the TUI — it flips off auto mode and hands control to the operator in
+            // interactive mode, so the session stays up for follow-ups.
+            if auto_active && let Some(auto_cfg) = auto.as_ref() {
+                let keep_going = match turn_end {
+                    TurnEnd::Cancelled => {
+                        summary.terminal =
+                            Some(LoopTerminal::Blocked("interrupted by operator".to_string()));
+                        false
+                    }
+                    TurnEnd::Failed => {
+                        summary.terminal =
+                            Some(LoopTerminal::Blocked("iteration failed".to_string()));
+                        false
+                    }
+                    TurnEnd::Done(_) => {
+                        tracker.complete_iteration();
+                        app.note(
+                            Role::Prompt,
+                            format!("iteration {} finished", tracker.iterations()),
+                        );
+                        match tracker.hit() {
+                            Some(hit) => {
+                                summary.terminal = Some(LoopTerminal::Exhausted(hit));
+                                false
+                            }
+                            None => true,
+                        }
+                    }
+                };
+                if keep_going {
+                    // Sleep between iterations, staying responsive; Ctrl-C/Esc stops.
+                    let interrupted = if let Some(secs) = auto_cfg.interval.filter(|s| *s > 0) {
+                        app.mode = Mode::Idle;
+                        app.status = Some(format!(
+                            "next iteration in {} — Ctrl-C stops",
+                            fmt_remaining(Duration::from_secs(secs))
+                        ));
+                        guard.draw(&app)?;
+                        sleep_or_interrupt(secs, &mut input, &mut app, &mut guard).await?
+                    } else {
+                        false
+                    };
+                    if interrupted {
+                        summary.terminal =
+                            Some(LoopTerminal::Blocked("interrupted by operator".to_string()));
+                    } else {
+                        // Inject the continue-nudge (recorded at the loop's sequence)
+                        // and run the next iteration on the continued transcript.
+                        let nudge = Message::user(crate::autonomy::LOOP_CONTINUE_NUDGE.to_string());
+                        if let Some(r) = &recorder {
+                            r.on_message(&nudge);
+                        }
+                        messages.push(nudge);
+                        app.status =
+                            Some(format!("iteration {} — running", tracker.iterations() + 1));
+                        pending_turn = true;
+                        continue 'outer;
+                    }
+                }
+                // The loop is over: flip to interactive mode (keep the TUI up) instead
+                // of exiting. The operator can type follow-ups or quit (Ctrl-C/Esc).
+                summary.loop_iterations = tracker.iterations();
+                auto_active = false;
+                app.auto = false;
+                let reason = match summary.terminal.as_ref() {
+                    Some(LoopTerminal::Exhausted(hit)) => hit.describe().to_string(),
+                    Some(LoopTerminal::Blocked(r)) => r.clone(),
+                    _ => "finished".to_string(),
+                };
+                app.note(
+                    Role::Prompt,
+                    format!("loop ended ({reason}) — type to continue, Ctrl-C/Esc to quit"),
+                );
+            }
+
             app.mode = Mode::Idle;
             guard.draw(&app)?;
         }
@@ -1105,6 +1264,59 @@ async fn run_turn<P: Provider>(
     }
 }
 
+/// Sleep for `secs` in auto-loop mode while keeping the UI responsive — a 1-second
+/// ticker updates a **live countdown** in the status line (`next iteration in 4:59`)
+/// and scroll/resize still redraw. Returns `true` if the operator asked to stop
+/// (Ctrl-C / Esc, or the input stream closed), `false` if the sleep elapsed. The
+/// countdown is measured against an absolute deadline, so tick drift can't make it
+/// over- or under-sleep.
+async fn sleep_or_interrupt(
+    secs: u64,
+    input: &mut EventStream,
+    app: &mut App,
+    guard: &mut TerminalGuard,
+) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            // The first tick fires immediately (sets the initial countdown); then
+            // once a second. We stop on the absolute deadline, not a tick count.
+            _ = ticker.tick() => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                app.status = Some(format!(
+                    "next iteration in {} — Ctrl-C stops",
+                    fmt_remaining(remaining)
+                ));
+                guard.draw(app)?;
+            }
+            maybe = input.next() => match maybe {
+                Some(Ok(Event::Key(key)))
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Char('c') if ctrl => return Ok(true),
+                        KeyCode::Esc => return Ok(true),
+                        KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
+                        KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
+                        KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
+                        KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
+                        KeyCode::Tab => { app.focus = app.focus.next(); guard.draw(app)?; }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
+                Some(Err(_)) | None => return Ok(true),
+                _ => {}
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Small display helpers (local; Phase 6 may consolidate with the CLI sink).
 // ---------------------------------------------------------------------------
@@ -1139,6 +1351,19 @@ fn fmt_tokens(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1_000.0)
     } else {
         format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
+/// A countdown clock for the inter-iteration sleep: `m:ss`, or `h:mm:ss` past an
+/// hour. Rounds the seconds **up** so the last visible value is `0:01`, never a
+/// lingering `0:00` (the loop fires the instant the remainder reaches zero).
+fn fmt_remaining(d: Duration) -> String {
+    let total = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 
@@ -1647,5 +1872,53 @@ mod tests {
             !s.contains("enumerate the staging dashboard"),
             "operator prompt leaked in the [thinking] block: {s}"
         );
+    }
+
+    // -- Slice 5a follow-on: autonomous loop display --------------------------
+
+    #[test]
+    fn auto_mode_shows_status_and_hint() {
+        // In auto (loop) mode the input pane shows the loop status (no editor) and
+        // the footer advertises the auto-loop controls.
+        let mut app = App::new();
+        app.auto = true;
+        app.status = Some("iteration 2 — running".to_string());
+        app.mode = Mode::Idle;
+        let screen = frame_string(&app, 80, 24);
+        assert!(
+            screen.contains("iteration 2"),
+            "auto status missing: {screen}"
+        );
+        assert!(
+            screen.contains("auto-loop"),
+            "auto footer/header missing: {screen}"
+        );
+
+        // Interactive mode instead offers the typing hint and no auto chrome.
+        let mut interactive = App::new();
+        interactive.mode = Mode::Idle;
+        let s2 = frame_string(&interactive, 80, 24);
+        assert!(s2.contains("Enter send"), "interactive hint missing: {s2}");
+        assert!(
+            !s2.contains("auto-loop"),
+            "interactive must not show auto-loop chrome: {s2}"
+        );
+    }
+
+    #[test]
+    fn turns_summary_defaults_to_no_terminal() {
+        // Interactive runs leave `terminal` unset; the loop fills it in.
+        assert!(TurnsSummary::default().terminal.is_none());
+        assert_eq!(TurnsSummary::default().loop_iterations, 0);
+    }
+
+    #[test]
+    fn fmt_remaining_counts_down_and_rounds_up() {
+        assert_eq!(fmt_remaining(Duration::from_secs(300)), "5:00");
+        assert_eq!(fmt_remaining(Duration::from_secs(59)), "0:59");
+        assert_eq!(fmt_remaining(Duration::from_secs(9)), "0:09");
+        assert_eq!(fmt_remaining(Duration::from_secs(3661)), "1:01:01");
+        // Sub-second remainder rounds up, so it reads 0:02 rather than 0:01/0:00.
+        assert_eq!(fmt_remaining(Duration::from_millis(1500)), "0:02");
     }
 }

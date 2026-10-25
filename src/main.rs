@@ -20,11 +20,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::StreamExt;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
-use berserker::agent::{Agent, EventSink, StopReason, ToolProtocol};
-use berserker::authorize::{Approver, EngagementPolicy};
+use berserker::agent::{Agent, AgentError, EventSink, RunOutcome, StopReason, ToolProtocol};
+use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
+use berserker::autonomy::{self, Budget, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
 use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
@@ -120,12 +122,43 @@ async fn main() -> Result<()> {
                     display,
                     prompted: cli.prompted,
                     remember: cli.remember,
+                    read_only: cli.read_only,
                     channel: channel.clone(),
                     tui: !cli.no_tui,
                     markdown: !cli.no_markdown,
                     log_path: cli.log.clone(),
                 },
                 persist,
+            )
+            .await?;
+        }
+        Commands::Loop {
+            task,
+            interval,
+            max_iterations,
+            max_wall,
+            deadline,
+        } => {
+            // Parse the budget before building the provider, so a bad duration /
+            // timestamp fails without needing an API key.
+            let budget = parse_loop_budget(max_iterations, max_wall, deadline)?;
+            let provider = build_provider(&cfg)?;
+            run_loop(
+                provider,
+                &cfg,
+                task,
+                LoopOpts {
+                    budget,
+                    interval,
+                    display,
+                    prompted: cli.prompted,
+                    remember: cli.remember,
+                    read_only: cli.read_only,
+                    channel: channel.clone(),
+                    log_path: cli.log.clone(),
+                    tui: !cli.no_tui,
+                    markdown: !cli.no_markdown,
+                },
             )
             .await?;
         }
@@ -158,6 +191,7 @@ async fn main() -> Result<()> {
                     display,
                     prompted: cli.prompted,
                     remember: cli.remember,
+                    read_only: cli.read_only,
                     channel: channel.clone(),
                     tui: !cli.no_tui,
                     markdown: !cli.no_markdown,
@@ -422,6 +456,7 @@ async fn run_agent(
         display,
         prompted,
         remember,
+        read_only,
         channel,
         tui,
         markdown,
@@ -458,48 +493,20 @@ async fn run_agent(
         }
     }
 
-    let mut registry = ToolRegistry::new();
-    registry.register(Arc::new(ShellTool));
-    registry.register(Arc::new(ReadFileTool));
-    registry.register(Arc::new(WriteFileTool));
-    registry.register(Arc::new(EditFileTool));
-    registry.register(Arc::new(GrepTool));
-    registry.register(Arc::new(HttpFetchTool::new(
-        cfg.bb_header.clone(),
-        cfg.bb_handle.clone(),
-        cfg.rate,
-    )));
-    // Opt-in: the agent may persist facts to the memory layer (higher-privilege,
-    // survives sessions) only when the operator enables it.
-    if remember {
-        match memory::memory_dir() {
-            Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
-            None => eprintln!("[remember] no memory directory available; --remember disabled"),
-        }
-    }
-
-    let workdir = std::env::current_dir()
-        .context("resolving the working directory")?
-        .canonicalize()
-        .context("canonicalizing the working directory")?;
-    let ctx = ToolCtx {
-        workdir: workdir.clone(),
-        shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
-        default_timeout: Duration::from_secs(120),
-    };
-    let policy = EngagementPolicy::new(workdir);
-    let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
-        .with_approver(Box::new(StdinApprover))
-        .with_context_window(cfg.context_window)
-        .with_compact_at(cfg.compact_at);
-    if prompted {
-        agent = agent.with_protocol(ToolProtocol::Prompted);
-    }
-
-    // Editable body (BERSERKER.md) + persistent memory (memory/*.md), read fresh
-    // each run and injected between the body and the code-owned safety tails.
-    let (body, mem) = load_prompt_layers();
-    agent = agent.with_system(berserker::prompt::SystemPrompt::new(body).with_memory(mem));
+    // Decide the display mode up front: it selects the approver (the TUI can't host
+    // a stdin prompt, so an `Ask` there is denied — see `build_agent`).
+    let use_tui = tui && std::io::stdout().is_terminal();
+    let mut agent = build_agent(
+        provider,
+        cfg,
+        AgentBuild {
+            prompted,
+            remember,
+            read_only,
+            stdin_approval: !use_tui,
+            loop_note: None,
+        },
+    )?;
 
     // Persist the seed transcript (anything not already stored) and attach the
     // recorder, so every message the loop appends lands in the session DB. The
@@ -543,18 +550,21 @@ async fn run_agent(
     // clean + capturable). Redacted mode now uses the TUI too (Slice 4d): the
     // whole surface masks via the shared `channel`, so there is no full-fidelity
     // frame to leak — the `--no-tui`/non-TTY path keeps the redacting CLI sink.
-    let use_tui = tui && std::io::stdout().is_terminal();
+    // (`use_tui` was computed above, where it also selected the approver.)
     if use_tui {
         // The TUI is multi-turn: it runs the initial task, then takes typed
         // follow-ups until the operator quits. It returns a summary across turns.
         let summary = berserker::tui::run(
             &agent,
             &mut messages,
-            turn_recorder,
-            markdown,
-            channel.clone(),
-            cfg.model.clone(),
-            log,
+            berserker::tui::TuiConfig {
+                recorder: turn_recorder,
+                markdown,
+                channel: channel.clone(),
+                model: cfg.model.clone(),
+                log,
+                auto: None,
+            },
         )
         .await?;
         if let Some((store, id, _)) = &persist {
@@ -619,6 +629,453 @@ async fn run_agent(
     }
     report_usage(cfg, Some(outcome.usage));
     Ok(())
+}
+
+/// The knobs `build_agent` needs beyond the provider + config. Bundled so the call
+/// stays within clippy's argument-count bar as Phase 5 adds more.
+struct AgentBuild {
+    prompted: bool,
+    remember: bool,
+    /// Drop the file-writing tools (write_file / edit_file, and `remember`).
+    read_only: bool,
+    /// Interactive stdin approver (plain sink) vs the denying approver (TUI).
+    stdin_approval: bool,
+    /// Optional run-mode system-prompt note (loop mode); `None` for a plain `run`.
+    loop_note: Option<String>,
+}
+
+/// Build the agent for an agentic run or loop: the provider + the built-in tool
+/// registry + the engagement policy + context budgeting + the layered system prompt
+/// (BERSERKER.md body + memory, read fresh, + an optional run-mode note). Shared by
+/// `run_agent` (interactive / TUI) and `run_loop` (unattended autonomy) so both get
+/// an identical build; the caller attaches the recorder and any fold state.
+fn build_agent(
+    provider: OpenAiCompatible,
+    cfg: &Config,
+    build: AgentBuild,
+) -> Result<Agent<OpenAiCompatible>> {
+    let AgentBuild {
+        prompted,
+        remember,
+        read_only,
+        stdin_approval,
+        loop_note,
+    } = build;
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(ShellTool));
+    registry.register(Arc::new(ReadFileTool));
+    // Read-only mode drops the file-writing tools (observation / monitoring loops).
+    // `shell` stays and can still write via redirects — a documented gap.
+    if !read_only {
+        registry.register(Arc::new(WriteFileTool));
+        registry.register(Arc::new(EditFileTool));
+    }
+    registry.register(Arc::new(GrepTool));
+    registry.register(Arc::new(HttpFetchTool::new(
+        cfg.bb_header.clone(),
+        cfg.bb_handle.clone(),
+        cfg.rate,
+    )));
+    // Opt-in: the agent may persist facts to the memory layer (higher-privilege,
+    // survives sessions) only when the operator enables it — and never in read-only
+    // (the memory write is a write).
+    if remember {
+        if read_only {
+            eprintln!("[read-only] the `remember` tool is disabled (it writes to the memory dir)");
+        } else {
+            match memory::memory_dir() {
+                Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
+                None => eprintln!("[remember] no memory directory available; --remember disabled"),
+            }
+        }
+    }
+
+    let workdir = std::env::current_dir()
+        .context("resolving the working directory")?
+        .canonicalize()
+        .context("canonicalizing the working directory")?;
+    let ctx = ToolCtx {
+        workdir: workdir.clone(),
+        shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
+        default_timeout: Duration::from_secs(120),
+    };
+    let policy = EngagementPolicy::new(workdir);
+    // `Ask` decisions (e.g. an out-of-workspace write) need an operator answer. The
+    // stdin approver only works with the plain sink; in the TUI a raw-mode prompt
+    // corrupts the frame — and in an unattended loop there is nobody to answer — so
+    // the TUI uses the fail-closed denying approver: an `Ask` is blocked and the
+    // agent pivots (it can still write inside the workspace silently).
+    let approver: Box<dyn Approver> = if stdin_approval {
+        Box::new(StdinApprover)
+    } else {
+        Box::new(DenyingApprover)
+    };
+    let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
+        .with_approver(approver)
+        .with_context_window(cfg.context_window)
+        .with_compact_at(cfg.compact_at);
+    if prompted {
+        agent = agent.with_protocol(ToolProtocol::Prompted);
+    }
+
+    // Editable body (BERSERKER.md) + persistent memory (memory/*.md), read fresh
+    // each run and injected between the body and the code-owned safety tails.
+    let (body, mem) = load_prompt_layers();
+    agent = agent.with_system(
+        berserker::prompt::SystemPrompt::new(body)
+            .with_memory(mem)
+            .with_loop_note(loop_note),
+    );
+    Ok(agent)
+}
+
+/// Everything `run_loop` needs beyond the provider + task. Bundled so the runner
+/// stays within clippy's argument-count bar.
+struct LoopOpts {
+    budget: Budget,
+    interval: Option<u64>,
+    display: DisplayOpts,
+    prompted: bool,
+    remember: bool,
+    /// Drop the file-writing tools (`--read-only`).
+    read_only: bool,
+    channel: Arc<RedactionChannel>,
+    log_path: Option<PathBuf>,
+    /// Watch the loop live in the TUI (default; `--no-tui` / non-TTY ⇒ plain sink).
+    tui: bool,
+    /// Render TUI answers as markdown (default; `--no-markdown` off).
+    markdown: bool,
+}
+
+/// Parse the `loop` budget flags into an [`autonomy::Budget`], with friendly
+/// errors for a malformed duration / timestamp.
+fn parse_loop_budget(
+    max_iterations: Option<u64>,
+    max_wall: Option<String>,
+    deadline: Option<String>,
+) -> Result<Budget> {
+    let max_wall = match max_wall {
+        Some(s) => {
+            Some(autonomy::parse_duration(&s).map_err(|e| anyhow::anyhow!("--max-wall: {e}"))?)
+        }
+        None => None,
+    };
+    let deadline = match deadline {
+        Some(s) => Some(OffsetDateTime::parse(&s, &Rfc3339).map_err(|e| {
+            anyhow::anyhow!("--deadline: expected RFC3339 like 2026-10-25T18:00:00Z ({e})")
+        })?),
+        None => None,
+    };
+    Ok(Budget {
+        max_iterations,
+        max_wall,
+        deadline,
+    })
+}
+
+/// Autonomy loop mode (`berserker loop`): re-run `task` on a **continued**
+/// transcript until a budget is hit or the operator interrupts (Ctrl-C). Always
+/// persists a resumable session and uses the plain (non-TUI) sink — unattended by
+/// design. The code-owned [`Tracker`] enforces the budget (the Phase-5
+/// redactor-analog); the model only chooses what to do *within* each iteration. In
+/// 5a the loop reaches `Exhausted` (budget) or `Blocked` (Ctrl-C) — never `Done`
+/// (goal completion is 5b's stop engine), so a stopped loop stays resumable.
+async fn run_loop(
+    provider: OpenAiCompatible,
+    cfg: &Config,
+    task: String,
+    opts: LoopOpts,
+) -> Result<()> {
+    let LoopOpts {
+        budget,
+        interval,
+        display,
+        prompted,
+        remember,
+        read_only,
+        channel,
+        log_path,
+        tui,
+        markdown,
+    } = opts;
+    tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "loop (autonomy)");
+
+    // Persist a resumable session (always, unlike `run`): create the row + print the
+    // id now, so even a crash on the first iteration leaves a resumable session.
+    let store = open_store()?;
+    let id = Uuid::new_v4().to_string();
+    store
+        .create_session(&id, &task, &cfg.model, cfg.profile.as_str())
+        .context("creating loop session")?;
+    eprintln!("[loop] session {id} — resume with: berserker resume {id}");
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &describe_budget(&budget, interval),
+            stderr_color()
+        )
+    );
+    if read_only {
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Prompt,
+                "[loop] read-only — file-writing tools disabled",
+                stderr_color()
+            )
+        );
+    }
+
+    // Seed the continued transcript + the recorder (its sequence follows the seed).
+    channel.note_operator_input(&task);
+    let mut messages = vec![Message::user(task.clone())];
+    store
+        .append_message(&id, 0, &messages[0])
+        .context("persisting the loop task")?;
+    store
+        .set_status(&id, SessionStatus::Running)
+        .context("marking session running")?;
+    let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+        store.clone(),
+        id.clone(),
+        messages.len() as i64,
+    ));
+    // Snapshot the prompt body in effect (dedups; non-fatal), as a persisted `run`
+    // does, so versions correlate with the loop session.
+    if let Err(e) = store.snapshot_body(&effective_body(), None) {
+        tracing::warn!(error = %e, "failed to snapshot prompt body");
+    }
+
+    // The session log (`--log`): a redacted transcript teed alongside the sink.
+    // Opened fail-fast; the seed task is logged up front (matching the display).
+    let mut log = match &log_path {
+        Some(p) => Some(LogSink::open(p, channel.clone(), &cfg.model)?),
+        None => None,
+    };
+    if let Some(l) = log.as_mut() {
+        l.log_user(&task);
+    }
+
+    // Watch the loop live in the TUI by default; fall back to the plain streaming
+    // sink for unattended / piped / `--no-tui` runs. Both drive the same continued
+    // transcript + session — only the display differs. The TUI's autonomous mode
+    // auto-advances each iteration on the budget (no typed input); Ctrl-C/Esc stops.
+    // The stdin approver only works in the plain sink, so the TUI gets the denying
+    // approver (an `Ask` is blocked → the agent pivots; a raw-mode prompt would
+    // corrupt the frame and stall an unattended loop) — see `build_agent`.
+    let use_tui = tui && std::io::stdout().is_terminal();
+    let agent = build_agent(
+        provider,
+        cfg,
+        AgentBuild {
+            prompted,
+            remember,
+            read_only,
+            stdin_approval: !use_tui,
+            loop_note: Some(autonomy::loop_system_note(read_only)),
+        },
+    )?
+    .with_recorder(recorder.clone());
+
+    if use_tui {
+        let summary = berserker::tui::run(
+            &agent,
+            &mut messages,
+            berserker::tui::TuiConfig {
+                recorder: Some(recorder.clone()),
+                markdown,
+                channel: channel.clone(),
+                model: cfg.model.clone(),
+                log,
+                auto: Some(berserker::tui::AutoConfig { budget, interval }),
+            },
+        )
+        .await?;
+        finalize_loop(
+            &store,
+            &id,
+            summary.terminal.as_ref(),
+            summary.loop_iterations as usize,
+        );
+        report_usage(cfg, Some(summary.usage));
+        return Ok(());
+    }
+
+    // Plain (non-TUI) orchestrator: re-run on the continued transcript, racing
+    // Ctrl-C, until a budget hits.
+    let mut tracker = Tracker::new(budget);
+    let mut total = Usage::default();
+    let terminal = 'outer: loop {
+        if let Some(hit) = tracker.hit() {
+            break Terminal::Exhausted(hit);
+        }
+        let n = tracker.iterations() + 1;
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Prompt,
+                &format!("[loop] iteration {n}"),
+                stderr_color()
+            )
+        );
+
+        // Continued transcript: from the 2nd pass on, nudge the agent to build on
+        // prior work (recorded at the loop's sequence, like the seed task).
+        if tracker.iterations() > 0 {
+            let nudge = Message::user(autonomy::LOOP_CONTINUE_NUDGE.to_string());
+            recorder.on_message(&nudge);
+            messages.push(nudge);
+        }
+
+        // A fresh sink per iteration (its buffers/flags start clean each pass).
+        let mut sink = TtySink::new(display, channel.clone());
+        // Run one iteration, racing Ctrl-C so the operator can stop mid-run.
+        let outcome = {
+            let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => res?,
+                _ = tokio::signal::ctrl_c() => {
+                    break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+                }
+            }
+        };
+        sink.finish();
+        total = add_usage(total, &outcome.usage);
+        if let Some(l) = log.as_mut() {
+            l.log_tokens(&outcome.usage, &cfg.model);
+            l.flush_turn();
+        }
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Dim,
+                &format!(
+                    "[loop] iteration {n} finished ({}, {} step(s))",
+                    stop_label(outcome.stop),
+                    outcome.steps
+                ),
+                stderr_color()
+            )
+        );
+
+        tracker.complete_iteration();
+
+        // Sleep between iterations (interruptible), unless the budget is now hit.
+        if tracker.hit().is_none()
+            && let Some(secs) = interval
+            && secs > 0
+        {
+            eprintln!(
+                "{}",
+                style::line(
+                    Role::Dim,
+                    &format!("[loop] sleeping {secs}s"),
+                    stderr_color()
+                )
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                _ = tokio::signal::ctrl_c() => {
+                    break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+                }
+            }
+        }
+    };
+
+    finalize_loop(&store, &id, Some(&terminal), tracker.iterations() as usize);
+    report_usage(cfg, Some(total));
+    Ok(())
+}
+
+/// Finalize a loop session and print the stop summary. The session stays `Running`
+/// (resumable) — 5a's loop never declares the goal `Done` (that is 5b's stop
+/// engine), so a budget/operator stop can always be resumed. Shared by the TUI and
+/// plain paths.
+fn finalize_loop(store: &Store, id: &str, terminal: Option<&Terminal>, iterations: usize) {
+    if let Err(e) = store.set_status(id, SessionStatus::Running) {
+        tracing::warn!(error = %e, "failed to finalize loop session status");
+    }
+    let reason = match terminal {
+        Some(Terminal::Exhausted(hit)) => hit.describe().to_string(),
+        Some(Terminal::Blocked(r)) => r.clone(),
+        Some(Terminal::Done) => "done".to_string(),
+        None => "stopped".to_string(),
+    };
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &format!("[loop] stopped: {reason} after {iterations} iteration(s)"),
+            stderr_color()
+        )
+    );
+    eprintln!("[loop] session {id} saved — resume with: berserker resume {id}");
+}
+
+/// Run a single loop iteration (one full agent run), teed through the log when one
+/// is open. Separated so the caller can race it against Ctrl-C.
+async fn run_one_iteration(
+    agent: &Agent<OpenAiCompatible>,
+    messages: &mut Vec<Message>,
+    sink: &mut TtySink,
+    log: Option<&mut LogSink>,
+) -> Result<RunOutcome, AgentError> {
+    match log {
+        Some(l) => {
+            let mut tee = TeeSink {
+                display: sink,
+                log: l,
+            };
+            agent.run(messages, &mut tee).await
+        }
+        None => agent.run(messages, sink).await,
+    }
+}
+
+/// A one-line summary of the loop's budget for the startup banner.
+fn describe_budget(budget: &Budget, interval: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    match budget.max_iterations {
+        Some(n) => parts.push(format!("max {n} iteration(s)")),
+        None => parts.push(format!(
+            "hard cap {} iterations",
+            autonomy::HARD_ITERATION_CAP
+        )),
+    }
+    if let Some(w) = budget.max_wall {
+        parts.push(format!("max wall {}s", w.as_secs()));
+    }
+    if let Some(d) = budget.deadline {
+        parts.push(format!(
+            "deadline {}",
+            d.format(&Rfc3339).unwrap_or_default()
+        ));
+    }
+    if let Some(iv) = interval {
+        parts.push(format!("interval {iv}s"));
+    }
+    format!("[loop] budget: {}", parts.join(" · "))
+}
+
+/// Short label for how a single iteration's agent run stopped.
+fn stop_label(stop: StopReason) -> &'static str {
+    match stop {
+        StopReason::Done => "answered",
+        StopReason::MaxSteps => "hit step budget",
+    }
+}
+
+/// Sum two usage tallies (the loop reports a session-cumulative total).
+fn add_usage(a: Usage, b: &Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        total_tokens: a.total_tokens + b.total_tokens,
+        prompt_cache_hit_tokens: a.prompt_cache_hit_tokens + b.prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens: a.prompt_cache_miss_tokens + b.prompt_cache_miss_tokens,
+    }
 }
 
 /// Load the editable system-prompt body and the persistent-memory layer from
@@ -712,6 +1169,8 @@ struct RunOpts {
     display: DisplayOpts,
     prompted: bool,
     remember: bool,
+    /// Drop the file-writing tools (`--read-only`).
+    read_only: bool,
     channel: Arc<RedactionChannel>,
     /// Use the full-screen TUI when possible (default; `--no-tui` turns it off).
     tui: bool,

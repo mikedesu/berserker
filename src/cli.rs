@@ -59,6 +59,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub remember: bool,
 
+    /// Drop the file-writing tools (write_file / edit_file, and `remember`) so the
+    /// agent can only read, search, fetch, and run commands — for observation /
+    /// monitoring loops. (Note: `shell` can still write via redirects like `>`.)
+    #[arg(long = "read-only", global = true)]
+    pub read_only: bool,
+
     /// Disable the full-screen TUI for `run`/`resume` and use plain streaming
     /// output. (The TUI is also skipped automatically when stdout is not a
     /// terminal, or when `--redacted` is set.)
@@ -123,6 +129,28 @@ pub enum Commands {
         /// Persist this run as a resumable session (prints the new session id).
         #[arg(long)]
         session: bool,
+    },
+    /// Autonomously re-run a task on a loop until a budget is hit or Ctrl-C.
+    ///
+    /// The transcript is *continued* across iterations (one resumable session):
+    /// each pass after the first injects a short "keep going" nudge so the agent
+    /// builds on prior work. Unattended by design — always uses the plain sink
+    /// (no TUI); pair with `--log` to keep a transcript.
+    Loop {
+        /// The task to carry out, repeated each iteration.
+        task: String,
+        /// Sleep this many seconds between iterations (default: none).
+        #[arg(long)]
+        interval: Option<u64>,
+        /// Stop after this many iterations (capped by a hard safety backstop).
+        #[arg(long = "max-iterations", value_name = "N")]
+        max_iterations: Option<u64>,
+        /// Stop after this much wall-clock time (e.g. 30m, 2h, 1h30m, 90s).
+        #[arg(long = "max-wall", value_name = "DUR")]
+        max_wall: Option<String>,
+        /// Stop at this absolute time (RFC3339, e.g. 2026-10-25T18:00:00Z).
+        #[arg(long, value_name = "TS")]
+        deadline: Option<String>,
     },
     /// Resume a persisted session, reloading its full transcript and continuing.
     Resume {

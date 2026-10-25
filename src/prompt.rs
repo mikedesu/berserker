@@ -145,6 +145,7 @@ pub fn prompt_diff(a: &str, b: &str) -> String {
 pub struct SystemPrompt {
     body: String,
     memory: Option<String>,
+    loop_note: Option<String>,
 }
 
 impl SystemPrompt {
@@ -152,6 +153,7 @@ impl SystemPrompt {
         SystemPrompt {
             body: body.into(),
             memory: None,
+            loop_note: None,
         }
     }
 
@@ -159,6 +161,15 @@ impl SystemPrompt {
     /// rendered between the body and the safety tails. `None`/empty = no layer.
     pub fn with_memory(mut self, memory: Option<String>) -> Self {
         self.memory = memory;
+        self
+    }
+
+    /// Attach a run-mode framing note (e.g. the `berserker loop` loop-mode note),
+    /// rendered after the memory layer and before the safety tails. `None`/empty =
+    /// no note. Carries its own header; it is operating context, not an instruction
+    /// that can displace the tails (which stay last).
+    pub fn with_loop_note(mut self, note: Option<String>) -> Self {
+        self.loop_note = note;
         self
     }
 
@@ -180,6 +191,15 @@ impl SystemPrompt {
             .map(|m| format!("{MEMORY_HEADER}\n\n{m}"));
         if let Some(block) = &memory_block {
             parts.push(block.as_str());
+        }
+        // Run-mode framing (e.g. loop mode), after memory and before the tails.
+        let loop_block = self
+            .loop_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        if let Some(block) = loop_block {
+            parts.push(block);
         }
         parts.push(INJECTION_DEFENSE_TAIL);
         parts.push(DOCTRINE_TAIL);
@@ -302,6 +322,26 @@ mod tests {
             .render();
         assert!(!none.contains(MEMORY_HEADER));
         assert!(!empty.contains(MEMORY_HEADER));
+        assert_eq!(none, empty);
+    }
+
+    #[test]
+    fn loop_note_renders_after_memory_and_before_tails() {
+        let rendered = SystemPrompt::new("BODY-MARKER")
+            .with_memory(Some("MEMORY-MARKER".into()))
+            .with_loop_note(Some("LOOP-NOTE-MARKER".into()))
+            .render();
+        let mem = rendered.find("MEMORY-MARKER").unwrap();
+        let note = rendered.find("LOOP-NOTE-MARKER").unwrap();
+        let inj = rendered.find(INJECTION_DEFENSE_TAIL).unwrap();
+        let doc = rendered.find(DOCTRINE_TAIL).unwrap();
+        // memory < loop note < injection tail < doctrine tail (tails still last)
+        assert!(mem < note && note < inj && inj < doc);
+        // Absent / empty note adds nothing.
+        let none = SystemPrompt::new("body").with_loop_note(None).render();
+        let empty = SystemPrompt::new("body")
+            .with_loop_note(Some("  \n ".into()))
+            .render();
         assert_eq!(none, empty);
     }
 

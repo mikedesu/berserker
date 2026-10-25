@@ -732,42 +732,167 @@ screen-capture is operator-run (needs a key + a real terminal).
 
 **Goal:** full-auto operation, safely gated.
 
-- [ ] **Loop mode:** run a prompt/task on an interval or until a condition.
-- [ ] **Goal mode:** pursue a stated objective, self-selecting steps until
-      done/blocked (codex-style).
-- [ ] **Full-auto research:** the continuous-hunt orchestrator as a native state
-      machine — pick highest-value lead, run the right hunt, go deeper before
-      quitting a lead, bank findings, checkpoint every step, **park** operator-
-      only decisions and pivot, never stop at the first result.
-- [ ] **Stop-condition engine (the core of safe autonomy):** per-step terminal
-      reasons `done` / `exhausted` (tried but cut off — *replannable*) / `blocked`;
-      a stagnation fingerprint (a direction repeated ≥3× with zero findings ⇒
-      pivot); a hard-floor (goal unmet + nothing running ⇒ must act); `prove_goal`
-      auto-completion; a **settlement wrap-up** that forces results to be written
-      before any budget cutoff. Three budgets: step-count, wall-clock, deadline.
-- [ ] **Operator PARK (handoff):** pause an action and surface it to the operator
-      for anything only they can settle (ambiguous scope, any VPN/region move, an
-      outward-facing submit/notify), then pivot — never block the whole run.
-- [ ] Wire §4 doctrine for **unattended** autonomy: per-host pacing (already in
-      `http_fetch`) + WAF cooldown, REPORT-before-NOTIFY, and **no autonomous
-      outward actions** (hard PARK). Scope here is an **optional leash** the
-      operator can switch on for unattended runs (confine active testing to the
-      authorized targets) — opt-in, never the mandatory gate it used to be
-      (removed 2026-10-23); interactive use stays un-gated.
-- [ ] Skill runner: load `SKILL.md` skills (compatible with your `skills/` **and**
-      ARTEX's), pack them behind one "skill" meta-tool with **reveal-on-invoke**
-      (body + any MCP/deferred tools unlocked only when invoked, to save context);
-      drive the Python hunt-skills as subprocess tools.
-- [ ] **Finding quality gate (reuse house discipline):** measured impact ("the
-      number with its denominator"), attacker-goal-achieved-end-to-end, dedupe vs
-      existing reports — mirror your `write-report` / adversarial-triage rules;
-      keep content-addressed evidence separate from disposable capture.
-- [ ] (op) Optional: post findings / coordinate via `agent-bbs` over HTTP.
-- [ ] Tests: a gate blocks an out-of-scope action; loop honors stop conditions;
-      a parked decision halts autonomy and surfaces to the operator.
+**Architecture (the shape of the whole phase):** the autonomy layer sits **above**
+`Agent::run` — an orchestrator repeatedly invokes the agent with evolving
+instructions, while a **code-owned** stop-condition engine enforces budgets, stop
+conditions, stagnation detection, and the operator-PARK handoff. This engine is the
+**Phase-5 analog of the redactor**: safety-critical, deterministic, the most-tested
+code in the phase. The model self-selects steps *within* each iteration; **code is
+the rail, never the reverse** (CLAUDE.md §4 immutable-surfaces principle). Every
+autonomy run is a **session** (Phase 3) — checkpointed per iteration, resumable; and
+a **redaction sink** (works under `--redacted`, logs via `--log`).
+
+**Prior art:** validated against ARTEX (`docs/prior-art-artex.md`) — its
+stop-condition taxonomy (`done`/`exhausted`/`blocked`), stagnation fingerprint,
+settlement wrap-up, and immutable-surfaces principle are the basis here. Clean-room
+Rust (ARTEX is AGPL Go) — ideas, not code.
+
+Build order — **six vertical slices**, each runnable, tests with the code. Per the
+plan-first rule, confirm each slice's "Decisions to confirm" before writing it.
+
+**Slice 5a — Loop mode + budget scaffolding (`berserker loop`).** ✅ **DONE
+(uncommitted; 217 lib + 10 bin tests, `clippy -D` + `fmt` clean).** The simplest
+autonomy, and the budget primitives everything else reuses.
+- [x] New `autonomy` module (`src/autonomy.rs`): `Budget { max_iterations, max_wall,
+      deadline }` (any combination; the first to trip wins; `is_bounded`) + `Tracker`
+      (start `Instant` + iteration count; `complete_iteration`, `hit()` delegating to
+      a **pure `hit_at(elapsed, now)`** so the math is testable without sleeping) +
+      `BudgetHit { Iterations, Wall, Deadline, HardCap }` (`describe()`), and the
+      outer-loop terminal taxonomy `Terminal { Done, Exhausted(BudgetHit),
+      Blocked(String) }` (distinct from `agent::StopReason` and `context::Budget`).
+      `HARD_ITERATION_CAP` (10_000) is an **always-on backstop** — checked first, so
+      even a no-budget loop (or an over-large `--max-iterations`) can't spin forever;
+      a code-owned rail, not a user knob. Pure `should_continue(&Tracker)`;
+      `parse_duration` (`90s`/`30m`/`2h`/`1h30m`/`1d`; a bare number = seconds).
+- [x] `berserker loop "<task>" [--interval <secs>] [--max-iterations N] [--max-wall
+      <dur>] [--deadline <rfc3339>]`: re-run the task each iteration on a **continued
+      transcript** (operator decision 2026-10-24 — one growing, resumable session; a
+      short "keep going" nudge (`LOOP_CONTINUE_NUDGE`) is injected from the 2nd pass
+      so the agent builds on prior work rather than restarting from a clean context),
+      optionally sleeping `--interval` between, checkpointing every message/step,
+      until a budget hits or Ctrl-C (both the iteration and the sleep race Ctrl-C).
+      **Always persists a session** + optional `--log` tee. Reuses the extracted
+      `build_agent` helper (shared with `run_agent`). The code-owned `Tracker` is the
+      rail; the model only chooses what to do *within* an iteration. In 5a the loop
+      reaches `Exhausted` (a budget) or `Blocked` (Ctrl-C) — never `Done` (goal
+      completion is 5b's stop engine), so a stopped loop stays `Running` (resumable).
+- [x] **TUI loop view — default for `loop` (operator decision 2026-10-24, built as a
+      5a follow-on):** taught `tui::run` an **autonomous mode** (its args bundled into
+      `TuiConfig { .., auto: Some(AutoConfig { budget, interval }) }`; both callers
+      share the struct). Instead of going Idle and waiting for typed input, the driver
+      auto-advances — after each turn it runs the same code-owned `Tracker`
+      (complete → budget check → optional interruptible sleep via `sleep_or_interrupt`,
+      which shows a **live 1-second `next iteration in m:ss` countdown** against an
+      absolute deadline → inject `LOOP_CONTINUE_NUDGE` → next turn). Ctrl-C/Esc at any time (including
+      during the sleep) stops → `Terminal::Blocked`; a budget hit → `Exhausted` (both
+      surfaced in `TurnsSummary.terminal`). **When the loop ends for any reason it does
+      NOT exit the TUI — it flips off auto mode and hands control to the operator in
+      interactive mode (the TUI stays up for follow-ups; Ctrl-C/Esc then quits); only
+      the plain `--no-tui` loop exits on the budget** (operator feedback 2026-10-24:
+      the TUI exiting after the last iteration was wrong). The input pane shows a loop
+      status line (no editor), the footer the auto-loop controls, the title reads
+      `loop`. `loop`
+      picks TUI vs plain exactly as `run` does (`!--no-tui && is_terminal()`); the
+      plain streaming sink remains for `--no-tui` / non-TTY (unattended / piped).
+      **Approver-by-display-mode (bug fix, found in live loop use — the stdin
+      approval prompt corrupted the TUI frame and stalled the unattended loop):** the
+      interactive `StdinApprover` can't run under the raw-mode TUI, so the TUI uses
+      the fail-closed `DenyingApprover` — an `Ask` (e.g. an out-of-workspace write) is
+      blocked and the agent pivots (it can still write inside the workspace silently).
+      `--no-tui` keeps the interactive stdin approver; `build_agent` selects the
+      approver from the resolved display mode.
+- [x] **Loop guidance + `--read-only` (operator decision 2026-10-24 — the agent
+      over-built a persistent tracker because it had no idea it was in a loop):** a
+      loop-mode system-prompt note (`autonomy::loop_system_note`, via
+      `SystemPrompt::with_loop_note`, rendered after memory and before the tails)
+      tells the agent it is in a repeating loop whose conversation is its memory of
+      prior runs — so it observes + reports incremental change rather than building
+      persistent tooling; the continue-nudge was reframed the same way. New **global
+      `--read-only`** drops the file-writing tools (`write_file`/`edit_file` +
+      `remember`) for observation / monitoring loops (`shell` can still write via
+      redirects — a documented gap); `build_agent` gates the registry on it and the
+      read-only note states the restriction to the model.
+- [x] Tests (10 autonomy + 3 TUI + 1 prompt; incl. the `fmt_remaining` countdown
+      formatter): budget math per limit
+      (iterations/wall/deadline + the hard-cap backstop, incl. the
+      over-large-`max_iterations` clamp and first-limit-wins ordering); exactly-N
+      iterations; `should_continue`; `parse_duration` units/compounds + rejections;
+      `Terminal` variants distinct; the TUI auto-mode render (loop status + footer vs
+      the interactive hint); `TurnsSummary.terminal` default; and `with_loop_note`
+      placement (after memory, before the tails). The live loop is operator-run.
+- Out of scope (noted): loop-specific `resume` UX (a loop session resumes via the
+  existing interactive `resume`); iteration markers inside the `--log`; evolving
+  per-iteration instructions + the stop-condition engine (5b).
+
+**Slice 5b — Goal mode + the stop-condition engine (`berserker hunt --goal`).** The
+core of safe autonomy.
+- [ ] `StopEngine` (code-owned, pure, tested): after each iteration it consumes a
+      structured self-assessment + run state → continue / `Done` / `Exhausted` /
+      `Blocked`. Includes the **stagnation fingerprint** (a `next_focus` direction
+      repeated ≥3× with zero new findings ⇒ force a *pivot*, not a stop), the
+      **hard-floor** (goal unmet + nothing in progress ⇒ must act), and **`prove_goal`**
+      (the goal is met only when backed by evidence / a banked finding — an LLM
+      "done" claim alone never completes it).
+- [ ] Orchestrator: each iteration runs `Agent::run` toward the goal, then asks the
+      model for a **structured self-assessment** (`{status, progress, next_focus,
+      findings[]}`), parsed **fail-safe** (unparseable ⇒ treat as continue, capped);
+      the engine decides; on pivot the next instruction is reframed.
+- [ ] **Settlement wrap-up:** before any budget cutoff, force a final "write up what
+      you found" iteration so results are banked, never lost to a hard stop.
+- [ ] Tests: stop taxonomy from assessments; stagnation pivots at the 3rd repeat;
+      hard-floor fires; `prove_goal` rejects an unevidenced "done"; settlement runs
+      before cutoff; an unparseable assessment degrades safely.
+
+**Slice 5c — Full-auto research orchestrator + operator PARK + unattended doctrine.**
+- [ ] Lead/hunt state: pick the highest-value lead, go **deeper** before abandoning
+      one (never stop at the first result), pivot on stagnation, bank findings as it
+      goes.
+- [ ] **Operator PARK:** an action only the operator can settle (ambiguous scope, any
+      VPN/region move, an outward submit/notify) records a parked item and **pivots**
+      (never blocks the whole run); `berserker parked` lists them; resume approves.
+      Code-owned — no autonomous outward action can bypass PARK (pinned by a test).
+- [ ] Unattended doctrine: per-host pacing (already in `http_fetch`) + WAF cooldown,
+      REPORT-before-NOTIFY. **Optional scope leash** (`--leash` / `[autonomy].leash`)
+      confines *active testing* to authorized targets for unattended runs — **opt-in,
+      never the mandatory gate** (removed 2026-10-23); interactive use stays un-gated.
+- [ ] Tests: PARK blocks an outward action + pivots + surfaces; the leash (when on)
+      blocks out-of-scope active testing and is **off by default**; WAF cooldown backs off.
+
+**Slice 5d — Skill runner (SKILL.md meta-tool).**
+- [ ] Load `SKILL.md` skills (compatible with `../skills/` **and** ARTEX's), packed
+      behind one `skill` meta-tool with **reveal-on-invoke** (the body + any extra
+      tools unlock only when invoked, to save context); drive the Python hunt-skills
+      as subprocess tools (isolated `-I`, output bounded + sanitized = data, not
+      instructions).
+- [ ] Tests: skill discovery/parse; reveal-on-invoke injects the body once; a skill
+      subprocess runs confined and its output is bounded.
+
+**Slice 5e — Finding quality gate + findings persistence.**
+- [ ] `findings` table (session-scoped) + a **content-addressed evidence dir**,
+      separate from disposable capture. A finding records measured impact ("the
+      number with its denominator"), the attacker goal achieved end-to-end, and a
+      dedupe key.
+- [ ] Quality gate (mirrors the house `write-report` / adversarial-triage rules):
+      reject findings without measured impact / end-to-end proof; dedupe vs existing.
+- [ ] Tests: the gate rejects a thin finding; dedupe collapses repeats; evidence is
+      content-addressed and survives independent of capture.
+
+**Slice 5f — (op) optional agent-bbs posting.** Post findings / coordinate via
+`agent-bbs` over HTTP — operator-driven, **never autonomous** (an outward action ⇒ PARK).
 
 **Done when:** `berserker hunt --goal "…"` runs a real, gated, resumable hunt on a
 program and banks a draft finding without crossing a doctrine line.
+
+**Decisions (RESOLVED 2026-10-24 via AskUserQuestion; later slices confirm their
+own: findings schema in 5e, PARK UX in 5c, SKILL.md format in 5d):**
+- Orchestration intelligence ⟶ **model self-assessment with code-enforced rails**:
+  the model judges progress + proposes the next focus each iteration; budgets,
+  stagnation, `prove_goal`, and PARK are hard code it cannot override (ARTEX shape +
+  the CLAUDE.md §4 immutable-surfaces thesis).
+- Command surface ⟶ **`loop` + `hunt` subcommands** (not flags on `run`), keeping the
+  interactive `run`/TUI path separate from the unattended-autonomy commands.
+- Start ⟶ **5a (loop mode) first**, then layer the stop-engine (5b) on its budget +
+  orchestrator scaffolding.
 
 ## Phase 6 — Branding, polish, packaging
 
