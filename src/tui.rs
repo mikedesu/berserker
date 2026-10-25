@@ -37,7 +37,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
@@ -50,6 +50,8 @@ use crate::logging::LogSink;
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
 use crate::session::Recorder;
+use crate::skills::SkillMeta;
+use crate::slash::{self, PaletteAction, SlashCommand, SlashKind, SlashOutcome};
 use crate::style::Role;
 
 /// Smallest terminal the panes render in; below this we show a notice instead.
@@ -86,6 +88,8 @@ pub enum UiEvent {
         threshold: Option<u64>,
         window: u64,
     },
+    /// The current turn's running token usage (for the live footer cost).
+    Usage(Usage),
     Compaction {
         folded: usize,
         summary_tokens: u64,
@@ -139,6 +143,9 @@ impl EventSink for TuiSink {
             threshold,
             window,
         });
+    }
+    fn on_usage(&mut self, usage: &Usage) {
+        self.send(UiEvent::Usage(*usage));
     }
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.send(UiEvent::Compaction {
@@ -248,6 +255,16 @@ pub struct App {
     /// A short status line for auto mode (e.g. "iteration 3 — running", "sleeping
     /// 300s — Ctrl-C stops"), shown in the input pane. `None` in interactive mode.
     status: Option<String>,
+    /// The slash-command registry (built-ins + one per discovered skill). Empty ⇒ the
+    /// palette never opens (e.g. `App::default`/tests). Set by [`run`] from the config.
+    commands: Vec<SlashCommand>,
+    /// The highlighted row in the open palette (into the filtered matches).
+    palette_sel: usize,
+    /// The current turn's running token usage (updated live via `on_usage`), shown
+    /// in the footer cost **on top of** `usage` (completed turns) so the estimate
+    /// climbs during a long multi-step turn, not only when it ends. Reset at each
+    /// turn boundary (the authoritative turn total is folded into `usage` there).
+    turn_usage: Usage,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -278,6 +295,9 @@ impl Default for App {
             auto: false,
             hunt: false,
             status: None,
+            commands: Vec::new(),
+            palette_sel: 0,
+            turn_usage: Usage::default(),
         }
     }
 }
@@ -309,6 +329,7 @@ impl App {
                     summary_tokens,
                 } => l.on_compaction(*folded, *summary_tokens),
                 UiEvent::Trim { dropped } => l.on_trim(*dropped),
+                UiEvent::Usage(_) => {} // token totals are logged at the turn boundary
             }
         }
         match ev {
@@ -350,6 +371,9 @@ impl App {
                 Role::Error,
                 format!("trimmed {dropped} oldest msg(s) to fit"),
             )),
+            // The turn's running usage — drives the live footer cost (added on top of
+            // `usage`, the total of completed turns).
+            UiEvent::Usage(u) => self.turn_usage = u,
         }
     }
 
@@ -471,6 +495,116 @@ impl App {
             .find(|b| b.kind == ConvKind::Answer)
             .map(|b| b.text.clone())
     }
+
+    /// Is the slash-command palette open? Only in interactive idle, when there are
+    /// commands, and the (single-line) input starts with `/`.
+    fn palette_open(&self) -> bool {
+        self.mode == Mode::Idle
+            && !self.commands.is_empty()
+            && self.input.lines().len() == 1
+            && self
+                .input
+                .lines()
+                .first()
+                .is_some_and(|l| l.starts_with('/'))
+    }
+
+    /// The filter query — the text after `/`, up to the first space.
+    fn palette_query(&self) -> String {
+        let line = self.input.lines().first().cloned().unwrap_or_default();
+        let after = line.strip_prefix('/').unwrap_or("");
+        after.split_whitespace().next().unwrap_or("").to_string()
+    }
+
+    /// The commands matching the current query (prefix then substring).
+    fn palette_matches(&self) -> Vec<&SlashCommand> {
+        slash::filter_commands(&self.commands, &self.palette_query())
+    }
+
+    /// Move the palette selection (wrapping), clamped to the match count.
+    fn palette_move(&mut self, delta: i32) {
+        let n = self.palette_matches().len();
+        if n == 0 {
+            self.palette_sel = 0;
+            return;
+        }
+        let cur = self.palette_sel.min(n - 1) as i32;
+        self.palette_sel = (cur + delta).rem_euclid(n as i32) as usize;
+    }
+
+    /// Reset the selection to the top (after the filter changes on an edit).
+    fn palette_reset(&mut self) {
+        self.palette_sel = 0;
+    }
+
+    /// Tab-complete the input to the selected command name (+ a trailing space).
+    fn palette_complete(&mut self) {
+        let name = {
+            let matches = self.palette_matches();
+            if matches.is_empty() {
+                return;
+            }
+            matches[self.palette_sel.min(matches.len() - 1)]
+                .name
+                .clone()
+        };
+        self.input = fresh_input();
+        self.input.insert_str(format!("/{name} "));
+    }
+
+    /// Run the selected command (Enter). Returns what the run loop should do.
+    fn palette_run(&mut self) -> PaletteRun {
+        let line = self.input.lines().first().cloned().unwrap_or_default();
+        // Resolve the selected command + its args (text after the first token).
+        let resolved = {
+            let matches = self.palette_matches();
+            if matches.is_empty() {
+                None
+            } else {
+                let cmd = matches[self.palette_sel.min(matches.len() - 1)].clone();
+                let after = line.strip_prefix('/').unwrap_or("");
+                let args = after
+                    .split_once(char::is_whitespace)
+                    .map(|x| x.1)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                Some((cmd, args))
+            }
+        };
+        let Some((cmd, args)) = resolved else {
+            // No match ⇒ the typed `/`-line is not a command; send it verbatim.
+            return PaletteRun::Submit(self.take_input());
+        };
+        match slash::run_command(&cmd, &args, &self.commands) {
+            SlashOutcome::Quit => PaletteRun::Quit,
+            SlashOutcome::ClearInput => {
+                self.clear_input();
+                PaletteRun::Handled
+            }
+            SlashOutcome::Note(n) => {
+                self.clear_input();
+                for l in n.lines() {
+                    self.note(Role::Prompt, l.to_string());
+                }
+                PaletteRun::Handled
+            }
+            SlashOutcome::Steer(text) => {
+                let _ = self.take_input(); // drop the command line; send the steer prompt
+                PaletteRun::Submit(text)
+            }
+            SlashOutcome::SendLiteral => PaletteRun::Submit(self.take_input()),
+        }
+    }
+}
+
+/// What [`App::palette_run`] resolved to, for the run loop to act on.
+enum PaletteRun {
+    Quit,
+    /// Send this text to the model as a user turn.
+    Submit(String),
+    /// Already applied in place (a note printed / the input cleared).
+    Handled,
 }
 
 /// Resolve a key to an [`Action`] given the mode and whether the input is empty.
@@ -698,7 +832,14 @@ fn footer_line(app: &App) -> Line<'static> {
     // for a long autonomous hunt, whose first iteration can run for minutes before
     // it reports any usage; the earlier `usage > 0` gate made the cost look absent
     // for that whole stretch. No target data — safe to leave unmasked, like ctx.
-    if let Some(cost) = crate::pricing::estimate_usd(&app.model, &app.usage) {
+    // Price completed turns (`usage`) **plus** the current turn's running usage
+    // (`turn_usage`), so the estimate climbs step-by-step during a long multi-step
+    // turn instead of only jumping when the turn finishes. At a turn boundary the
+    // authoritative total is folded into `usage` and `turn_usage` is reset, so there
+    // is no double-count.
+    let mut priced = app.usage;
+    add_usage(&mut priced, &app.turn_usage);
+    if let Some(cost) = crate::pricing::estimate_usd(&app.model, &priced) {
         // Running cost gets its own highlight (yellow/gold) so it stands out from
         // the dim footer chrome; still not target data, so it is never redacted.
         spans.push(Span::styled(
@@ -844,6 +985,78 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     }
 
     frame.render_widget(Paragraph::new(footer_line(app)), footer);
+
+    // Slash-command palette: a floating autocomplete menu above the input, rendered
+    // last so it overlays the panes. Static operator config (command/skill names +
+    // summaries) ⇒ not redacted (the typed query stays masked in the input box).
+    if app.palette_open() {
+        render_palette(frame, app, input);
+    }
+}
+
+/// Render the slash-command palette popup, anchored directly above `input_area`.
+fn render_palette(frame: &mut ratatui::Frame, app: &App, input_area: Rect) {
+    let area = frame.area();
+    let matches = app.palette_matches();
+    const MAX_ROWS: usize = 8;
+    let more = matches.len().saturating_sub(MAX_ROWS);
+
+    let mut lines: Vec<Line> = Vec::new();
+    if matches.is_empty() {
+        lines.push(Line::styled(
+            "no matching command — Enter sends as a message",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        let sel = app.palette_sel.min(matches.len() - 1);
+        for (i, c) in matches.iter().take(MAX_ROWS).enumerate() {
+            let selected = i == sel;
+            let marker = if selected { "▸ " } else { "  " };
+            let name_style = if selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let tag = if c.kind == SlashKind::Skill {
+                " ·skill"
+            } else {
+                ""
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{marker}/{}", c.name), name_style),
+                Span::styled(tag, Style::default().fg(Color::Magenta)),
+                Span::styled(
+                    format!("  {}", one_line(&c.summary, 44)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        }
+        if more > 0 {
+            lines.push(Line::styled(
+                format!("  … +{more} more"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+
+    let height = (lines.len() as u16 + 2).min(area.height); // +2 for the border
+    let width = area.width.saturating_sub(2).clamp(24, 64);
+    let x = area.x + 1;
+    let y = input_area.y.saturating_sub(height);
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" / commands ");
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 /// A borderless pane header: the label in bold, cyan when the pane has focus and
@@ -971,6 +1184,9 @@ pub struct TuiConfig {
     pub log: Option<LogSink>,
     /// `Some` ⇒ autonomous loop mode (auto-advance on the budget); `None` ⇒ interactive.
     pub auto: Option<AutoConfig>,
+    /// Discovered skills, for the slash-command palette (one `/<skill-name>` each).
+    /// Empty ⇒ only the built-in commands; the palette still works.
+    pub skills: Vec<SkillMeta>,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -995,6 +1211,27 @@ fn add_usage(acc: &mut Usage, u: &Usage) {
     acc.total_tokens += u.total_tokens;
     acc.prompt_cache_hit_tokens += u.prompt_cache_hit_tokens;
     acc.prompt_cache_miss_tokens += u.prompt_cache_miss_tokens;
+}
+
+/// Submit one operator turn: echo it in the transcript, register it with the
+/// redaction channel (so the model quoting it back stays masked), log it, record it,
+/// and append it to the request. Shared by the plain Enter path and the slash-command
+/// palette (a skill steer / a literal `/`-line send both flow through here). The
+/// caller sets `pending_turn = true` to run it.
+fn submit_turn(
+    app: &mut App,
+    recorder: &Option<Arc<dyn Recorder>>,
+    messages: &mut Vec<Message>,
+    text: String,
+) {
+    app.push_user(&text);
+    app.channel.note_operator_input(&text);
+    app.log_user_turn(&text);
+    let m = Message::user(text);
+    if let Some(r) = recorder {
+        r.on_message(&m);
+    }
+    messages.push(m);
 }
 
 /// How a single turn ended.
@@ -1024,6 +1261,7 @@ pub async fn run<P: Provider>(
         model,
         log,
         auto,
+        skills,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -1032,6 +1270,7 @@ pub async fn run<P: Provider>(
     app.channel = channel;
     app.model = model;
     app.log = log;
+    app.commands = slash::build_commands(&skills);
     app.auto = auto.is_some();
     app.hunt = auto.as_ref().is_some_and(|a| a.hunt);
     if app.auto {
@@ -1073,7 +1312,10 @@ pub async fn run<P: Provider>(
             match &turn_end {
                 TurnEnd::Done(o) => {
                     add_usage(&mut summary.usage, &o.usage);
-                    add_usage(&mut app.usage, &o.usage); // drives the footer cost
+                    add_usage(&mut app.usage, &o.usage); // the authoritative turn total
+                    // The running total is now folded into `usage`; clear it so the
+                    // footer doesn't count this turn twice while idle.
+                    app.turn_usage = Usage::default();
                     summary.turns += 1;
                     summary.last_stop = Some(o.stop);
                     app.note_tokens(&o.usage);
@@ -1083,6 +1325,7 @@ pub async fn run<P: Provider>(
                     app.log_turn_end(Some(&o.usage));
                 }
                 TurnEnd::Cancelled => {
+                    app.turn_usage = Usage::default();
                     app.note(Role::Blocked, "turn cancelled by operator");
                     // Keep roles alternating for the next request.
                     let m = Message::assistant("[interrupted by the operator]");
@@ -1093,6 +1336,7 @@ pub async fn run<P: Provider>(
                     app.log_turn_end(None);
                 }
                 TurnEnd::Failed => {
+                    app.turn_usage = Usage::default();
                     // Error already surfaced in the activity pane; flush the log.
                     app.log_turn_end(None);
                 }
@@ -1364,6 +1608,33 @@ pub async fn run<P: Provider>(
             Some(Ok(Event::Key(key)))
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
             {
+                let ctrl_c =
+                    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+                if app.palette_open() && !ctrl_c {
+                    // Slash-command palette is open: navigate / run / complete /
+                    // dismiss instead of the ordinary editor bindings. (Ctrl-C above
+                    // still quits.) A run may quit, submit a turn, or just note.
+                    match slash::palette_key(key.code) {
+                        PaletteAction::Up => app.palette_move(-1),
+                        PaletteAction::Down => app.palette_move(1),
+                        PaletteAction::Dismiss => app.clear_input(),
+                        PaletteAction::Complete => app.palette_complete(),
+                        PaletteAction::Edit => {
+                            app.edit(key);
+                            app.palette_reset();
+                        }
+                        PaletteAction::Run => match app.palette_run() {
+                            PaletteRun::Quit => break 'outer,
+                            PaletteRun::Submit(text) if !text.trim().is_empty() => {
+                                submit_turn(&mut app, &recorder, messages, text);
+                                pending_turn = true;
+                            }
+                            PaletteRun::Submit(_) | PaletteRun::Handled => {}
+                        },
+                    }
+                    guard.draw(&app)?;
+                    continue;
+                }
                 match classify(key, app.mode, app.input_empty()) {
                     Action::Quit => break 'outer,
                     Action::Submit => {
@@ -1373,16 +1644,7 @@ pub async fn run<P: Provider>(
                         } else {
                             let text = app.take_input();
                             if !text.trim().is_empty() {
-                                app.push_user(&text);
-                                // Mask this prompt wherever the model quotes it back
-                                // in later agent output, not just in the echo above.
-                                app.channel.note_operator_input(&text);
-                                app.log_user_turn(&text);
-                                let m = Message::user(text);
-                                if let Some(r) = &recorder {
-                                    r.on_message(&m);
-                                }
-                                messages.push(m);
+                                submit_turn(&mut app, &recorder, messages, text);
                                 pending_turn = true;
                             }
                         }
@@ -2265,6 +2527,44 @@ mod tests {
     }
 
     #[test]
+    fn footer_cost_climbs_with_live_turn_usage_before_turn_end() {
+        // The operator's bug: during a long multi-step turn `usage` (completed turns)
+        // is still zero, so the footer cost stayed ~$0.000000 even as ctx% climbed.
+        // The live `turn_usage` (per-step `on_usage`) must drive the estimate now.
+        let mut app = App::new();
+        app.model = "deepseek-flash".to_string();
+        app.mode = Mode::Running;
+        assert_eq!(app.usage.total_tokens, 0);
+        assert!(frame_string(&app, 100, 24).contains("~$0.000000")); // baseline
+
+        // A step reports usage mid-turn (before the turn ends / RunOutcome arrives).
+        app.apply(UiEvent::Usage(Usage {
+            prompt_tokens: 500_000,
+            completion_tokens: 50_000,
+            total_tokens: 550_000,
+            prompt_cache_miss_tokens: 500_000,
+            ..Default::default()
+        }));
+        assert_eq!(app.turn_usage.total_tokens, 550_000);
+        let s = frame_string(&app, 100, 24);
+        assert!(s.contains("~$"), "cost span missing: {s}");
+        assert!(
+            !s.contains("~$0.000000"),
+            "cost did not climb with live turn usage: {s}"
+        );
+
+        // Turn boundary folds the authoritative total into `usage` and clears the
+        // live running total, so idle doesn't double-count.
+        app.usage = app.turn_usage;
+        app.turn_usage = Usage::default();
+        let idle = frame_string(&app, 100, 24);
+        assert!(
+            idle.contains("~$"),
+            "cost should persist after the turn: {idle}"
+        );
+    }
+
+    #[test]
     fn report_assessment_notes_status_and_findings() {
         let mut app = App::new();
         let a = crate::autonomy::parse_assessment(
@@ -2303,5 +2603,84 @@ mod tests {
         assert_eq!(fmt_remaining(Duration::from_secs(3661)), "1:01:01");
         // Sub-second remainder rounds up, so it reads 0:02 rather than 0:01/0:00.
         assert_eq!(fmt_remaining(Duration::from_millis(1500)), "0:02");
+    }
+
+    fn a_skill(name: &str, desc: &str) -> crate::skills::SkillMeta {
+        crate::skills::SkillMeta {
+            name: name.into(),
+            description: desc.into(),
+            dir: std::path::PathBuf::from("/s").join(name),
+            skill_md: std::path::PathBuf::from("/s").join(name).join("SKILL.md"),
+        }
+    }
+
+    fn with_commands(input: &str) -> App {
+        let mut app = App::new();
+        app.commands = slash::build_commands(&[a_skill("xss-hunt", "Find, prove XSS")]);
+        app.mode = Mode::Idle;
+        if !input.is_empty() {
+            app.input.insert_str(input);
+        }
+        app
+    }
+
+    #[test]
+    fn palette_open_requires_slash_single_line_and_idle() {
+        assert!(!with_commands("").palette_open()); // empty input
+        assert!(with_commands("/he").palette_open()); // slash + idle
+        assert!(!with_commands("hello").palette_open()); // no leading slash
+        let mut running = with_commands("/he");
+        running.mode = Mode::Running;
+        assert!(!running.palette_open()); // not while a turn runs
+        let mut no_cmds = with_commands("/he");
+        no_cmds.commands.clear();
+        assert!(!no_cmds.palette_open()); // nothing to offer
+    }
+
+    #[test]
+    fn palette_matches_filter_and_move_wraps() {
+        let mut app = with_commands("/s"); // prefix of "skills"
+        assert!(app.palette_matches().iter().any(|c| c.name == "skills"));
+        // Selection wraps within the match set.
+        let n = app.palette_matches().len();
+        app.palette_sel = 0;
+        app.palette_move(-1);
+        assert_eq!(app.palette_sel, n - 1);
+        app.palette_move(1);
+        assert_eq!(app.palette_sel, 0);
+    }
+
+    #[test]
+    fn palette_run_steers_a_skill_with_args() {
+        let mut app = with_commands("/xss-hunt acme.com");
+        match app.palette_run() {
+            PaletteRun::Submit(t) => {
+                assert_eq!(t, "Use the \"xss-hunt\" skill now. acme.com");
+            }
+            _ => panic!("expected a steering submit"),
+        }
+    }
+
+    #[test]
+    fn palette_run_quit_and_clear_builtins() {
+        assert!(matches!(
+            with_commands("/quit").palette_run(),
+            PaletteRun::Quit
+        ));
+        let mut clear = with_commands("/clear");
+        assert!(matches!(clear.palette_run(), PaletteRun::Handled));
+        assert!(clear.input_empty()); // the input was cleared
+    }
+
+    #[test]
+    fn palette_popup_renders_matches_only_on_slash() {
+        // Slash input ⇒ the floating palette shows (its border title + a command).
+        let on = frame_string(&with_commands("/"), 80, 24);
+        assert!(on.contains("commands"), "palette title missing");
+        assert!(on.contains("/help"), "a command row missing");
+        assert!(on.contains("xss-hunt"), "the skill command missing");
+        // Ordinary text ⇒ no popup.
+        let off = frame_string(&with_commands("hello"), 80, 24);
+        assert!(!off.contains("commands"), "palette showed without a slash");
     }
 }

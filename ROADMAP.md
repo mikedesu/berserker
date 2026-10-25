@@ -1032,10 +1032,11 @@ ROADMAP's original "subprocess tools, isolated `-I`" would **break them** — dr
   **explicit `--skills-dir` + `[skills].dirs` + `$BERSERKER_SKILLS_DIR`**, registered
   only when configured + found (no `~/.config/berserker/skills` auto-default).
 
-**Slice 5h — Interactive TUI slash-command palette.** *(Planned 2026-10-25; a TUI
-interlude, **built out of label order — now, ahead of 5e** — at operator request:
+**Slice 5h — Interactive TUI slash-command palette.** ✅ **DONE (uncommitted; 286 lib
++ 10 bin tests, `clippy -D` + `fmt` clean).** *(A TUI interlude at operator request:
 they want the TUI to let the operator manually invoke slash-commands, including
-skills.)* **Grounding:** the TUI has **no** slash system today — on Enter the input
+skills. Planned ahead of 5e, but the operator chose to build 5e first, so this landed
+right after 5e.)* **Grounding:** the TUI had **no** slash system — on Enter the input
 box sends its text **verbatim** as a `Message::user` turn (`tui.rs` Submit path); the
 only slash commands anywhere are three hardcoded `repl` meta-commands (`/exit`,
 `/quit`, `/reset`), and skills are a **model-invoked** tool with no operator-facing
@@ -1046,38 +1047,44 @@ the TUI Submit path (intercept when the input starts with `/`). **Decisions (RES
 skills as one source** (not skills-only); skill semantics ⟶ **steer the agent**
 (inject a user turn → the model calls the existing 5d `skill` tool — not a direct
 runbook force-load); timing ⟶ **now, its own slice** (then 5e resumes).
-- [ ] `src/slash.rs` (new; pure/testable, the logic core): `SlashCommand {name,
+- [x] `src/slash.rs` (new; pure/testable, the logic core): `SlashCommand {name,
       summary, kind: Builtin|Skill}` + `build_commands(&[SkillMeta]) -> Vec<SlashCommand>`
       (built-ins `/help`, `/clear`, `/skills`, `/quit` + one `/<skill-name>` per
-      discovered skill, summary = its catalog description). `filter_commands(&cmds,
-      query)` (case-insensitive, prefix-then-substring; `/` alone lists all).
-      `dispatch(input, &cmds) -> SlashOutcome {Note(String)|ClearInput|Quit|
-      Steer(String)|SendLiteral}` — a skill ⟶ `Steer("Use the \"<name>\" skill. <args>")`;
-      a `/`-line whose first token matches **no** command ⟶ `SendLiteral` (so `/etc/…`
-      or `/`-leading prose still reaches the model — the palette only *captures* real
-      commands). `palette_key(key) -> PaletteAction {Up|Down|Run|Complete|Dismiss|Edit}`.
-- [ ] `src/tui.rs`: `App` gains `commands: Vec<SlashCommand>` + `palette_sel` + helpers
-      `palette_open()` (idle && input starts with `/`), `palette_matches()`, clamp on
-      filter change. The idle key arm, when `palette_open`, routes ↑/↓/Enter/Tab/Esc via
-      `palette_key` (overriding scroll/submit/focus **only** while open); `Enter` →
-      `dispatch` → map the outcome to effects, where `Steer`/`SendLiteral` reuse the
-      **existing** submit block (`push_user`→`note_operator_input`→log→`Message::user`→
-      `pending_turn`). Non-`/` input: **unchanged** (zero regression). Render an overlay
-      popup above the input pane (`Clear` + list, selected row highlighted, height-capped
-      with a "+N more", a "no command — Enter sends as a message" hint on no match).
-- [ ] Thread skills into the TUI (small 5d refactor, single source of truth): discover
-      once in `run_agent`/`run_loop`/`run_hunt`, pass the `Vec<SkillMeta>` into both
-      `AgentBuild` (so `build_agent` registers `SkillTool` from the passed list instead
-      of re-discovering) **and** `TuiConfig` (to build the palette). `--no-tui`/non-TTY:
-      no palette (documented).
-- [ ] Redaction: the popup lists **static operator config** (command/skill names +
+      discovered skill, summary = the skill description condensed to its first sentence).
+      `filter_commands(&cmds, query)` (case-insensitive, prefix-then-substring; `/` alone
+      lists all). `dispatch(input, &cmds) -> SlashOutcome {Note(String)|ClearInput|Quit|
+      Steer(String)|SendLiteral}` + `run_command(&cmd, args, &cmds)` (the resolved core
+      the TUI calls with the selected command) — a skill ⟶ `Steer("Use the \"<name>\"
+      skill now. <args>")`; a `/`-line whose first token matches **no** command ⟶
+      `SendLiteral` (so `/etc/…` or `/`-leading prose still reaches the model — the
+      palette only *captures* real commands). `palette_key(code) -> PaletteAction
+      {Up|Down|Run|Complete|Dismiss|Edit}`.
+- [x] `src/tui.rs`: `App` gains `commands: Vec<SlashCommand>` + `palette_sel` + helpers
+      `palette_open()` (idle && single-line input starts with `/` && commands non-empty),
+      `palette_query`/`palette_matches`/`palette_move` (wrapping)/`palette_reset` (on
+      edit)/`palette_complete` (Tab)/`palette_run` (→ a `PaletteRun {Quit|Submit|
+      Handled}`). The idle key arm, when `palette_open` (and not Ctrl-C), routes
+      ↑/↓/Enter/Tab/Esc via `palette_key` (overriding scroll/submit/focus **only** while
+      open); a run quits, submits a turn (via the shared `submit_turn`, reused by the
+      plain Enter path too), or notes. Non-`/` input: **unchanged** (zero regression).
+      `render_palette` draws a floating `Clear`+bordered list above the input, selected
+      row highlighted, capped at 8 rows with a "+N more" and a "no matching command"
+      hint.
+- [x] Thread skills into the TUI (small 5d refactor, single source of truth): a new
+      `discover_skills(cfg)` helper runs once in `run_agent`/`run_loop`/`run_hunt`; the
+      result is passed into both `AgentBuild.skills` (so `build_agent` registers
+      `SkillTool` from the passed list instead of re-discovering) **and** `TuiConfig.skills`
+      (to build the palette). `--no-tui`/non-TTY: no palette (the plain sink has no editor).
+- [x] Redaction: the popup lists **static operator config** (command/skill names +
       summaries) → left unmasked, like the footer/placeholder; the typed input line keeps
       its 4d wholesale mask under `--redacted`.
-- [ ] Tests: `filter_commands`, `dispatch` (each built-in + a skill-steer + unknown→
-      `SendLiteral`), `palette_key`, selection clamp, and a `TestBackend` render asserting
-      the popup lists matches + highlights the selection, and that a non-`/` input shows
-      no popup. `cargo test` + `clippy -D` + `fmt` green (the logic is pure; the live TUI
-      render is operator-run).
+- [x] Tests (11: 6 `slash.rs` + 5 `tui.rs`): `build_commands`, `filter_commands`,
+      `dispatch` (each built-in + a skill-steer-with-args + unknown/bare→`SendLiteral`),
+      `palette_key`; `palette_open` gating, filter + wrapping `palette_move`, `palette_run`
+      skill-steer + quit/clear built-ins, and a `TestBackend` render asserting the popup
+      shows its title + a command row + the skill **only** on a `/`-line (absent
+      otherwise). `cargo test` + `clippy -D` + `fmt` green (the live TUI render is
+      operator-run).
 - v1 deliberately tight: built-ins are just `/help /clear /skills /quit` (the registry
       is extensible — `/sessions`, `/prompt`, etc. are trivial follow-ons); a skill fires
       as a steering turn, so the model still does the real `skill` tool call + runbook read.

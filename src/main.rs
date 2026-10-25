@@ -36,7 +36,7 @@ use berserker::provider::{
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, Store};
-use berserker::skills;
+use berserker::skills::{self, SkillMeta};
 use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
@@ -541,6 +541,9 @@ async fn run_agent(
     // Decide the display mode up front: it selects the approver (the TUI can't host
     // a stdin prompt, so an `Ask` there is denied — see `build_agent`).
     let use_tui = tui && std::io::stdout().is_terminal();
+    // Discover skills once; share them with the agent (the `skill` tool) and the TUI
+    // (the slash-command palette lists the same set).
+    let discovered = discover_skills(cfg);
     let mut agent = build_agent(
         provider,
         cfg,
@@ -551,6 +554,7 @@ async fn run_agent(
             stdin_approval: !use_tui,
             loop_note: None,
             park: None, // interactive run/resume: operator present, no PARK handoff
+            skills: discovered.clone(),
         },
     )?;
 
@@ -610,6 +614,7 @@ async fn run_agent(
                 model: cfg.model.clone(),
                 log,
                 auto: None,
+                skills: discovered,
             },
         )
         .await?;
@@ -693,6 +698,10 @@ struct AgentBuild {
     /// engagement policy's outward-action gate (autonomous VPN/region change) is on;
     /// `None` for interactive `run`/`resume`, where the operator is present.
     park: Option<ParkContext>,
+    /// Discovered SKILL.md skills (see [`discover_skills`]). When non-empty the
+    /// `skill` meta-tool is registered. Discovered once per run by the caller and
+    /// shared with the TUI (so the slash-command palette lists the same skills).
+    skills: Vec<SkillMeta>,
 }
 
 /// What the `park` tool needs: the session store + the session id it records
@@ -700,6 +709,28 @@ struct AgentBuild {
 struct ParkContext {
     store: Store,
     session_id: String,
+}
+
+/// Discover SKILL.md skills from the configured dirs (`--skills-dir` /
+/// `$BERSERKER_SKILLS_DIR` / `[skills].dirs`), once per run. Warns if dirs are
+/// configured but nothing is found. Empty when no dirs are set. Shared between the
+/// agent (the `skill` tool) and the TUI (the slash-command palette).
+fn discover_skills(cfg: &Config) -> Vec<SkillMeta> {
+    if cfg.skills_dirs.is_empty() {
+        return Vec::new();
+    }
+    let found = skills::discover(&cfg.skills_dirs);
+    if found.is_empty() {
+        eprintln!(
+            "[skills] no SKILL.md skills found under the configured dir(s): {}",
+            cfg.skills_dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    found
 }
 
 /// Build the agent for an agentic run or loop: the provider + the built-in tool
@@ -719,6 +750,7 @@ fn build_agent(
         stdin_approval,
         loop_note,
         park,
+        skills,
     } = build;
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ShellTool));
@@ -759,23 +791,12 @@ fn build_agent(
     }
 
     // Skill runbooks (SKILL.md): a reveal-on-invoke meta-tool over the operator's
-    // hunt-skills, registered only when ≥1 skill is discovered from a configured dir
-    // (`--skills-dir` / `$BERSERKER_SKILLS_DIR` / `[skills].dirs`). It only reads a
+    // hunt-skills, registered only when ≥1 skill was discovered from a configured dir
+    // (`--skills-dir` / `$BERSERKER_SKILLS_DIR` / `[skills].dirs`; discovered once by
+    // the caller via `discover_skills`, shared with the TUI palette). It only reads a
     // runbook (scripts run via `shell`), so it is safe under `--read-only`.
-    if !cfg.skills_dirs.is_empty() {
-        let skills = skills::discover(&cfg.skills_dirs);
-        if skills.is_empty() {
-            eprintln!(
-                "[skills] no SKILL.md skills found under the configured dir(s): {}",
-                cfg.skills_dirs
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        } else {
-            registry.register(Arc::new(SkillTool::new(skills)));
-        }
+    if !skills.is_empty() {
+        registry.register(Arc::new(SkillTool::new(skills)));
     }
 
     let workdir = std::env::current_dir()
@@ -953,6 +974,7 @@ async fn run_loop(
     // approver (an `Ask` is blocked → the agent pivots; a raw-mode prompt would
     // corrupt the frame and stall an unattended loop) — see `build_agent`.
     let use_tui = tui && std::io::stdout().is_terminal();
+    let discovered = discover_skills(cfg);
     let agent = build_agent(
         provider,
         cfg,
@@ -966,6 +988,7 @@ async fn run_loop(
                 store: store.clone(),
                 session_id: id.clone(),
             }),
+            skills: discovered.clone(),
         },
     )?
     .with_recorder(recorder.clone());
@@ -985,6 +1008,7 @@ async fn run_loop(
                     interval,
                     hunt: false,
                 }),
+                skills: discovered,
             },
         )
         .await?;
@@ -1294,6 +1318,7 @@ async fn run_hunt(
     // approver (an `Ask` is blocked → the agent pivots; a raw-mode prompt would
     // corrupt the frame and stall an unattended hunt) — see `build_agent`.
     let use_tui = tui && std::io::stdout().is_terminal();
+    let discovered = discover_skills(cfg);
     let agent = build_agent(
         provider,
         cfg,
@@ -1307,6 +1332,7 @@ async fn run_hunt(
                 store: store.clone(),
                 session_id: id.clone(),
             }),
+            skills: discovered.clone(),
         },
     )?
     .with_recorder(recorder.clone());
@@ -1329,6 +1355,7 @@ async fn run_hunt(
                     interval,
                     hunt: true,
                 }),
+                skills: discovered,
             },
         )
         .await?;

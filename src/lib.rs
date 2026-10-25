@@ -21,6 +21,7 @@ pub mod provider;
 pub mod redact;
 pub mod session;
 pub mod skills;
+pub mod slash;
 pub mod style;
 pub mod tools;
 pub mod triage;

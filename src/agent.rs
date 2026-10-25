@@ -46,6 +46,10 @@ pub trait EventSink {
     /// (the compaction threshold, `None` if the window is unknown) within
     /// `window`. Emitted only when a context window is configured.
     fn on_context(&mut self, _used: u64, _ceiling: Option<u64>, _window: u64) {}
+    /// The turn's **running** token usage after a step reported it (cumulative
+    /// within this turn). Emitted per step so a live display (e.g. the TUI footer's
+    /// cost estimate) can update mid-turn instead of only when the turn finishes.
+    fn on_usage(&mut self, _usage: &Usage) {}
     /// Context was folded: `folded` messages were replaced by a digest of about
     /// `summary_tokens` tokens. Emitted once per compaction.
     fn on_compaction(&mut self, _folded: usize, _summary_tokens: u64) {}
@@ -526,6 +530,10 @@ impl<P: Provider> Agent<P> {
             let turn = builder.build();
             if let Some(u) = turn.usage {
                 usage = add_usage(usage, u);
+                // Surface the turn's running total so a live display can price it
+                // mid-turn (the TUI footer cost); the end-of-turn RunOutcome.usage is
+                // still the authority the caller folds into the session total.
+                sink.on_usage(&usage);
             }
             if turn.finish == FinishReason::Length {
                 tracing::warn!("model output truncated (finish=length)");

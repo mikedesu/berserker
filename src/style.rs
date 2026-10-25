@@ -26,7 +26,7 @@ impl Role {
             Role::ToolCall => "↳",
             Role::Ok => "✓",
             Role::Error => "💀",
-            Role::Blocked => "⛔",
+            Role::Blocked => "-",
             Role::Prompt => "⚠",
             Role::Dim => "·",
             // Not rendered (the usage line uses `paint`, which omits the glyph);
