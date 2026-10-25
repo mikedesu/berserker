@@ -59,6 +59,16 @@ CREATE TABLE IF NOT EXISTS prompt_versions (
   note    TEXT,
   created TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS parked (
+  id         TEXT PRIMARY KEY NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  action     TEXT NOT NULL,
+  detail     TEXT NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'parked',
+  created    TEXT NOT NULL,
+  resolved   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_parked_session ON parked(session_id, created);
 ";
 
 /// Lifecycle of a persisted session. A session stays `Running` while in flight,
@@ -124,6 +134,53 @@ pub struct PromptVersion {
     pub body: String,
     pub note: Option<String>,
     pub created: String,
+}
+
+/// The lifecycle of a parked item — an action only the operator can settle
+/// (recorded by the `park` tool during an unattended hunt/loop). Fail-safe parse:
+/// an unknown stored status reads back as `Parked` (still shown, never dropped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkedStatus {
+    /// Awaiting an operator decision.
+    Parked,
+    /// The operator approved it on resume (recorded; berserker never acts for them).
+    Approved,
+    /// The operator declined it on resume.
+    Dismissed,
+}
+
+impl ParkedStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParkedStatus::Parked => "parked",
+            ParkedStatus::Approved => "approved",
+            ParkedStatus::Dismissed => "dismissed",
+        }
+    }
+    pub fn parse(s: &str) -> ParkedStatus {
+        match s {
+            "approved" => ParkedStatus::Approved,
+            "dismissed" => ParkedStatus::Dismissed,
+            _ => ParkedStatus::Parked,
+        }
+    }
+}
+
+/// One parked item: an outward / operator-only action the agent recorded via the
+/// `park` tool instead of performing it (submitting a finding, notifying someone,
+/// a VPN/region change, ambiguous authorization). The operator reviews these with
+/// `berserker parked` and settles them on `resume`. The Phase-5 outward-action
+/// analog of the write-confinement whitelist: the agent proposes, the operator
+/// disposes.
+#[derive(Debug, Clone)]
+pub struct ParkedItem {
+    pub id: String,
+    pub session_id: String,
+    pub action: String,
+    pub detail: String,
+    pub status: ParkedStatus,
+    pub created: String,
+    pub resolved: Option<String>,
 }
 
 /// The session store: a cheap, clonable handle to one SQLite database.
@@ -355,6 +412,71 @@ impl Store {
             )
             .optional()
     }
+
+    /// Record a parked item (status `parked`, `resolved` NULL, `created` = now).
+    /// The caller supplies a unique `id` (a UUID). Written by the `park` tool.
+    pub fn add_parked(
+        &self,
+        id: &str,
+        session_id: &str,
+        action: &str,
+        detail: &str,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO parked (id, session_id, action, detail, status, created, resolved)
+             VALUES (?1, ?2, ?3, ?4, 'parked', ?5, NULL)",
+            params![id, session_id, action, detail, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// All still-open parked items across every session, newest first
+    /// (what `berserker parked` lists).
+    pub fn list_parked_open(&self) -> rusqlite::Result<Vec<ParkedItem>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, action, detail, status, created, resolved
+             FROM parked WHERE status = 'parked' ORDER BY created DESC",
+        )?;
+        let rows = stmt.query_map([], parked_from_row)?;
+        rows.collect()
+    }
+
+    /// Still-open parked items for one session, oldest first (so `resume` offers
+    /// them in the order they were recorded).
+    pub fn list_parked_for_session(&self, session_id: &str) -> rusqlite::Result<Vec<ParkedItem>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, action, detail, status, created, resolved
+             FROM parked WHERE session_id = ?1 AND status = 'parked' ORDER BY created ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], parked_from_row)?;
+        rows.collect()
+    }
+
+    /// Settle a parked item: set its status (`Approved`/`Dismissed`) and stamp
+    /// `resolved` = now. Approval only records the operator's decision — berserker
+    /// never performs the outward action itself (REPORT before NOTIFY).
+    pub fn resolve_parked(&self, id: &str, status: ParkedStatus) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE parked SET status = ?2, resolved = ?3 WHERE id = ?1",
+            params![id, status.as_str(), now_rfc3339()],
+        )?;
+        Ok(())
+    }
+}
+
+fn parked_from_row(row: &rusqlite::Row) -> rusqlite::Result<ParkedItem> {
+    let status: String = row.get(4)?;
+    Ok(ParkedItem {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        action: row.get(2)?,
+        detail: row.get(3)?,
+        status: ParkedStatus::parse(&status),
+        created: row.get(5)?,
+        resolved: row.get(6)?,
+    })
 }
 
 fn prompt_version_from_row(row: &rusqlite::Row) -> rusqlite::Result<PromptVersion> {
@@ -606,6 +728,59 @@ mod tests {
         store.add_digest("s1", 12, "summary B2", 210).unwrap();
         let d = store.latest_digest("s1").unwrap().unwrap();
         assert_eq!(d.text, "summary B2");
+    }
+
+    #[test]
+    fn parked_items_record_list_and_resolve() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        store.create_session("s2", "t", "m", "p").unwrap();
+        assert!(store.list_parked_open().unwrap().is_empty());
+
+        store
+            .add_parked(
+                "p1",
+                "s1",
+                "submit the finding",
+                "IDOR confirmed, needs a report",
+            )
+            .unwrap();
+        store
+            .add_parked("p2", "s1", "rotate VPN region", "target geo-blocks my IP")
+            .unwrap();
+        store
+            .add_parked("p3", "s2", "notify the program", "")
+            .unwrap();
+
+        // Open list spans sessions; per-session list is scoped.
+        assert_eq!(store.list_parked_open().unwrap().len(), 3);
+        let s1 = store.list_parked_for_session("s1").unwrap();
+        assert_eq!(s1.len(), 2);
+        // Oldest-first for a session: p1 then p2.
+        assert_eq!(s1[0].id, "p1");
+        assert_eq!(s1[0].action, "submit the finding");
+        assert_eq!(s1[1].id, "p2");
+
+        // Resolving removes it from the open lists but keeps the row.
+        store.resolve_parked("p1", ParkedStatus::Approved).unwrap();
+        store.resolve_parked("p3", ParkedStatus::Dismissed).unwrap();
+        assert_eq!(store.list_parked_open().unwrap().len(), 1);
+        let s1_open = store.list_parked_for_session("s1").unwrap();
+        assert_eq!(s1_open.len(), 1);
+        assert_eq!(s1_open[0].id, "p2");
+        assert!(store.list_parked_for_session("s2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parked_status_round_trips_and_is_fail_safe() {
+        for s in [
+            ParkedStatus::Parked,
+            ParkedStatus::Approved,
+            ParkedStatus::Dismissed,
+        ] {
+            assert_eq!(ParkedStatus::parse(s.as_str()), s);
+        }
+        assert_eq!(ParkedStatus::parse("garbage"), ParkedStatus::Parked);
     }
 
     #[test]

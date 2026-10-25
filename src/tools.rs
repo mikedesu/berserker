@@ -12,6 +12,7 @@ pub mod files;
 pub mod grep;
 pub mod http;
 pub mod output;
+pub mod park;
 pub mod remember;
 pub mod shell;
 

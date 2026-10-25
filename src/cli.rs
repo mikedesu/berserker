@@ -187,6 +187,13 @@ pub enum Commands {
     },
     /// List persisted sessions (most recently updated first).
     Sessions,
+    /// List actions an autonomous hunt parked for the operator (open items).
+    ///
+    /// During an unattended `hunt`/`loop` the agent records outward / operator-only
+    /// actions (submitting a finding, notifying someone, a VPN/region change,
+    /// ambiguous scope) with the `park` tool instead of doing them. Review them
+    /// here, then settle each one interactively on `berserker resume <session>`.
+    Parked,
     /// Inspect and manage system-prompt (BERSERKER.md body) versions.
     Prompt {
         #[command(subcommand)]

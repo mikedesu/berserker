@@ -52,6 +52,8 @@ pub fn loop_system_note(read_only: bool) -> String {
          changed since the last iteration. Do not create scripts, persistent tooling, \
          or write files unless the task explicitly asks for a file as its deliverable.",
     );
+    s.push_str("\n\n");
+    s.push_str(park_doctrine());
     if read_only {
         s.push_str(
             "\nThis is a READ-ONLY loop: you have no file-writing tools. Observe, \
@@ -59,6 +61,25 @@ pub fn loop_system_note(read_only: bool) -> String {
         );
     }
     s
+}
+
+/// The operator-handoff (PARK) doctrine shared by the autonomy modes
+/// (`berserker hunt`/`loop`): the actions the agent must never take autonomously,
+/// and the instruction to use the `park` tool instead — which records the action
+/// for the operator and lets the agent pivot and keep working (it never stops the
+/// run). Code-owned prompt text, like the safety tails; the `park` tool is
+/// registered only in these modes, and an autonomous VPN/region change is denied
+/// in code (see [`crate::authorize`]). "Never park early" is operator doctrine.
+pub fn park_doctrine() -> &'static str {
+    "--- OPERATOR HANDOFF (park) ---\n\
+     Some actions are the operator's alone — never take them autonomously: \
+     submitting or reporting a finding, notifying/messaging/contacting anyone \
+     (REPORT before you NOTIFY), changing VPN or network region, or acting where \
+     your authorization is genuinely ambiguous. When you reach one, call the `park` \
+     tool to record it for the operator (this does NOT perform the action), then \
+     pivot and keep working your other in-scope leads — parking does not stop the \
+     run. Park only as a genuine last resort: never to avoid in-scope work, and \
+     never early while you still have leads to pursue."
 }
 
 /// Stop conditions for an autonomy loop. Any combination may be set; the loop
@@ -283,6 +304,8 @@ pub fn hunt_system_note(goal: &str, read_only: bool) -> String {
          structured self-assessment; answer it honestly.",
         goal.trim()
     );
+    s.push_str("\n\n");
+    s.push_str(park_doctrine());
     if read_only {
         s.push_str(
             "\nThis is a READ-ONLY hunt: you have no file-writing tools. Observe, \
@@ -959,5 +982,20 @@ mod tests {
         assert!(note.contains("find an IDOR in the billing API"));
         assert!(!note.contains("READ-ONLY"));
         assert!(hunt_system_note("x", true).contains("READ-ONLY"));
+    }
+
+    #[test]
+    fn autonomy_notes_carry_the_park_doctrine() {
+        // Both unattended modes tell the agent to hand operator-only actions to
+        // `park` — and not to bail early.
+        for note in [
+            hunt_system_note("find an IDOR", false),
+            loop_system_note(false),
+        ] {
+            assert!(note.contains("OPERATOR HANDOFF"), "{note}");
+            assert!(note.contains("`park`"), "{note}");
+            assert!(note.contains("REPORT before you NOTIFY"), "{note}");
+            assert!(note.contains("last resort"), "{note}");
+        }
     }
 }

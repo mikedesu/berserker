@@ -35,12 +35,13 @@ use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
-use berserker::session::{Recorder, SessionStatus, SqliteRecorder, Store};
+use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, Store};
 use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
 use berserker::tools::http::HttpFetchTool;
+use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
@@ -209,6 +210,12 @@ async fn main() -> Result<()> {
                 meta.last_step,
                 meta.status.as_str()
             );
+            // Settle actions a prior autonomous run parked for this session (the
+            // operator approves/dismisses each; the decision becomes a transcript
+            // turn). These sit after `persisted`, so `run_agent` persists them.
+            for turn in settle_parked_on_resume(&store, &id).await {
+                messages.push(turn);
+            }
             if let Some(instr) = instruction {
                 messages.push(Message::user(instr));
             }
@@ -232,6 +239,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Sessions => print_sessions(&open_store()?)?,
+        Commands::Parked => print_parked(&open_store()?)?,
         Commands::Prompt { action } => run_prompt(action)?,
     }
 
@@ -535,6 +543,7 @@ async fn run_agent(
             read_only,
             stdin_approval: !use_tui,
             loop_note: None,
+            park: None, // interactive run/resume: operator present, no PARK handoff
         },
     )?;
 
@@ -672,6 +681,18 @@ struct AgentBuild {
     stdin_approval: bool,
     /// Optional run-mode system-prompt note (loop mode); `None` for a plain `run`.
     loop_note: Option<String>,
+    /// Session context for the `park` tool, set **only** in the unattended autonomy
+    /// modes (`hunt`/`loop`). When present, the `park` tool is registered and the
+    /// engagement policy's outward-action gate (autonomous VPN/region change) is on;
+    /// `None` for interactive `run`/`resume`, where the operator is present.
+    park: Option<ParkContext>,
+}
+
+/// What the `park` tool needs: the session store + the session id it records
+/// parked items against. Its presence also switches on the outward-action gate.
+struct ParkContext {
+    store: Store,
+    session_id: String,
 }
 
 /// Build the agent for an agentic run or loop: the provider + the built-in tool
@@ -690,6 +711,7 @@ fn build_agent(
         read_only,
         stdin_approval,
         loop_note,
+        park,
     } = build;
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ShellTool));
@@ -720,6 +742,15 @@ fn build_agent(
         }
     }
 
+    // The `park` tool + the outward-action gate are an autonomy-modes pair: both
+    // on exactly when `park` context is supplied (`hunt`/`loop`), both off for
+    // interactive `run`/`resume`. So an autonomous VPN/region change is denied and
+    // routed to PARK, and the agent has the `park` tool to record it.
+    let block_outward = park.is_some();
+    if let Some(pc) = park {
+        registry.register(Arc::new(ParkTool::new(pc.store, pc.session_id)));
+    }
+
     let workdir = std::env::current_dir()
         .context("resolving the working directory")?
         .canonicalize()
@@ -729,7 +760,7 @@ fn build_agent(
         shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
         default_timeout: Duration::from_secs(120),
     };
-    let policy = EngagementPolicy::new(workdir);
+    let policy = EngagementPolicy::new(workdir).blocking_outward(block_outward);
     // `Ask` decisions (e.g. an out-of-workspace write) need an operator answer. The
     // stdin approver only works with the plain sink; in the TUI a raw-mode prompt
     // corrupts the frame — and in an unattended loop there is nobody to answer — so
@@ -904,6 +935,10 @@ async fn run_loop(
             read_only,
             stdin_approval: !use_tui,
             loop_note: Some(autonomy::loop_system_note(read_only)),
+            park: Some(ParkContext {
+                store: store.clone(),
+                session_id: id.clone(),
+            }),
         },
     )?
     .with_recorder(recorder.clone());
@@ -1241,6 +1276,10 @@ async fn run_hunt(
             read_only,
             stdin_approval: !use_tui,
             loop_note: Some(autonomy::hunt_system_note(&goal, read_only)),
+            park: Some(ParkContext {
+                store: store.clone(),
+                session_id: id.clone(),
+            }),
         },
     )?
     .with_recorder(recorder.clone());
@@ -1641,6 +1680,134 @@ fn print_sessions(store: &Store) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Print all open parked items (most recent first), with the session each belongs
+/// to so the operator can resume it to settle them. No key required.
+fn print_parked(store: &Store) -> Result<()> {
+    let items = store.list_parked_open().context("listing parked items")?;
+    if items.is_empty() {
+        eprintln!("no parked items");
+        return Ok(());
+    }
+    eprintln!(
+        "{} open parked item(s). Settle them with: berserker resume <session>",
+        items.len()
+    );
+    for p in items {
+        println!(
+            "{}  session {}  {}",
+            p.created,
+            p.session_id,
+            one_line(&p.action, 60)
+        );
+        let detail = p.detail.trim();
+        if !detail.is_empty() {
+            println!("    {}", one_line(detail, 100));
+        }
+    }
+    Ok(())
+}
+
+/// On `resume`, settle any actions a prior autonomous run parked for this session.
+/// Interactive (a TTY): the operator approves or dismisses each, and the decision
+/// is injected into the transcript so the resumed agent knows (approval only
+/// records the decision — berserker never performs the outward action). Non-TTY:
+/// list them and leave them parked (fail-safe — never auto-approve). Returns the
+/// transcript turns to prepend before continuing.
+async fn settle_parked_on_resume(store: &Store, session_id: &str) -> Vec<Message> {
+    let items = match store.list_parked_for_session(session_id) {
+        Ok(items) => items,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load parked items");
+            return Vec::new();
+        }
+    };
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let color = stderr_color();
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &format!("[parked] {} action(s) await your decision", items.len()),
+            color
+        )
+    );
+
+    // Non-interactive resume: show them and leave them parked (fail-safe).
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        for p in &items {
+            eprintln!(
+                "{}",
+                style::line(
+                    Role::Prompt,
+                    &format!("[parked] {}", one_line(&p.action, 80)),
+                    color
+                )
+            );
+        }
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Dim,
+                "[parked] not a terminal — left parked; resume interactively to settle them",
+                color
+            )
+        );
+        return Vec::new();
+    }
+
+    let mut turns = Vec::new();
+    for p in items {
+        eprintln!(
+            "\n{}",
+            style::line(
+                Role::Prompt,
+                &format!("[parked] {}", p.action.trim()),
+                color
+            )
+        );
+        let detail = p.detail.trim();
+        if !detail.is_empty() {
+            eprintln!("{}", style::line(Role::Dim, &format!("  {detail}"), color));
+        }
+        eprint!("  [a]pprove / [d]ismiss / [s]kip (leave parked)? [a/d/S] ");
+        let _ = std::io::stderr().flush();
+        let answer = tokio::task::spawn_blocking(|| {
+            let mut s = String::new();
+            let _ = std::io::stdin().read_line(&mut s);
+            s
+        })
+        .await
+        .unwrap_or_default();
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "a" | "approve" | "y" | "yes" => {
+                if let Err(e) = store.resolve_parked(&p.id, ParkedStatus::Approved) {
+                    tracing::warn!(error = %e, "failed to resolve parked item");
+                }
+                turns.push(Message::user(format!(
+                    "Operator decision on a parked action: APPROVED — \"{}\". You may now \
+                     proceed with it as part of this session.",
+                    p.action.trim()
+                )));
+            }
+            "d" | "dismiss" | "n" | "no" => {
+                if let Err(e) = store.resolve_parked(&p.id, ParkedStatus::Dismissed) {
+                    tracing::warn!(error = %e, "failed to resolve parked item");
+                }
+                turns.push(Message::user(format!(
+                    "Operator decision on a parked action: DECLINED — \"{}\". Do not pursue it.",
+                    p.action.trim()
+                )));
+            }
+            _ => {
+                eprintln!("{}", style::line(Role::Dim, "  left parked", color));
+            }
+        }
+    }
+    turns
 }
 
 /// What to show while a task runs: streaming vs buffered, and which parts of the

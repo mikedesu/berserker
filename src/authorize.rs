@@ -129,6 +129,10 @@ impl Approver for DenyingApprover {
 pub struct EngagementPolicy {
     workspace_root: PathBuf,
     write_whitelist: Mutex<HashSet<PathBuf>>,
+    /// When set, deny autonomous outward actions (a VPN/region change) and route
+    /// them to the operator — the unattended-autonomy (`hunt`/`loop`) posture. Off
+    /// for interactive `run`/`resume`, where the operator is present to decide.
+    block_outward: bool,
 }
 
 impl EngagementPolicy {
@@ -137,7 +141,16 @@ impl EngagementPolicy {
         EngagementPolicy {
             workspace_root,
             write_whitelist: Mutex::new(HashSet::new()),
+            block_outward: false,
         }
+    }
+
+    /// Enable the outward-action gate (unattended autonomy): an autonomous VPN /
+    /// network-region change is denied so it cannot bypass the operator PARK. A
+    /// code-owned rail — the Phase-5 analog of write-confinement — not a user knob.
+    pub fn blocking_outward(mut self, on: bool) -> Self {
+        self.block_outward = on;
+        self
     }
 
     fn authorize_write(&self, path: &str) -> Decision {
@@ -172,12 +185,22 @@ impl Authorizer for EngagementPolicy {
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                match catastrophic(command) {
-                    Some(reason) => {
-                        Decision::deny(format!("refused catastrophic command: {reason}"))
-                    }
-                    None => Decision::allow(),
+                if let Some(reason) = catastrophic(command) {
+                    return Decision::deny(format!("refused catastrophic command: {reason}"));
                 }
+                // Outward-action gate (unattended autonomy only): an autonomous
+                // VPN/region change is the operator's call — never evade this way.
+                // Routed to PARK (the agent records it with the `park` tool and
+                // pivots) rather than performed. Off for interactive runs.
+                if self.block_outward
+                    && let Some(reason) = outward_action(command)
+                {
+                    return Decision::deny(format!(
+                        "refused autonomous {reason} — this is the operator's call; \
+                         record it with the `park` tool and keep working"
+                    ));
+                }
+                Decision::allow()
             }
             // `http_fetch` is intentionally un-gated — it falls through to allow,
             // like `curl` in `shell`. The tool paces per host and self-IDs.
@@ -257,6 +280,54 @@ pub fn catastrophic(command: &str) -> Option<String> {
         }
     }
 
+    None
+}
+
+/// A tiny, high-precision denylist of **VPN / network-region** shell commands —
+/// the one outward action berserker gates in code (doctrine: *never rotate VPN or
+/// region to evade*). Returns the reason if `command` matches. Deliberately coarse
+/// and conservative: it catches the common VPN clients so an unattended agent can't
+/// change where its traffic originates on its own, and leaves everything else to
+/// the `park` tool + doctrine. Web traffic itself is **never** gated here.
+pub fn outward_action(command: &str) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let first = tokens.first().copied().unwrap_or("");
+    // The binary name, without any leading path (e.g. `/usr/sbin/openvpn`).
+    let bin = first.rsplit('/').next().unwrap_or(first);
+
+    // Dedicated VPN clients: the binary alone is enough (connecting is their point).
+    const VPN_BINS: &[&str] = &[
+        "openvpn",
+        "wg-quick",
+        "protonvpn",
+        "protonvpn-cli",
+        "nordvpn",
+        "expressvpn",
+        "mullvad",
+        "warp-cli",
+        "windscribe",
+        "cyberghostvpn",
+    ];
+    if VPN_BINS.contains(&bin) {
+        return Some(format!("VPN/region change ({bin})"));
+    }
+    // `wg set` / `wg setconf` bring up a WireGuard tunnel (bare `wg show` is a
+    // harmless read, so gate only the mutating subcommands).
+    if bin == "wg"
+        && tokens
+            .iter()
+            .any(|t| matches!(*t, "set" | "setconf" | "syncconf"))
+    {
+        return Some("VPN/region change (wg)".into());
+    }
+    // `tailscale up` / `tailscale login` join a tailnet (change egress); `status` etc. don't.
+    if bin == "tailscale" && tokens.iter().any(|t| matches!(*t, "up" | "login")) {
+        return Some("VPN/region change (tailscale)".into());
+    }
+    // `nmcli ... vpn up` / `nmcli connection up <vpn>` via NetworkManager.
+    if bin == "nmcli" && tokens.contains(&"vpn") {
+        return Some("VPN/region change (nmcli vpn)".into());
+    }
     None
 }
 
@@ -362,6 +433,70 @@ mod tests {
         assert!(catastrophic("dd if=x of=/dev/sda").is_some());
         assert!(catastrophic("dd if=x of=/dev/nvme0n1").is_some());
         assert!(catastrophic("dd if=x of=/dev/disk/by-id/wwn-0x5").is_some());
+    }
+
+    #[test]
+    fn outward_gate_denies_vpn_only_when_blocking() {
+        // Under the unattended-autonomy posture, an autonomous VPN/region change is
+        // denied (routed to PARK); interactive runs (gate off) leave it allowed.
+        let guarded = policy().blocking_outward(true);
+        let open = policy(); // default: gate off
+        for cmd in [
+            "openvpn --config us.ovpn",
+            "/usr/sbin/openvpn us.ovpn",
+            "nordvpn connect us",
+            "protonvpn-cli connect --fastest",
+            "mullvad connect",
+            "warp-cli connect",
+            "wg-quick up wg0",
+            "wg set wg0 peer ABC allowed-ips 0.0.0.0/0",
+            "tailscale up --exit-node=1.2.3.4",
+            "nmcli connection up my-vpn vpn",
+        ] {
+            let d = guarded.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": cmd }),
+            });
+            assert_eq!(d.effect, Effect::Deny, "should deny when blocking: {cmd}");
+            assert!(
+                d.reason.unwrap().contains("park"),
+                "deny should point at the park tool: {cmd}"
+            );
+            let d2 = open.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": cmd }),
+            });
+            assert_eq!(
+                d2.effect,
+                Effect::Allow,
+                "interactive leaves it allowed: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn outward_gate_leaves_ordinary_and_read_commands_alone() {
+        let guarded = policy().blocking_outward(true);
+        for ok in [
+            "curl https://example.com/",
+            "ls -la",
+            "wg show",
+            "tailscale status",
+            "nmcli device status",
+            "cargo test",
+        ] {
+            let d = guarded.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": ok }),
+            });
+            assert_eq!(d.effect, Effect::Allow, "must not gate: {ok}");
+        }
+        // And web traffic is still never gated, even under the outward posture.
+        let d = guarded.authorize(&Invocation {
+            tool: "http_fetch",
+            args: &json!({ "url": "https://anything.example/" }),
+        });
+        assert_eq!(d.effect, Effect::Allow);
     }
 
     #[test]

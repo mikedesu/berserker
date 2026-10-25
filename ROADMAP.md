@@ -920,20 +920,60 @@ nothing). Tests `footer_shows_running_cost_from_the_start` (updated) +
 `footer_cost_shows_from_zero_usage_when_priceable` (frame-level, hunt mode). 233 lib
 + 10 bin tests.
 
-**Slice 5c — Full-auto research orchestrator + operator PARK + unattended doctrine.**
-- [ ] Lead/hunt state: pick the highest-value lead, go **deeper** before abandoning
-      one (never stop at the first result), pivot on stagnation, bank findings as it
-      goes.
-- [ ] **Operator PARK:** an action only the operator can settle (ambiguous scope, any
-      VPN/region move, an outward submit/notify) records a parked item and **pivots**
-      (never blocks the whole run); `berserker parked` lists them; resume approves.
-      Code-owned — no autonomous outward action can bypass PARK (pinned by a test).
-- [ ] Unattended doctrine: per-host pacing (already in `http_fetch`) + WAF cooldown,
-      REPORT-before-NOTIFY. **Optional scope leash** (`--leash` / `[autonomy].leash`)
-      confines *active testing* to authorized targets for unattended runs — **opt-in,
-      never the mandatory gate** (removed 2026-10-23); interactive use stays un-gated.
-- [ ] Tests: PARK blocks an outward action + pivots + surfaces; the leash (when on)
-      blocks out-of-scope active testing and is **off by default**; WAF cooldown backs off.
+**Slice 5c — Operator PARK (the outward-action handoff).** ✅ **DONE (uncommitted;
+241 lib + 10 bin tests, `clippy -D` + `fmt` clean).** **Scope narrowed by the
+operator (2026-10-25, AskUserQuestion):** the slice was originally "full-auto
+orchestrator + PARK + leash + unattended doctrine," but the **lead/deepen/pivot**
+behavior is already carried by 5b's `hunt_system_note` + `StopEngine`, and the
+operator **dropped two pieces**: the **optional scope leash** (it is the very
+scope-gating removed 2026-10-23 — not reintroducing it, even opt-in) and the **WAF
+cooldown** (WAF/rate signals are false-positive-prone, so auto-backoff would
+misfire). So 5c is **PARK only** — the Phase-5 outward-action analog of
+write-confinement.
+- [x] `parked` table (`session.rs`): `ParkedStatus {Parked, Approved, Dismissed}`
+      (fail-safe parse) + `ParkedItem` + `add_parked` / `list_parked_open` (all
+      sessions, newest first) / `list_parked_for_session` (one session, oldest first)
+      / `resolve_parked`. Session-scoped, `ON DELETE CASCADE`, like `digests`.
+- [x] **`park` tool** (`src/tools/park.rs`, `ParkTool {store, session_id}`, built like
+      `RememberTool`): records an **operator-only** action — submit/report a finding,
+      notify/message anyone, a VPN/region change, or ambiguous authorization — and
+      returns a result telling the agent to **pivot and keep hunting**. It **records +
+      pivots, never halts** the run (unlike a self-reported `blocked`, which the
+      engine maps to `Terminal::Blocked`). Registered **only** in the autonomy modes
+      (`hunt`/`loop`) via `AgentBuild.park: Option<ParkContext>`; interactive
+      `run`/`resume` has the operator present and uses the normal approval seam.
+- [x] **Code-owned outward-action gate** (the write-confinement analog, pinned by a
+      test): `EngagementPolicy::blocking_outward(bool)` + `authorize::outward_action`
+      — a narrow, high-precision denylist of **VPN / network-region** shell commands
+      (`openvpn`, `wg-quick`, `wg set/setconf`, `protonvpn(-cli)`, `nordvpn`,
+      `mullvad`, `warp-cli`, `tailscale up/login`, `nmcli … vpn`, …) → `Deny` routed
+      to the `park` tool. On **only** in `hunt`/`loop` (`park.is_some()`); interactive
+      runs leave these allowed (operator present). **Web traffic is never gated here**
+      (the 2026-10-23 decision stands) — this is the one *local* outward action that
+      is code-gated because doctrine forbids it (*never rotate VPN/region to evade*)
+      and it is precisely detectable.
+- [x] **PARK doctrine**: `autonomy::park_doctrine()` appended to both the hunt and
+      loop system-notes — what never to do autonomously, to use `park` instead,
+      REPORT-before-NOTIFY, and that parking is a **last resort, never early**
+      (operator doctrine 2026-10-25).
+- [x] `berserker parked` (`print_parked`) lists open items across sessions (stdout);
+      **`resume` settles them** (`settle_parked_on_resume`): on a TTY the operator
+      **approves / dismisses / skips** each, and the decision is injected as a
+      transcript turn (`operator APPROVED/DECLINED "…"`) so the resumed agent knows —
+      approval only **records** the decision; berserker never performs the outward
+      action itself. Non-TTY resume lists them and **leaves them parked** (fail-safe —
+      never auto-approve). The injected turns sit after `persisted`, so they persist.
+- [x] Tests (8): parked table round-trip (record / list open / per-session / resolve)
+      + `ParkedStatus` fail-safe parse; the `park` tool records + returns the pivot
+      instruction + rejects an empty action; the outward gate denies VPN/region
+      commands **only** when blocking (interactive leaves them allowed) and never
+      gates ordinary/`http_fetch` traffic; both autonomy notes carry the park
+      doctrine. (The interactive resume approve/dismiss prompt is operator-verified,
+      like `StdinApprover`; `berserker parked` offline-smoke-tested.)
+- Out of scope / dropped (operator 2026-10-25): the **scope leash** (`--leash` /
+      `[autonomy].leash`) — dropped, it is the removed scope-gate; the **WAF cooldown**
+      — dropped, false-positive-prone. Lead/deepen/pivot is 5b's `StopEngine` +
+      `hunt_system_note`, not re-done here. A richer findings model is Slice 5e.
 
 **Slice 5d — Skill runner (SKILL.md meta-tool).**
 - [ ] Load `SKILL.md` skills (compatible with `../skills/` **and** ARTEX's), packed
