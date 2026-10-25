@@ -1105,66 +1105,101 @@ paid anchor report, 2026-10-25):**
   recovered value + an md5/bytes **liveness fingerprint** — **not** a
   content-addressed store.
 
-**Scoping (proposed — confirm at build):** berserker owns a **native, session-scoped
-findings table + the code-owned gate** (mirroring the house impact-gate) and
-**delegates submission-report generation to the existing Python `write-report`
-skill via the 5d runner** — it does **not** reimplement the report-markdown system
-or the cross-program `report-matrix.csv` (those stay the operator's Python tools).
-This corrects the original bullet's "content-addressed evidence dir" (the house
-model doesn't use a CAS) and "dedupe key" (no content hash). Two sub-slices.
+**Scoping (RESOLVED at build, 2026-10-25):** berserker owns a **native, session-scoped
+findings table + the code-owned gate**, and **delegates submission-report generation
+to the existing Python `write-report` skill via the 5d runner** — it does **not**
+reimplement the report-markdown system or the cross-program `report-matrix.csv` (those
+stay the operator's Python tools). No CAS (the house model doesn't use one); no
+content-hash dedupe. **Severity reframe (operator, 2026-10-25): berserker is NOT a
+BugCrowd-specific agent** — recognizing strong/significant vs weak/informational is a
+**native, platform-neutral** judgment (a `Severity` scale + a native baseline map),
+with BugCrowd's VRT as a **seed dataset + one label layer** and a path to generalize to
+other platforms over time. Two sub-slices, both DONE.
 
-**Slice 5e-i — the `Finding` record + findings table (persistence).**
-- [ ] `Finding` (serde + a session-scoped SQLite `findings` table, like `digests`/
-      `parked`): `id`, `session_id`, `title`, `vrt_path` (BugCrowd `A > B > C`),
-      `priority` (`P1..P5 | TBD`, default **TBD**), `status` (enum
-      `not_submitted|submitted|triaged|duplicate|invalid|accepted|paid|informational
-      |unknown` + a `StatusRank`), `kind` (enum `proven|chain_element|killed`),
-      structured **`impact { demonstrated_count, denominator, restraint }`**,
-      `attacker_goal`, `evidence { poc_path, recovered_value, liveness: {md5, bytes,
-      when} }`, `discovery_credit` (agent + model lineage), `created`.
-- [ ] Store methods (`add_finding`/`list_findings`/`get_finding`/`set_status`) +
-      a `berserker findings` command (lists a session's findings, like `parked`);
-      raw evidence stays full-fidelity locally, display routes through the
-      `RedactionChannel`.
-- [ ] Tests: round-trip; `StatusRank` ordering; the `impact` struct; enum-vocab
-      fail-safe parse.
+**Slice 5e-i — the `Finding` record + findings table (persistence).** ✅ **DONE
+(uncommitted; 265 lib + 10 bin tests, `clippy -D` + `fmt` clean; offline-verified
+end-to-end — seeded a finding, printed it plain + `--redacted` with the host fields
+masked).** *(5e-ii then added the native `severity` + platform-neutral `vuln_class`
+fields to `Finding`; see below.)*
+- [x] `Finding` (serde + a session-scoped SQLite `findings` table — stored as a JSON
+      blob like `messages`, so the nested `impact`/`evidence`/`liveness` round-trip
+      exactly and new fields are additive): `id`, `session_id`, `title`, `vrt_path`
+      (BugCrowd `A > B > C`), `priority` (`Priority` `P1..P5 | TBD`, default **TBD**),
+      `status` (`FindingStatus` `not_submitted|submitted|triaged|duplicate|invalid|
+      accepted|paid|informational|unknown` + a `rank()` advancement order), `kind`
+      (`FindingKind` `proven|chain_element|killed`, default `chain_element`),
+      structured **`Impact { demonstrated_count: Option<u64>, denominator:
+      Option<u64>, restraint }`**, `attacker_goal`, `Evidence { poc_path,
+      recovered_value, liveness: Option<Liveness { md5, bytes, when }> }`,
+      `discovery_credit` (agent + model lineage), `created`. The three enums carry
+      `as_str`/`parse` + a `str_enum_serde!` macro so an unknown stored value is
+      **fail-safe** (reads back as the safe default, never errors the record).
+- [x] Store methods (`add_finding`/`get_finding`/`list_findings` (one session, ASC)/
+      `list_all_findings` (all, newest-first)/`set_finding_status` — load-mutate-save,
+      distinct from the session-level `set_status`) + a `berserker findings [session]`
+      command (all sessions newest-first, or one session chronological); raw evidence
+      stays full-fidelity locally, display (title/VRT/restraint/goal/PoC) routes
+      through the `RedactionChannel` so `--redacted` masks it.
+- [x] Tests (5): round-trip + per-session/all-session scope + ordering; `set_finding_
+      status` updates + no-ops an unknown id; enum round-trip + fail-safe parse; `rank`
+      advancement order; serde fail-safe on unknown enum values + defaults for missing
+      fields.
 
-**Slice 5e-ii — the code-owned quality gate + dedupe.**
-- [ ] A deterministic `gate(&Finding) -> Verdict { Reportable | ChainElement |
-      Reject(reasons) }` — fail-closed on ambiguity. Encodes the house rules:
-  - **Impact gate (binary, type-state — no hybrid):** `Reportable` requires a live
-    PoC + a pasted recovered value + a same-run negative control + a measured count
-    with denominator + a restraint line; a `302`/schema/`200`-only record is
-    `ChainElement`.
-  - **Hard REJECTs (port `check_report.py`'s FAIL set, test-pinned):** a claimed
-    `vrt_path`/`priority` that **exceeds the evidence** (the stamp-vs-demonstration
-    mismatch — the adversarial-triage heart); a banned `## Severity Justification`;
-    the banned negative-space sections (`Caveats`/`Limitations`/`What's missing`) +
-    "required for submission" framing; self-rated inline `P[1-5]`.
-  - **WARNs (advisory):** missing a required section, hedge words, thin impact
-    (<80 chars), a missing restraint line, a `curl` PoC without the self-ID header.
-- [ ] **VRT** mechanical lookup `vrt_path → priority` (taxonomy JSON + the
-      confirmed-paths overlay; never argue severity). *(Reuse the Python
-      `vrt_lookup.py` via the skill runner, or a small native lookup — confirm.)*
-- [ ] **Dedupe:** stable session `id` identity (**no content hash**) + a
-      non-blocking `dup_scan` (same-host / slug-token overlap) that **flags** a
-      possible duplicate for the operator, never auto-merges; cross-program dedupe
-      stays the Python skill's job.
-- [ ] **Hand-off:** a `Reportable` finding is the input the operator feeds to the
+**Slice 5e-ii — the code-owned quality gate + dedupe.** ✅ **DONE (uncommitted; 275
+lib + 10 bin tests, `clippy -D` + `fmt` clean; offline-verified end-to-end — seeded a
+Reportable, a chain-element, and an over-claim, each gets the right verdict via
+`berserker findings`).** New `src/triage.rs` (pure, platform-neutral, the Phase-5
+redactor/`StopEngine` analog). **Severity reframed per operator (2026-10-25): native,
+platform-neutral `Severity` is the gate's axis; BugCrowd VRT is a seed baseline + one
+label layer, NOT the concept.**
+- [x] A deterministic `gate(&Finding) -> Verdict { Reportable | ChainElement |
+      Reject(reasons) }` — fail-closed. Hard rejects first (self-rated `P[1-5]` in the
+      title; `kind=proven` with no PoC; **claimed `Severity` above what the evidence
+      demonstrates** — the stamp-vs-demonstration heart; a BugCrowd `priority` stamped
+      above the native severity), then the **binary impact gate** (Reportable needs a
+      live PoC + a recovered value + a measured count WITH its denominator + a
+      restraint line; else ChainElement — data must ACTUALLY FLOW). A separate
+      `lint(&Finding) -> Vec<String>` carries the advisory WARNs (missing restraint,
+      count-without-denominator, no attacker goal, PoC-without-liveness, hedge words).
+      *(The report-markdown-specific FAILs — banned `## Severity Justification`,
+      negative-space sections, curl self-ID hygiene — stay in the Python
+      `check_report.py`, run via the `write-report` skill; this gate is the native
+      "is it real, and how strong?" decision on the `Finding` record.)*
+- [x] **Native severity model (full, per operator):** `Severity {Critical|High|Medium
+      |Low|Info|Unknown}` on `Finding` + a platform-neutral `vuln_class`; a native
+      baseline `vuln_class → Severity` map (`triage::baseline_severity`, seeded from
+      BugCrowd VRT common classes with dotted-hierarchy fallback, growable);
+      `demonstrated_severity` = `min(class baseline, evidence tier)` (no PoC ⇒ Low;
+      PoC, no value ⇒ Medium; value, no count ⇒ High; full ⇒ class baseline; unknown
+      class caps at High). The thin BugCrowd label layer is `bugcrowd_priority(Severity)
+      → P1..P5`. **VRT `vrt_path → priority` is demoted to optional BugCrowd
+      report-time enrichment** (the Python `vrt_lookup.py` via the skill), never the
+      gate's severity source.
+- [x] **Dedupe:** stable session `id` identity (**no content hash**) + a non-blocking
+      `dup_scan` (same `vuln_class` + title-token Jaccard overlap, or strong overlap
+      alone) that **flags** possible duplicate ids for the operator, never auto-merges;
+      cross-program dedupe stays the Python `report-matrix` tooling's job.
+- [x] **Hand-off:** a `Reportable` finding is the input the operator feeds to the
       `write-report` skill (via 5d) to generate the house report + run
       `check_report.py`; berserker never auto-submits (that is a 5f/PARK outward
-      action).
-- [ ] Tests: a thin/impact-less finding (302-only) → `ChainElement`; a
-      stamp-vs-evidence mismatch → `Reject`; a fully-proven finding → `Reportable`;
-      `dup_scan` flags a same-host repeat; banned sections/framing rejected; a
-      malformed record fails closed.
+      action). The verdict + warnings surface in `berserker findings` (redaction-routed).
+- [x] Tests (10 in `triage.rs`): baseline map + dotted-hierarchy fallback; BugCrowd
+      label map; `demonstrated_severity` capping by evidence + class; a fully-proven
+      finding → `Reportable`; a thin (302-only) lead → `ChainElement`; a severity
+      over-claim → `Reject`; a priority stamped above severity → `Reject`; a self-rated
+      title + proven-without-PoC → `Reject`; `dup_scan` flags same-class overlap only;
+      `lint` flags a missing restraint + hedges. (Plus the `Severity` enum round-trip +
+      significance threshold in `session.rs`.)
 
-- **Decisions to confirm at build:** (1) native findings table + gate, **delegating
-  report-markdown + the cross-program matrix to the Python `write-report` skill**
-  (via 5d) vs reimplementing in Rust; (2) evidence = PoC-path + inline value +
-  liveness fingerprint, **not** a content-addressed store; (3) dedupe by stable id +
-  human-flagged `dup_scan`, **not** content hashing; (4) VRT via the Python
-  `vrt_lookup.py` (skill) vs a small native lookup.
+- **Decisions (RESOLVED 2026-10-25 via AskUserQuestion):** (1) native findings table +
+  gate, **delegating report-markdown + the cross-program matrix to the Python
+  `write-report` skill** (via 5d) — settled; (2) evidence = PoC-path + inline value +
+  liveness fingerprint, **not** a content-addressed store — settled; (3) dedupe by
+  stable id + human-flagged `dup_scan`, **not** content hashing — settled; (4) VRT →
+  **berserker is NOT BugCrowd-specific**: severity recognition is **native + built-in**
+  (`Severity` + the baseline map), BugCrowd VRT is a **seed baseline + one label layer**
+  (grow/generalize over time), and `vrt_lookup.py` is optional report-time enrichment —
+  **not** the gate's brain. Operator chose the **full native severity model now**.
 
 **Slice 5f — (op) optional agent-bbs posting.** Post findings / coordinate via
 `agent-bbs` over HTTP — operator-driven, **never autonomous** (an outward action ⇒

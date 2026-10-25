@@ -47,6 +47,7 @@ use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::skill::SkillTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
+use berserker::triage::{self, Verdict};
 use uuid::Uuid;
 
 use crate::cli::{Cli, Commands, PromptCmd};
@@ -243,6 +244,9 @@ async fn main() -> Result<()> {
         }
         Commands::Sessions => print_sessions(&open_store()?)?,
         Commands::Parked => print_parked(&open_store()?)?,
+        Commands::Findings { session } => {
+            print_findings(&open_store()?, session.as_deref(), &channel)?
+        }
         Commands::Prompt { action } => run_prompt(action)?,
     }
 
@@ -1727,6 +1731,77 @@ fn print_parked(store: &Store) -> Result<()> {
         let detail = p.detail.trim();
         if !detail.is_empty() {
             println!("    {}", one_line(detail, 100));
+        }
+    }
+    Ok(())
+}
+
+/// Print findings — across all sessions (newest first) or one session
+/// (chronological). Sensitive fields (title, VRT, restraint, attacker goal, PoC
+/// path) route through the redaction channel so `--redacted` masks them; counts and
+/// the liveness hash are not target data and stay clear. No key required.
+fn print_findings(store: &Store, session: Option<&str>, channel: &RedactionChannel) -> Result<()> {
+    let findings = match session {
+        Some(id) => store.list_findings(id).context("listing findings")?,
+        None => store.list_all_findings().context("listing findings")?,
+    };
+    if findings.is_empty() {
+        eprintln!("no findings");
+        return Ok(());
+    }
+    eprintln!("{} finding(s)", findings.len());
+    for f in findings {
+        // Header: when · session · [kind/status] · native severity · title.
+        println!(
+            "{}  session {}  [{}/{}]  sev:{}  {}",
+            f.created,
+            f.session_id,
+            f.kind.as_str(),
+            f.status.as_str(),
+            f.severity.as_str(),
+            one_line(&channel.render(&f.title), 66),
+        );
+        // The code-owned gate verdict (the native "is it real, and how strong?").
+        match triage::gate(&f) {
+            Verdict::Reportable => println!("    verdict REPORTABLE"),
+            Verdict::ChainElement => println!("    verdict chain-element"),
+            Verdict::Reject(reasons) => {
+                println!("    verdict REJECT");
+                for r in reasons {
+                    println!("      - {}", channel.render(&r));
+                }
+            }
+        }
+        for w in triage::lint(&f) {
+            println!("      ~ {w}");
+        }
+        if !f.vrt_path.trim().is_empty() {
+            println!("    VRT {}", channel.render(f.vrt_path.trim()));
+        }
+        // Impact: the measured count with its denominator + the restraint line.
+        let imp = &f.impact;
+        if imp.demonstrated_count.is_some() || !imp.restraint.trim().is_empty() {
+            let measure = match (imp.demonstrated_count, imp.denominator) {
+                (Some(c), Some(d)) => format!("{c}/{d}"),
+                (Some(c), None) => format!("{c}"),
+                _ => "—".to_string(),
+            };
+            let restraint = channel.render(imp.restraint.trim());
+            println!("    impact {measure}  {}", one_line(&restraint, 80));
+        }
+        if !f.attacker_goal.trim().is_empty() {
+            println!(
+                "    goal {}",
+                one_line(&channel.render(f.attacker_goal.trim()), 80)
+            );
+        }
+        let ev = &f.evidence;
+        if !ev.poc_path.trim().is_empty() {
+            let live = match &ev.liveness {
+                Some(l) => format!("  (md5 {}, {}b)", l.md5, l.bytes),
+                None => String::new(),
+            };
+            println!("    poc {}{}", channel.render(ev.poc_path.trim()), live);
         }
     }
     Ok(())

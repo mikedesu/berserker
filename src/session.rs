@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS parked (
   resolved   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_parked_session ON parked(session_id, created);
+CREATE TABLE IF NOT EXISTS findings (
+  id         TEXT PRIMARY KEY NOT NULL,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  created    TEXT NOT NULL,
+  json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_findings_session ON findings(session_id, created);
 ";
 
 /// Lifecycle of a persisted session. A session stays `Running` while in flight,
@@ -181,6 +188,291 @@ pub struct ParkedItem {
     pub status: ParkedStatus,
     pub created: String,
     pub resolved: Option<String>,
+}
+
+/// Serialize/deserialize a string-backed enum through its `as_str`/`parse`, so an
+/// unknown stored value is **fail-safe** (it reads back as the type's safe default
+/// and never errors the whole `Finding`). The enum owns the vocabulary.
+macro_rules! str_enum_serde {
+    ($t:ty) => {
+        impl serde::Serialize for $t {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Ok(<$t>::parse(&String::deserialize(d)?))
+            }
+        }
+    };
+}
+
+/// BugCrowd Priority (P1 highest … P5 lowest). `Tbd` (the default) = the triager's
+/// to assign: in the house model VRT is a **mechanical lookup**, never a self-rated
+/// severity dial, so berserker never stamps a priority it hasn't earned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    P1,
+    P2,
+    P3,
+    P4,
+    P5,
+    #[default]
+    Tbd,
+}
+
+impl Priority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::P1 => "P1",
+            Priority::P2 => "P2",
+            Priority::P3 => "P3",
+            Priority::P4 => "P4",
+            Priority::P5 => "P5",
+            Priority::Tbd => "TBD",
+        }
+    }
+    /// Fail-safe parse: anything not `P1`..`P5` (case-insensitive) is `Tbd`.
+    pub fn parse(s: &str) -> Priority {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "P1" => Priority::P1,
+            "P2" => Priority::P2,
+            "P3" => Priority::P3,
+            "P4" => Priority::P4,
+            "P5" => Priority::P5,
+            _ => Priority::Tbd,
+        }
+    }
+}
+str_enum_serde!(Priority);
+
+/// How far a finding has progressed through the submission pipeline. Fail-safe
+/// parse: an unknown stored value reads back as `Unknown` (still kept, never lost).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindingStatus {
+    #[default]
+    NotSubmitted,
+    Submitted,
+    Triaged,
+    Duplicate,
+    Invalid,
+    Accepted,
+    Paid,
+    Informational,
+    Unknown,
+}
+
+impl FindingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FindingStatus::NotSubmitted => "not_submitted",
+            FindingStatus::Submitted => "submitted",
+            FindingStatus::Triaged => "triaged",
+            FindingStatus::Duplicate => "duplicate",
+            FindingStatus::Invalid => "invalid",
+            FindingStatus::Accepted => "accepted",
+            FindingStatus::Paid => "paid",
+            FindingStatus::Informational => "informational",
+            FindingStatus::Unknown => "unknown",
+        }
+    }
+    pub fn parse(s: &str) -> FindingStatus {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "not_submitted" => FindingStatus::NotSubmitted,
+            "submitted" => FindingStatus::Submitted,
+            "triaged" => FindingStatus::Triaged,
+            "duplicate" => FindingStatus::Duplicate,
+            "invalid" => FindingStatus::Invalid,
+            "accepted" => FindingStatus::Accepted,
+            "paid" => FindingStatus::Paid,
+            "informational" => FindingStatus::Informational,
+            _ => FindingStatus::Unknown,
+        }
+    }
+    /// Advancement rank for the house "most-advanced-status wins" ordering (higher =
+    /// further along). Indeterminate states rank low; terminal outcomes rank high.
+    pub fn rank(self) -> u8 {
+        match self {
+            FindingStatus::NotSubmitted => 0,
+            FindingStatus::Unknown => 1,
+            FindingStatus::Submitted => 2,
+            FindingStatus::Triaged => 3,
+            FindingStatus::Duplicate => 4,
+            FindingStatus::Invalid => 4,
+            FindingStatus::Informational => 4,
+            FindingStatus::Accepted => 5,
+            FindingStatus::Paid => 6,
+        }
+    }
+}
+str_enum_serde!(FindingStatus);
+
+/// The binary house verdict baked into the record: a live-reproducible PoC makes a
+/// finding `Proven` (⇒ a report); without one it is a `ChainElement` (a lead/sub-step
+/// that may compose into a chain); `Killed` = disproven. No hybrid. Fail-safe parse →
+/// `ChainElement` (the conservative default — never assume proven).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindingKind {
+    Proven,
+    #[default]
+    ChainElement,
+    Killed,
+}
+
+impl FindingKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FindingKind::Proven => "proven",
+            FindingKind::ChainElement => "chain_element",
+            FindingKind::Killed => "killed",
+        }
+    }
+    pub fn parse(s: &str) -> FindingKind {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "proven" => FindingKind::Proven,
+            "killed" => FindingKind::Killed,
+            _ => FindingKind::ChainElement,
+        }
+    }
+}
+str_enum_serde!(FindingKind);
+
+/// berserker's **native, platform-neutral** finding strength — the quality gate
+/// reasons about THIS, never a platform's own scale (BugCrowd P1..P5 and the like are
+/// thin label mappings on top; see [`crate::triage`]). A standard qualitative scale so
+/// it generalizes across platforms. Fail-safe parse → `Unknown` (never assume strong).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+    #[default]
+    Unknown,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::High => "high",
+            Severity::Medium => "medium",
+            Severity::Low => "low",
+            Severity::Info => "info",
+            Severity::Unknown => "unknown",
+        }
+    }
+    pub fn parse(s: &str) -> Severity {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "critical" => Severity::Critical,
+            "high" => Severity::High,
+            "medium" => Severity::Medium,
+            "low" => Severity::Low,
+            "info" | "informational" => Severity::Info,
+            _ => Severity::Unknown,
+        }
+    }
+    /// Strength order (higher = stronger); `Unknown` ranks lowest (0).
+    pub fn rank(self) -> u8 {
+        match self {
+            Severity::Unknown => 0,
+            Severity::Info => 1,
+            Severity::Low => 2,
+            Severity::Medium => 3,
+            Severity::High => 4,
+            Severity::Critical => 5,
+        }
+    }
+    /// Reportable-strength = `Medium` and above (a non-self reflected XSS and up);
+    /// `Low`/`Info` are weak/informational.
+    pub fn is_significant(self) -> bool {
+        self.rank() >= Severity::Medium.rank()
+    }
+}
+str_enum_serde!(Severity);
+
+/// The house impact model: data must ACTUALLY FLOW. A measured impact is a number
+/// **with its denominator** (e.g. 50 of 12,000 accounts), plus a blast-radius
+/// **restraint** line (what you deliberately did *not* do). Counts are `None` until
+/// demonstrated — a chain element has no measured impact yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Impact {
+    #[serde(default)]
+    pub demonstrated_count: Option<u64>,
+    #[serde(default)]
+    pub denominator: Option<u64>,
+    #[serde(default)]
+    pub restraint: String,
+}
+
+/// A liveness fingerprint of captured evidence — enough to tell a real artifact from
+/// a stale/empty one, without a content-addressed store: the md5, the byte length,
+/// and when it was taken.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Liveness {
+    pub md5: String,
+    pub bytes: u64,
+    pub when: String,
+}
+
+/// Evidence for a finding: the path to a re-runnable PoC script, the recovered value
+/// it pasted back (proof the data flowed), and an optional liveness fingerprint. Raw
+/// evidence is kept full-fidelity **locally**; display routes through the redactor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Evidence {
+    #[serde(default)]
+    pub poc_path: String,
+    #[serde(default)]
+    pub recovered_value: String,
+    #[serde(default)]
+    pub liveness: Option<Liveness>,
+}
+
+/// A security finding recorded during a hunt — the Phase-5 upgrade of 5b's
+/// lightweight assess-finding into a real, session-scoped record with the house
+/// adversarial-triage model: a binary [`FindingKind`], a structured [`Impact`] and
+/// [`Evidence`], and a VRT path / [`Priority`] that berserker never stamps above the
+/// evidence. The code-owned quality gate (Slice 5e-ii) reads this to decide
+/// Reportable / ChainElement / Reject. Persisted as its serde JSON (like a message),
+/// so nested fields round-trip exactly and new fields are additive.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Finding {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    /// Platform-neutral vulnerability class id (dotted convention, e.g.
+    /// `xss.reflected.non-self`, `sqli`, `idor`). Keys the native baseline-severity
+    /// map in [`crate::triage`]; empty until classified.
+    #[serde(default)]
+    pub vuln_class: String,
+    /// berserker's **native** strength judgment (the gate reasons about this).
+    #[serde(default)]
+    pub severity: Severity,
+    /// BugCrowd VRT path `A > B > C` — a platform **label** layer on top of
+    /// `severity` (optional; a seam for other platforms later), empty until classified.
+    #[serde(default)]
+    pub vrt_path: String,
+    /// BugCrowd priority — a platform label derived from `severity`; never stamped
+    /// above the evidence. `Tbd` by default (the triager's to assign).
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub status: FindingStatus,
+    #[serde(default)]
+    pub kind: FindingKind,
+    #[serde(default)]
+    pub impact: Impact,
+    /// The end-to-end attacker goal the finding demonstrates.
+    #[serde(default)]
+    pub attacker_goal: String,
+    #[serde(default)]
+    pub evidence: Evidence,
+    /// Who found it (agent + model lineage, e.g. `berserker/deepseek-flash`).
+    #[serde(default)]
+    pub discovery_credit: String,
+    pub created: String,
 }
 
 /// The session store: a cheap, clonable handle to one SQLite database.
@@ -464,6 +756,81 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Record a finding (persisted as its serde JSON, like a message). The caller
+    /// supplies a unique `id` (a UUID) and sets `created`.
+    pub fn add_finding(&self, finding: &Finding) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(finding).map_err(to_sqlite_err)?;
+        self.lock().execute(
+            "INSERT INTO findings (id, session_id, created, json) VALUES (?1, ?2, ?3, ?4)",
+            params![finding.id, finding.session_id, finding.created, json],
+        )?;
+        Ok(())
+    }
+
+    /// One finding by id, or `None` if there is no such finding.
+    pub fn get_finding(&self, id: &str) -> rusqlite::Result<Option<Finding>> {
+        let conn = self.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT json FROM findings WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(j) => Ok(Some(serde_json::from_str(&j).map_err(to_sqlite_err)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// All findings for one session, oldest first (discovery order).
+    pub fn list_findings(&self, session_id: &str) -> rusqlite::Result<Vec<Finding>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT json FROM findings WHERE session_id = ?1 ORDER BY created ASC")?;
+        let rows = stmt.query_map(params![session_id], finding_from_row)?;
+        rows.collect()
+    }
+
+    /// All findings across every session, newest first (what `berserker findings`
+    /// lists when no session id is given).
+    pub fn list_all_findings(&self) -> rusqlite::Result<Vec<Finding>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT json FROM findings ORDER BY created DESC")?;
+        let rows = stmt.query_map([], finding_from_row)?;
+        rows.collect()
+    }
+
+    /// Update a finding's lifecycle status (load → mutate → save, atomic under the
+    /// store lock). A no-op if the id is unknown. Distinct from the session-level
+    /// [`Store::set_status`].
+    pub fn set_finding_status(&self, id: &str, status: FindingStatus) -> rusqlite::Result<()> {
+        let conn = self.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT json FROM findings WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            return Ok(());
+        };
+        let mut finding: Finding = serde_json::from_str(&json).map_err(to_sqlite_err)?;
+        finding.status = status;
+        let json = serde_json::to_string(&finding).map_err(to_sqlite_err)?;
+        conn.execute(
+            "UPDATE findings SET json = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        Ok(())
+    }
+}
+
+fn finding_from_row(row: &rusqlite::Row) -> rusqlite::Result<Finding> {
+    let json: String = row.get(0)?;
+    serde_json::from_str(&json).map_err(to_sqlite_err)
 }
 
 fn parked_from_row(row: &rusqlite::Row) -> rusqlite::Result<ParkedItem> {
@@ -781,6 +1148,192 @@ mod tests {
             assert_eq!(ParkedStatus::parse(s.as_str()), s);
         }
         assert_eq!(ParkedStatus::parse("garbage"), ParkedStatus::Parked);
+    }
+
+    fn sample_finding(id: &str, session: &str) -> Finding {
+        Finding {
+            id: id.into(),
+            session_id: session.into(),
+            title: "IDOR on /api/invoices/{id}".into(),
+            vuln_class: "idor".into(),
+            severity: Severity::High,
+            vrt_path: "Broken Access Control > IDOR".into(),
+            priority: Priority::P2,
+            status: FindingStatus::NotSubmitted,
+            kind: FindingKind::Proven,
+            impact: Impact {
+                demonstrated_count: Some(3),
+                denominator: Some(12_000),
+                restraint: "stopped at 3 of my own test accounts".into(),
+            },
+            attacker_goal: "read another tenant's invoice".into(),
+            evidence: Evidence {
+                poc_path: "poc/idor_invoices.py".into(),
+                recovered_value: "ACME-INV-2026-0007 total $4,210".into(),
+                liveness: Some(Liveness {
+                    md5: "d41d8cd98f00b204e9800998ecf8427e".into(),
+                    bytes: 512,
+                    when: "2026-10-25T12:00:00Z".into(),
+                }),
+            },
+            discovery_credit: "berserker/deepseek-flash".into(),
+            created: "2026-10-25T12:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn findings_round_trip_list_and_scope() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        store.create_session("s2", "t", "m", "p").unwrap();
+        assert!(store.list_findings("s1").unwrap().is_empty());
+
+        let f1 = sample_finding("f1", "s1");
+        store.add_finding(&f1).unwrap();
+        let mut f2 = sample_finding("f2", "s1");
+        f2.created = "2026-10-25T13:00:00Z".into();
+        f2.kind = FindingKind::ChainElement;
+        store.add_finding(&f2).unwrap();
+        let mut f3 = sample_finding("f3", "s2");
+        f3.created = "2026-10-25T14:00:00Z".into();
+        store.add_finding(&f3).unwrap();
+
+        // Exact nested round-trip (impact/evidence/liveness all survive).
+        assert_eq!(store.get_finding("f1").unwrap().unwrap(), f1);
+        assert!(store.get_finding("nope").unwrap().is_none());
+
+        // Per-session, oldest-first (discovery order).
+        let s1: Vec<String> = store
+            .list_findings("s1")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(s1, vec!["f1", "f2"]);
+
+        // All sessions, newest-first.
+        let all: Vec<String> = store
+            .list_all_findings()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(all, vec!["f3", "f2", "f1"]);
+    }
+
+    #[test]
+    fn set_finding_status_updates_and_ignores_unknown() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        store.add_finding(&sample_finding("f1", "s1")).unwrap();
+        store.set_finding_status("f1", FindingStatus::Paid).unwrap();
+        assert_eq!(
+            store.get_finding("f1").unwrap().unwrap().status,
+            FindingStatus::Paid
+        );
+        // Unknown id: a no-op, never an error.
+        store
+            .set_finding_status("ghost", FindingStatus::Paid)
+            .unwrap();
+    }
+
+    #[test]
+    fn finding_enums_round_trip_and_are_fail_safe() {
+        for p in [
+            Priority::P1,
+            Priority::P2,
+            Priority::P3,
+            Priority::P4,
+            Priority::P5,
+            Priority::Tbd,
+        ] {
+            assert_eq!(Priority::parse(p.as_str()), p);
+        }
+        assert_eq!(Priority::parse("garbage"), Priority::Tbd);
+        assert_eq!(Priority::parse("p3"), Priority::P3); // case-insensitive
+
+        for s in [
+            FindingStatus::NotSubmitted,
+            FindingStatus::Submitted,
+            FindingStatus::Triaged,
+            FindingStatus::Duplicate,
+            FindingStatus::Invalid,
+            FindingStatus::Accepted,
+            FindingStatus::Paid,
+            FindingStatus::Informational,
+            FindingStatus::Unknown,
+        ] {
+            assert_eq!(FindingStatus::parse(s.as_str()), s);
+        }
+        assert_eq!(FindingStatus::parse("weird"), FindingStatus::Unknown);
+
+        for k in [
+            FindingKind::Proven,
+            FindingKind::ChainElement,
+            FindingKind::Killed,
+        ] {
+            assert_eq!(FindingKind::parse(k.as_str()), k);
+        }
+        assert_eq!(FindingKind::parse("weird"), FindingKind::ChainElement);
+
+        for sev in [
+            Severity::Critical,
+            Severity::High,
+            Severity::Medium,
+            Severity::Low,
+            Severity::Info,
+            Severity::Unknown,
+        ] {
+            assert_eq!(Severity::parse(sev.as_str()), sev);
+        }
+        assert_eq!(Severity::parse("spicy"), Severity::Unknown);
+        assert_eq!(Severity::parse("informational"), Severity::Info); // alias
+        // Strength ordering + the significance threshold (Medium+).
+        assert!(Severity::Critical.rank() > Severity::High.rank());
+        assert!(Severity::High.rank() > Severity::Medium.rank());
+        assert!(Severity::Medium.rank() > Severity::Low.rank());
+        assert!(Severity::Medium.is_significant());
+        assert!(!Severity::Low.is_significant());
+        assert!(!Severity::Unknown.is_significant());
+    }
+
+    #[test]
+    fn finding_status_rank_orders_by_advancement() {
+        use FindingStatus::*;
+        assert!(Paid.rank() > Accepted.rank());
+        assert!(Accepted.rank() > Triaged.rank());
+        assert!(Triaged.rank() > Submitted.rank());
+        assert!(Submitted.rank() > NotSubmitted.rank());
+        assert!(Submitted.rank() > Unknown.rank());
+        assert!(Unknown.rank() >= NotSubmitted.rank());
+    }
+
+    #[test]
+    fn finding_json_is_fail_safe_and_defaults_missing_fields() {
+        // A stored blob with unknown enum values must not fail the whole record —
+        // each enum falls back to its safe default.
+        let unknown = r#"{"id":"f1","session_id":"s1","title":"t","vrt_path":"",
+            "priority":"P9","status":"ancient","kind":"mystery","severity":"spicy",
+            "impact":{"demonstrated_count":null,"denominator":null,"restraint":""},
+            "attacker_goal":"","evidence":{"poc_path":"","recovered_value":"","liveness":null},
+            "discovery_credit":"","created":"2026-10-25T12:00:00Z"}"#;
+        let f: Finding = serde_json::from_str(unknown).unwrap();
+        assert_eq!(f.priority, Priority::Tbd);
+        assert_eq!(f.status, FindingStatus::Unknown);
+        assert_eq!(f.kind, FindingKind::ChainElement);
+        assert_eq!(f.severity, Severity::Unknown);
+
+        // A minimal blob (only the required fields) fills the rest from defaults.
+        let minimal =
+            r#"{"id":"f2","session_id":"s1","title":"t","created":"2026-10-25T12:00:00Z"}"#;
+        let f: Finding = serde_json::from_str(minimal).unwrap();
+        assert_eq!(f.priority, Priority::Tbd);
+        assert_eq!(f.kind, FindingKind::ChainElement);
+        assert_eq!(f.status, FindingStatus::NotSubmitted); // Default, not Unknown
+        assert_eq!(f.severity, Severity::Unknown);
+        assert_eq!(f.vuln_class, "");
+        assert!(f.evidence.liveness.is_none());
+        assert!(f.impact.demonstrated_count.is_none());
     }
 
     #[test]

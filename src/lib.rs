@@ -23,4 +23,5 @@ pub mod session;
 pub mod skills;
 pub mod style;
 pub mod tools;
+pub mod triage;
 pub mod tui;

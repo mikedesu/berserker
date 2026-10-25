@@ -193,6 +193,16 @@ pub enum Commands {
     },
     /// List persisted sessions (most recently updated first).
     Sessions,
+    /// List findings recorded during hunts (optionally scoped to one session).
+    ///
+    /// Each finding carries the house triage model — a binary proven/chain-element
+    /// kind, a structured impact (count + denominator + restraint), evidence (PoC
+    /// path + recovered value + liveness fingerprint), and a VRT path / priority.
+    /// With no session id, lists findings across all sessions (newest first).
+    Findings {
+        /// Limit to one session id (see `berserker sessions`); omitted ⇒ all sessions.
+        session: Option<String>,
+    },
     /// List actions an autonomous hunt parked for the operator (open items).
     ///
     /// During an unattended `hunt`/`loop` the agent records outward / operator-only
