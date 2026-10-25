@@ -96,6 +96,17 @@ impl LogSink {
         ));
     }
 
+    /// Append a harness note line (e.g. a hunt assessment / verdict summary),
+    /// rendered through the channel first (fail-closed, like every other write).
+    /// Flushes any pending streamed block first so ordering is preserved.
+    pub fn log_note(&mut self, text: &str) {
+        self.flush_pending();
+        let red = self.channel.render(text);
+        for line in red.lines() {
+            self.raw_line(line);
+        }
+    }
+
     /// Flush any pending block and the underlying writer. Call at turn boundaries so
     /// a crash mid-session still leaves a complete transcript up to the last turn.
     pub fn flush_turn(&mut self) {

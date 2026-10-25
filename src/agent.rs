@@ -590,6 +590,33 @@ impl<P: Provider> Agent<P> {
         }
     }
 
+    /// A one-off, text-only completion over `messages` with the agent's system
+    /// prompt prepended (so it shares the run's framing and prompt-cache prefix),
+    /// collecting the answer text and the call's token [`Usage`]. Used by the
+    /// autonomy orchestrator (Slice 5b) for the per-iteration self-assessment: it
+    /// advertises no tools and forces a text-only answer, and appends nothing to
+    /// the caller's transcript. The usage is returned so the orchestrator can keep
+    /// the run's cost total accurate; an empty answer is `Ok((String::new(), _))`.
+    pub async fn complete_text(&self, messages: &[Message]) -> Result<(String, Usage), AgentError> {
+        let mut full = Vec::with_capacity(messages.len() + 1);
+        full.push(Message::system(self.system.render()));
+        full.extend_from_slice(messages);
+        let mut stream = self
+            .provider
+            .chat_stream(&full, &[], ToolChoice::None)
+            .await?;
+        let mut out = String::new();
+        let mut usage = Usage::default();
+        while let Some(event) = stream.next().await {
+            match event? {
+                StreamEvent::Content(text) => out.push_str(&text),
+                StreamEvent::Usage(u) => usage = u,
+                _ => {}
+            }
+        }
+        Ok((out, usage))
+    }
+
     /// Authorize each call, execute the allowed ones concurrently, then append
     /// their results as `tool` messages in call order (native tool protocol).
     async fn run_tool_calls(

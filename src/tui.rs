@@ -41,8 +41,11 @@ use ratatui::widgets::{Paragraph, Wrap};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
-use crate::agent::{Agent, EventSink, RunOutcome, StopReason};
-use crate::autonomy::{Budget, Terminal as LoopTerminal, Tracker};
+use crate::agent::{Agent, AgentError, EventSink, RunOutcome, StopReason};
+use crate::autonomy::{
+    AssessStatus, Budget, BudgetHit, EngineInput, StopEngine, Terminal as LoopTerminal, Tracker,
+    Verdict,
+};
 use crate::logging::LogSink;
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
@@ -237,6 +240,11 @@ pub struct App {
     /// input-pane status line, the footer hint, and the title label. `false` in
     /// interactive `run`/`resume`.
     auto: bool,
+    /// Autonomous *hunt* mode (the `hunt` subcommand): auto mode driven by the
+    /// code-owned stop engine (assess → verdict → pivot/act/continue/done) rather
+    /// than a plain budget loop. Only changes labels (title/pane); the driver logic
+    /// lives in [`run`]. `false` for `loop` and interactive runs.
+    hunt: bool,
     /// A short status line for auto mode (e.g. "iteration 3 — running", "sleeping
     /// 300s — Ctrl-C stops"), shown in the input pane. `None` in interactive mode.
     status: Option<String>,
@@ -268,6 +276,7 @@ impl Default for App {
             model: String::new(),
             log: None,
             auto: false,
+            hunt: false,
             status: None,
         }
     }
@@ -654,7 +663,11 @@ fn activity_text(app: &App) -> Text<'static> {
 
 fn footer_line(app: &App) -> Line<'static> {
     let hint = if app.auto {
-        " auto-loop · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
+        if app.hunt {
+            " hunt · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
+        } else {
+            " auto-loop · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
+        }
     } else {
         match app.mode {
             Mode::Idle => " Enter send · Ctrl-C quit · Tab pane · PgUp/PgDn scroll ",
@@ -679,11 +692,13 @@ fn footer_line(app: &App) -> Line<'static> {
         };
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
     }
-    // Running cost estimate (session-cumulative), once a turn has reported usage
-    // and the model is priceable. No target data — safe to leave unmasked, like ctx.
-    if app.usage.total_tokens > 0
-        && let Some(cost) = crate::pricing::estimate_usd(&app.model, &app.usage)
-    {
+    // Running cost estimate (session-cumulative). Shown whenever the model is
+    // priceable — from the very first frame (at ~$0.000000) and growing as turns
+    // report usage — rather than only after the first turn finishes. That matters
+    // for a long autonomous hunt, whose first iteration can run for minutes before
+    // it reports any usage; the earlier `usage > 0` gate made the cost look absent
+    // for that whole stretch. No target data — safe to leave unmasked, like ctx.
+    if let Some(cost) = crate::pricing::estimate_usd(&app.model, &app.usage) {
         // Running cost gets its own highlight (yellow/gold) so it stands out from
         // the dim footer chrome; still not target data, so it is never redacted.
         spans.push(Span::styled(
@@ -724,7 +739,11 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            if app.auto { "loop" } else { "run" },
+            if app.auto {
+                if app.hunt { "hunt" } else { "loop" }
+            } else {
+                "run"
+            },
             Style::default().fg(Color::DarkGray),
         ),
     ]);
@@ -778,14 +797,15 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     let [in_head, in_body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(input);
     if app.auto {
+        let label = if app.hunt { "hunt" } else { "auto-loop" };
         let body = match app.mode {
-            Mode::Running => "⏳ working… · Ctrl-C stops the loop".to_string(),
-            Mode::Idle => app
-                .status
-                .clone()
-                .unwrap_or_else(|| "auto-loop".to_string()),
+            Mode::Running => format!(
+                "⏳ working… · Ctrl-C stops the {}",
+                if app.hunt { "hunt" } else { "loop" }
+            ),
+            Mode::Idle => app.status.clone().unwrap_or_else(|| label.to_string()),
         };
-        frame.render_widget(Paragraph::new(pane_header("auto-loop", false)), in_head);
+        frame.render_widget(Paragraph::new(pane_header(label, false)), in_head);
         frame.render_widget(
             Paragraph::new(body).style(Style::default().fg(Color::DarkGray)),
             in_body,
@@ -933,6 +953,11 @@ fn restore_terminal(enhanced: bool) -> io::Result<()> {
 pub struct AutoConfig {
     pub budget: Budget,
     pub interval: Option<u64>,
+    /// `true` ⇒ goal-driven **hunt** mode: between iterations the code-owned stop
+    /// engine assesses progress and decides continue / pivot / act / done / blocked
+    /// (+ a settlement write-up before a budget cutoff). `false` ⇒ plain `loop`
+    /// (just re-run on the budget with the continue-nudge).
+    pub hunt: bool,
 }
 
 /// Everything [`run`] needs beyond the agent + transcript. Bundled so the TUI entry
@@ -959,6 +984,9 @@ pub struct TurnsSummary {
     /// Completed loop iterations (loop mode only; excludes interactive follow-ups
     /// the operator runs after the loop hands control back).
     pub loop_iterations: u64,
+    /// Evidence-backed findings the hunt stop engine banked (hunt mode only; `0`
+    /// for `loop` / interactive runs).
+    pub findings: u64,
 }
 
 fn add_usage(acc: &mut Usage, u: &Usage) {
@@ -1005,12 +1033,17 @@ pub async fn run<P: Provider>(
     app.model = model;
     app.log = log;
     app.auto = auto.is_some();
+    app.hunt = auto.as_ref().is_some_and(|a| a.hunt);
     if app.auto {
         app.status = Some("iteration 1 — running".to_string());
     }
-    // Autonomy budget tracker (loop mode). Constructed with a default budget in
+    // Autonomy budget tracker (loop/hunt mode). Constructed with a default budget in
     // interactive mode too, where the auto-advance block below is never entered.
     let mut tracker = Tracker::new(auto.as_ref().map(|a| a.budget).unwrap_or_default());
+    // Hunt mode's code-owned stop engine + the deferred settlement hit (set when a
+    // budget trips so the NEXT turn is the forced write-up, after which we stop).
+    let mut engine = StopEngine::new();
+    let mut hunt_settle_hit: Option<BudgetHit> = None;
     // Whether the loop is still auto-advancing. Starts on in loop mode; when the
     // loop ends (budget / Ctrl-C / failure) we flip it off and fall into interactive
     // mode — keeping the TUI up so the operator can keep typing — rather than exiting.
@@ -1065,81 +1098,260 @@ pub async fn run<P: Provider>(
                 }
             }
 
-            // Autonomous loop (loop mode): the orchestrator drives the next iteration
-            // on the budget instead of waiting for typed input. When the loop ends
-            // (budget hit, operator Ctrl-C, or a failed iteration) it does NOT exit
-            // the TUI — it flips off auto mode and hands control to the operator in
-            // interactive mode, so the session stays up for follow-ups.
+            // Autonomous mode (loop / hunt): the orchestrator drives the next
+            // iteration instead of waiting for typed input. Each branch either
+            // `continue 'outer` (runs the next turn) or sets `summary.terminal` (the
+            // auto loop is over) and falls through to the shared flip-to-interactive
+            // tail below — which keeps the TUI up (does NOT exit) so the operator can
+            // type follow-ups or quit (Ctrl-C/Esc).
             if auto_active && let Some(auto_cfg) = auto.as_ref() {
-                let keep_going = match turn_end {
-                    TurnEnd::Cancelled => {
-                        summary.terminal =
-                            Some(LoopTerminal::Blocked("interrupted by operator".to_string()));
-                        false
-                    }
-                    TurnEnd::Failed => {
-                        summary.terminal =
-                            Some(LoopTerminal::Blocked("iteration failed".to_string()));
-                        false
-                    }
-                    TurnEnd::Done(_) => {
-                        tracker.complete_iteration();
-                        app.note(
-                            Role::Prompt,
-                            format!("iteration {} finished", tracker.iterations()),
-                        );
-                        match tracker.hit() {
-                            Some(hit) => {
-                                summary.terminal = Some(LoopTerminal::Exhausted(hit));
-                                false
+                if auto_cfg.hunt {
+                    // ===== HUNT MODE: the code-owned stop engine decides =====
+                    // If the previous turn was the forced settlement write-up, the
+                    // budget already tripped — stop now with that hit.
+                    if let Some(hit) = hunt_settle_hit.take() {
+                        summary.terminal = Some(LoopTerminal::Exhausted(hit));
+                    } else {
+                        match &turn_end {
+                            TurnEnd::Cancelled => {
+                                summary.terminal = Some(LoopTerminal::Blocked(
+                                    "interrupted by operator".to_string(),
+                                ));
                             }
-                            None => true,
+                            TurnEnd::Failed => {
+                                summary.terminal =
+                                    Some(LoopTerminal::Blocked("iteration failed".to_string()));
+                            }
+                            TurnEnd::Done(o) => {
+                                let took_action = o.steps > 0;
+                                tracker.complete_iteration();
+                                app.note(
+                                    Role::Prompt,
+                                    format!("iteration {} finished", tracker.iterations()),
+                                );
+                                // Self-assessment: a dedicated text-only call, kept out
+                                // of the persisted transcript (pushed then popped), and
+                                // interruptible (Ctrl-C/Esc).
+                                app.mode = Mode::Idle;
+                                app.status = Some("assessing progress — Ctrl-C stops".to_string());
+                                guard.draw(&app)?;
+                                messages.push(Message::user(
+                                    crate::autonomy::ASSESSMENT_REQUEST.to_string(),
+                                ));
+                                let assessed = assess_or_interrupt(
+                                    agent,
+                                    messages.as_slice(),
+                                    &mut input,
+                                    &mut app,
+                                    &mut guard,
+                                )
+                                .await?;
+                                messages.pop();
+                                match assessed {
+                                    None => {
+                                        summary.terminal = Some(LoopTerminal::Blocked(
+                                            "interrupted by operator".to_string(),
+                                        ));
+                                    }
+                                    Some(Err(e)) => {
+                                        app.note(
+                                            Role::Error,
+                                            format!("assessment call failed: {e}"),
+                                        );
+                                        summary.terminal = Some(LoopTerminal::Blocked(
+                                            "assessment call failed".to_string(),
+                                        ));
+                                    }
+                                    Some(Ok((text, usage))) => {
+                                        add_usage(&mut summary.usage, &usage);
+                                        add_usage(&mut app.usage, &usage);
+                                        let parsed = crate::autonomy::parse_assessment(&text);
+                                        report_assessment_tui(parsed.as_ref(), &mut app);
+                                        let verdict = engine.evaluate(match &parsed {
+                                            Some(a) => EngineInput {
+                                                status: a.status,
+                                                next_focus: &a.next_focus,
+                                                new_findings: a.evidenced_findings(),
+                                                took_action,
+                                            },
+                                            None => EngineInput {
+                                                status: AssessStatus::Unknown,
+                                                next_focus: "",
+                                                new_findings: 0,
+                                                took_action,
+                                            },
+                                        });
+                                        app.note(
+                                            Role::Dim,
+                                            format!("hunt: {}", describe_verdict_tui(&verdict)),
+                                        );
+                                        match verdict {
+                                            Verdict::Complete => {
+                                                summary.terminal = Some(LoopTerminal::Done)
+                                            }
+                                            Verdict::Blocked(r) => {
+                                                summary.terminal = Some(LoopTerminal::Blocked(r))
+                                            }
+                                            other => {
+                                                // continue / pivot / act: settle if the
+                                                // budget tripped, else run the next one.
+                                                match tracker.hit() {
+                                                    Some(hit) => {
+                                                        app.note(
+                                                            Role::Prompt,
+                                                            "budget reached — forcing a final write-up",
+                                                        );
+                                                        let m = Message::user(
+                                                            crate::autonomy::SETTLEMENT_NUDGE
+                                                                .to_string(),
+                                                        );
+                                                        if let Some(r) = &recorder {
+                                                            r.on_message(&m);
+                                                        }
+                                                        messages.push(m);
+                                                        hunt_settle_hit = Some(hit);
+                                                        app.status = Some(
+                                                            "final write-up — running".to_string(),
+                                                        );
+                                                        pending_turn = true;
+                                                        continue 'outer;
+                                                    }
+                                                    None => {
+                                                        let interrupted = if let Some(secs) =
+                                                            auto_cfg.interval.filter(|s| *s > 0)
+                                                        {
+                                                            app.status = Some(format!(
+                                                                "next iteration in {} — Ctrl-C stops",
+                                                                fmt_remaining(Duration::from_secs(
+                                                                    secs
+                                                                ))
+                                                            ));
+                                                            guard.draw(&app)?;
+                                                            sleep_or_interrupt(
+                                                                secs, &mut input, &mut app,
+                                                                &mut guard,
+                                                            )
+                                                            .await?
+                                                        } else {
+                                                            false
+                                                        };
+                                                        if interrupted {
+                                                            summary.terminal =
+                                                                Some(LoopTerminal::Blocked(
+                                                                    "interrupted by operator"
+                                                                        .to_string(),
+                                                                ));
+                                                        } else {
+                                                            let nudge = match other {
+                                                                Verdict::Pivot => {
+                                                                    crate::autonomy::PIVOT_NUDGE
+                                                                }
+                                                                Verdict::Act => {
+                                                                    crate::autonomy::ACT_NUDGE
+                                                                }
+                                                                _ => {
+                                                                    crate::autonomy::CONTINUE_NUDGE
+                                                                }
+                                                            };
+                                                            let m =
+                                                                Message::user(nudge.to_string());
+                                                            if let Some(r) = &recorder {
+                                                                r.on_message(&m);
+                                                            }
+                                                            messages.push(m);
+                                                            app.status = Some(format!(
+                                                                "iteration {} — running",
+                                                                tracker.iterations() + 1
+                                                            ));
+                                                            pending_turn = true;
+                                                            continue 'outer;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                };
-                if keep_going {
-                    // Sleep between iterations, staying responsive; Ctrl-C/Esc stops.
-                    let interrupted = if let Some(secs) = auto_cfg.interval.filter(|s| *s > 0) {
-                        app.mode = Mode::Idle;
-                        app.status = Some(format!(
-                            "next iteration in {} — Ctrl-C stops",
-                            fmt_remaining(Duration::from_secs(secs))
-                        ));
-                        guard.draw(&app)?;
-                        sleep_or_interrupt(secs, &mut input, &mut app, &mut guard).await?
-                    } else {
-                        false
-                    };
-                    if interrupted {
-                        summary.terminal =
-                            Some(LoopTerminal::Blocked("interrupted by operator".to_string()));
-                    } else {
-                        // Inject the continue-nudge (recorded at the loop's sequence)
-                        // and run the next iteration on the continued transcript.
-                        let nudge = Message::user(crate::autonomy::LOOP_CONTINUE_NUDGE.to_string());
-                        if let Some(r) = &recorder {
-                            r.on_message(&nudge);
+                } else {
+                    // ===== LOOP MODE: re-run on the budget (no stop engine) =====
+                    let keep_going = match turn_end {
+                        TurnEnd::Cancelled => {
+                            summary.terminal =
+                                Some(LoopTerminal::Blocked("interrupted by operator".to_string()));
+                            false
                         }
-                        messages.push(nudge);
-                        app.status =
-                            Some(format!("iteration {} — running", tracker.iterations() + 1));
-                        pending_turn = true;
-                        continue 'outer;
+                        TurnEnd::Failed => {
+                            summary.terminal =
+                                Some(LoopTerminal::Blocked("iteration failed".to_string()));
+                            false
+                        }
+                        TurnEnd::Done(_) => {
+                            tracker.complete_iteration();
+                            app.note(
+                                Role::Prompt,
+                                format!("iteration {} finished", tracker.iterations()),
+                            );
+                            match tracker.hit() {
+                                Some(hit) => {
+                                    summary.terminal = Some(LoopTerminal::Exhausted(hit));
+                                    false
+                                }
+                                None => true,
+                            }
+                        }
+                    };
+                    if keep_going {
+                        // Sleep between iterations, staying responsive; Ctrl-C/Esc stops.
+                        let interrupted = if let Some(secs) = auto_cfg.interval.filter(|s| *s > 0) {
+                            app.mode = Mode::Idle;
+                            app.status = Some(format!(
+                                "next iteration in {} — Ctrl-C stops",
+                                fmt_remaining(Duration::from_secs(secs))
+                            ));
+                            guard.draw(&app)?;
+                            sleep_or_interrupt(secs, &mut input, &mut app, &mut guard).await?
+                        } else {
+                            false
+                        };
+                        if interrupted {
+                            summary.terminal =
+                                Some(LoopTerminal::Blocked("interrupted by operator".to_string()));
+                        } else {
+                            // Inject the continue-nudge (recorded at the loop's sequence)
+                            // and run the next iteration on the continued transcript.
+                            let nudge =
+                                Message::user(crate::autonomy::LOOP_CONTINUE_NUDGE.to_string());
+                            if let Some(r) = &recorder {
+                                r.on_message(&nudge);
+                            }
+                            messages.push(nudge);
+                            app.status =
+                                Some(format!("iteration {} — running", tracker.iterations() + 1));
+                            pending_turn = true;
+                            continue 'outer;
+                        }
                     }
                 }
-                // The loop is over: flip to interactive mode (keep the TUI up) instead
-                // of exiting. The operator can type follow-ups or quit (Ctrl-C/Esc).
+
+                // The auto loop is over: flip to interactive mode (keep the TUI up)
+                // instead of exiting. The operator can type follow-ups or quit.
                 summary.loop_iterations = tracker.iterations();
+                summary.findings = engine.findings_banked(); // 0 in loop mode
                 auto_active = false;
                 app.auto = false;
+                let kind = if app.hunt { "hunt" } else { "loop" };
                 let reason = match summary.terminal.as_ref() {
+                    Some(LoopTerminal::Done) => "goal met".to_string(),
                     Some(LoopTerminal::Exhausted(hit)) => hit.describe().to_string(),
                     Some(LoopTerminal::Blocked(r)) => r.clone(),
                     _ => "finished".to_string(),
                 };
                 app.note(
                     Role::Prompt,
-                    format!("loop ended ({reason}) — type to continue, Ctrl-C/Esc to quit"),
+                    format!("{kind} ended ({reason}) — type to continue, Ctrl-C/Esc to quit"),
                 );
             }
 
@@ -1314,6 +1526,93 @@ async fn sleep_or_interrupt(
                 _ => {}
             }
         }
+    }
+}
+
+/// Run the hunt self-assessment (a text-only [`Agent::complete_text`] call) while
+/// keeping the TUI responsive: Ctrl-C/Esc interrupts (→ `None`), scroll/resize
+/// still redraw. Returns the provider result, or `None` if the operator stopped.
+async fn assess_or_interrupt<P: Provider>(
+    agent: &Agent<P>,
+    messages: &[Message],
+    input: &mut EventStream,
+    app: &mut App,
+    guard: &mut TerminalGuard,
+) -> Result<Option<Result<(String, Usage), AgentError>>> {
+    let fut = agent.complete_text(messages);
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return Ok(Some(res)),
+            maybe = input.next() => match maybe {
+                Some(Ok(Event::Key(key)))
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Char('c') if ctrl => return Ok(None),
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
+                        KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
+                        KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
+                        KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
+                        KeyCode::Tab => { app.focus = app.focus.next(); guard.draw(app)?; }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
+                Some(Err(_)) | None => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Surface a parsed hunt self-assessment (status, progress, banked findings) in the
+/// activity pane. Raw text is stored; `activity_text` redacts it at render time when
+/// the channel is on (so entities in model-reported progress/evidence stay masked).
+fn report_assessment_tui(assessment: Option<&crate::autonomy::Assessment>, app: &mut App) {
+    match assessment {
+        None => app.note(Role::Dim, "assessment unparseable — treating as continue"),
+        Some(a) => {
+            let status = match a.status {
+                AssessStatus::Complete => "complete",
+                AssessStatus::Blocked => "blocked",
+                AssessStatus::InProgress => "in progress",
+                AssessStatus::Unknown => "unknown",
+            };
+            let progress = a.progress.trim();
+            if progress.is_empty() {
+                app.note(Role::Prompt, format!("assessment: {status}"));
+            } else {
+                app.note(
+                    Role::Prompt,
+                    format!("assessment: {status} — {}", one_line(progress, 160)),
+                );
+            }
+            for f in &a.findings {
+                let (title, evidence) = (f.title.trim(), f.evidence.trim());
+                if evidence.is_empty() {
+                    app.note(Role::Ok, format!("finding: {title}"));
+                } else {
+                    app.note(
+                        Role::Ok,
+                        format!("finding: {title} — {}", one_line(evidence, 160)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A one-line operator-facing description of a hunt engine verdict.
+fn describe_verdict_tui(verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Complete => "goal met — evidence banked".to_string(),
+        Verdict::Continue => "continuing".to_string(),
+        Verdict::Pivot => "stagnation — forcing a different approach".to_string(),
+        Verdict::Act => "no concrete progress — demanding an action".to_string(),
+        Verdict::Blocked(r) => format!("blocked: {r}"),
     }
 }
 
@@ -1610,15 +1909,15 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_running_cost_once_usage_known() {
+    fn footer_shows_running_cost_from_the_start() {
         let mut app = App::new();
         app.model = "deepseek-flash".to_string(); // a priced model
-        // No usage yet ⇒ no cost span.
-        assert!(
-            !footer_str(&app).contains('$'),
-            "cost shown before any usage"
-        );
-        // After a turn reports usage, a cumulative ~$ estimate appears.
+        // A priced model shows the running cost from the first frame (at
+        // ~$0.000000), before any usage — so a long autonomous iteration doesn't
+        // look costless while it runs. (Regression: it used to be gated on usage.)
+        let f0 = footer_str(&app);
+        assert!(f0.contains("~$0.000000"), "cost absent at zero usage: {f0}");
+        // After a turn reports usage, the cumulative ~$ estimate grows.
         app.usage = Usage {
             prompt_tokens: 1000,
             completion_tokens: 500,
@@ -1627,6 +1926,10 @@ mod tests {
         };
         let f = footer_str(&app);
         assert!(f.contains("~$"), "running cost estimate missing: {f}");
+        assert!(
+            !f.contains("~$0.000000"),
+            "cost did not grow with usage: {f}"
+        );
     }
 
     #[test]
@@ -1903,6 +2206,86 @@ mod tests {
             !s2.contains("auto-loop"),
             "interactive must not show auto-loop chrome: {s2}"
         );
+    }
+
+    #[test]
+    fn hunt_mode_labels_the_title_and_input_pane() {
+        // Hunt mode reuses the auto driver but labels the title + input pane "hunt".
+        let mut app = App::new();
+        app.auto = true;
+        app.hunt = true;
+        app.status = Some("iteration 2 — running".to_string());
+        app.mode = Mode::Idle;
+        let screen = frame_string(&app, 80, 24);
+        assert!(screen.contains("hunt"), "hunt label missing: {screen}");
+        assert!(
+            !screen.contains("auto-loop"),
+            "hunt must not show the loop header: {screen}"
+        );
+        // A plain loop (auto but not hunt) still reads "loop", never "hunt".
+        let mut loop_app = App::new();
+        loop_app.auto = true;
+        loop_app.mode = Mode::Idle;
+        let s = frame_string(&loop_app, 80, 24);
+        assert!(!s.contains("hunt"), "loop must not be labelled hunt: {s}");
+    }
+
+    #[test]
+    fn footer_cost_shows_from_zero_usage_when_priceable() {
+        // Regression: the running cost must be visible from the first frame (at
+        // ~$0.000000), not gated on a completed turn — otherwise a long hunt
+        // iteration (minutes with no reported usage yet) looks like it has no cost.
+        let mut app = App::new();
+        app.auto = true;
+        app.hunt = true;
+        app.mode = Mode::Idle;
+        app.model = "deepseek-flash".to_string();
+        app.usage = Usage::default(); // zero usage, as during a long first iteration
+        let s = frame_string(&app, 100, 24);
+        assert!(
+            s.contains("~$0.000000"),
+            "priceable cost missing at zero usage: {s}"
+        );
+
+        // An unknown / empty model is not priceable ⇒ no cost span (no fake number).
+        let mut unknown = App::new();
+        unknown.auto = true;
+        unknown.model = "mystery-model".to_string();
+        unknown.usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            total_tokens: 1200,
+            ..Default::default()
+        };
+        let u = frame_string(&unknown, 100, 24);
+        assert!(
+            !u.contains("~$"),
+            "unpriceable model must show no cost: {u}"
+        );
+    }
+
+    #[test]
+    fn report_assessment_notes_status_and_findings() {
+        let mut app = App::new();
+        let a = crate::autonomy::parse_assessment(
+            "{\"status\":\"in_progress\",\"progress\":\"mapped the API\",\
+             \"next_focus\":\"test auth\",\"findings\":[{\"title\":\"open redirect\",\
+             \"evidence\":\"/go?u= bounced offsite\"}]}",
+        );
+        report_assessment_tui(a.as_ref(), &mut app);
+        let joined = app
+            .activity
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("assessment: in progress"), "{joined}");
+        assert!(joined.contains("mapped the API"), "{joined}");
+        assert!(joined.contains("finding: open redirect"), "{joined}");
+        // Unparseable input notes the fail-safe continue.
+        let mut app2 = App::new();
+        report_assessment_tui(None, &mut app2);
+        assert!(app2.activity.iter().any(|(_, t)| t.contains("unparseable")));
     }
 
     #[test]

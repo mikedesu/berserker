@@ -162,6 +162,36 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
+        Commands::Hunt {
+            goal,
+            interval,
+            max_iterations,
+            max_wall,
+            deadline,
+        } => {
+            // Parse the budget before building the provider, so a bad duration /
+            // timestamp fails without needing an API key.
+            let budget = parse_loop_budget(max_iterations, max_wall, deadline)?;
+            let provider = build_provider(&cfg)?;
+            run_hunt(
+                provider,
+                &cfg,
+                goal,
+                HuntOpts {
+                    budget,
+                    interval,
+                    display,
+                    prompted: cli.prompted,
+                    remember: cli.remember,
+                    read_only: cli.read_only,
+                    channel: channel.clone(),
+                    log_path: cli.log.clone(),
+                    tui: !cli.no_tui,
+                    markdown: !cli.no_markdown,
+                },
+            )
+            .await?;
+        }
         Commands::Resume { id, instruction } => {
             // Validate the session before building the provider, so a bad id (or a
             // read-only `sessions`-style mistake) fails helpfully without a key.
@@ -888,7 +918,11 @@ async fn run_loop(
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 log,
-                auto: Some(berserker::tui::AutoConfig { budget, interval }),
+                auto: Some(berserker::tui::AutoConfig {
+                    budget,
+                    interval,
+                    hunt: false,
+                }),
             },
         )
         .await?;
@@ -1076,6 +1110,464 @@ fn add_usage(a: Usage, b: &Usage) -> Usage {
         prompt_cache_hit_tokens: a.prompt_cache_hit_tokens + b.prompt_cache_hit_tokens,
         prompt_cache_miss_tokens: a.prompt_cache_miss_tokens + b.prompt_cache_miss_tokens,
     }
+}
+
+/// Everything `run_hunt` needs beyond the provider + goal. Bundled so the runner
+/// stays within clippy's argument-count bar.
+struct HuntOpts {
+    budget: Budget,
+    interval: Option<u64>,
+    display: DisplayOpts,
+    prompted: bool,
+    remember: bool,
+    /// Drop the file-writing tools (`--read-only`).
+    read_only: bool,
+    channel: Arc<RedactionChannel>,
+    log_path: Option<PathBuf>,
+    /// Watch the hunt live in the TUI (default; `--no-tui` / non-TTY ⇒ plain sink).
+    tui: bool,
+    /// Render TUI answers as markdown (default; `--no-markdown` off).
+    markdown: bool,
+}
+
+/// Goal mode (`berserker hunt --goal`): pursue a fixed goal across iterations with
+/// a **code-owned stop engine** above the agent — the core of safe autonomy. Each
+/// iteration runs the agent toward the goal, then the harness asks for a structured
+/// self-assessment (a dedicated text-only call, kept out of the persisted
+/// transcript) and the [`autonomy::StopEngine`] decides: continue, pivot (on
+/// stagnation), act (hard-floor / unevidenced "done"), done (only with banked
+/// evidence — `prove_goal`), or blocked (operator handoff). A [`Budget`] backstops
+/// the run via the same [`Tracker`] as `loop`; before any budget cutoff a final
+/// settlement write-up iteration is forced so findings are never lost. Uses the
+/// plain streaming sink (the TUI hunt-view is a follow-on); always persists a
+/// resumable session. The engine is the rail; the model only chooses what to do
+/// *within* an iteration.
+async fn run_hunt(
+    provider: OpenAiCompatible,
+    cfg: &Config,
+    goal: String,
+    opts: HuntOpts,
+) -> Result<()> {
+    let HuntOpts {
+        budget,
+        interval,
+        display,
+        prompted,
+        remember,
+        read_only,
+        channel,
+        log_path,
+        tui,
+        markdown,
+    } = opts;
+    tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "hunt (autonomy)");
+
+    // Persist a resumable session (always, like `loop`): create the row + print the
+    // id now, so even a crash on the first iteration leaves a resumable session.
+    let store = open_store()?;
+    let id = Uuid::new_v4().to_string();
+    store
+        .create_session(&id, &goal, &cfg.model, cfg.profile.as_str())
+        .context("creating hunt session")?;
+    eprintln!("[hunt] session {id} — resume with: berserker resume {id}");
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &format!("[hunt] goal: {goal}"),
+            stderr_color()
+        )
+    );
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &describe_budget(&budget, interval),
+            stderr_color()
+        )
+    );
+    if read_only {
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Prompt,
+                "[hunt] read-only — file-writing tools disabled",
+                stderr_color()
+            )
+        );
+    }
+
+    // Seed the continued transcript with the goal stated as the opening instruction.
+    channel.note_operator_input(&goal);
+    let seed = format!("Begin the hunt. Work toward this goal: {goal}");
+    let mut messages = vec![Message::user(seed.clone())];
+    store
+        .append_message(&id, 0, &messages[0])
+        .context("persisting the hunt goal")?;
+    store
+        .set_status(&id, SessionStatus::Running)
+        .context("marking session running")?;
+    let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+        store.clone(),
+        id.clone(),
+        messages.len() as i64,
+    ));
+    if let Err(e) = store.snapshot_body(&effective_body(), None) {
+        tracing::warn!(error = %e, "failed to snapshot prompt body");
+    }
+
+    // The session log (`--log`): a redacted transcript teed alongside the sink.
+    let mut log = match &log_path {
+        Some(p) => Some(LogSink::open(p, channel.clone(), &cfg.model)?),
+        None => None,
+    };
+    if let Some(l) = log.as_mut() {
+        l.log_user(&seed);
+    }
+
+    // Watch the hunt live in the TUI by default; fall back to the plain streaming
+    // sink for unattended / piped / `--no-tui` runs. Both drive the same code-owned
+    // stop engine + continued transcript + session — only the display differs. The
+    // stdin approver only works in the plain sink, so the TUI gets the denying
+    // approver (an `Ask` is blocked → the agent pivots; a raw-mode prompt would
+    // corrupt the frame and stall an unattended hunt) — see `build_agent`.
+    let use_tui = tui && std::io::stdout().is_terminal();
+    let agent = build_agent(
+        provider,
+        cfg,
+        AgentBuild {
+            prompted,
+            remember,
+            read_only,
+            stdin_approval: !use_tui,
+            loop_note: Some(autonomy::hunt_system_note(&goal, read_only)),
+        },
+    )?
+    .with_recorder(recorder.clone());
+
+    if use_tui {
+        // The TUI hunt-view: the auto-driver runs the same assessment → stop-engine →
+        // pivot/act/continue/settle flow each iteration, then drops to interactive
+        // when the hunt ends (goal met / budget / Ctrl-C), keeping the TUI up.
+        let summary = berserker::tui::run(
+            &agent,
+            &mut messages,
+            berserker::tui::TuiConfig {
+                recorder: Some(recorder.clone()),
+                markdown,
+                channel: channel.clone(),
+                model: cfg.model.clone(),
+                log,
+                auto: Some(berserker::tui::AutoConfig {
+                    budget,
+                    interval,
+                    hunt: true,
+                }),
+            },
+        )
+        .await?;
+        finalize_hunt(
+            &store,
+            &id,
+            summary.terminal.as_ref(),
+            summary.loop_iterations as usize,
+            summary.findings,
+        );
+        report_usage(cfg, Some(summary.usage));
+        return Ok(());
+    }
+
+    // Plain (non-TUI) orchestrator. The code-owned rails: the budget Tracker
+    // (time/iterations) and the StopEngine (semantics), combined each pass.
+    let mut tracker = Tracker::new(budget);
+    let mut engine = autonomy::StopEngine::new();
+    let mut total = Usage::default();
+    let mut next_instruction: Option<String> = None;
+
+    let terminal = 'outer: loop {
+        // Budget backstop. Before stopping, force ONE settlement write-up iteration
+        // (only if real work happened) so findings are banked, never lost to a hard
+        // stop. The branch always breaks after, so settlement runs at most once.
+        if let Some(hit) = tracker.hit() {
+            if tracker.iterations() > 0 {
+                eprintln!(
+                    "{}",
+                    style::line(
+                        Role::Prompt,
+                        "[hunt] budget reached — forcing a final write-up",
+                        stderr_color()
+                    )
+                );
+                let m = Message::user(autonomy::SETTLEMENT_NUDGE.to_string());
+                recorder.on_message(&m);
+                messages.push(m);
+                let mut sink = TtySink::new(display, channel.clone());
+                let settle = {
+                    let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
+                    tokio::pin!(fut);
+                    tokio::select! {
+                        res = &mut fut => Some(res),
+                        _ = tokio::signal::ctrl_c() => None,
+                    }
+                };
+                sink.finish();
+                match settle {
+                    Some(Ok(o)) => {
+                        total = add_usage(total, &o.usage);
+                        if let Some(l) = log.as_mut() {
+                            l.log_tokens(&o.usage, &cfg.model);
+                            l.flush_turn();
+                        }
+                    }
+                    Some(Err(e)) => return Err(e.into()),
+                    None => {} // interrupted during settlement — stop anyway
+                }
+            }
+            break Terminal::Exhausted(hit);
+        }
+
+        let n = tracker.iterations() + 1;
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Prompt,
+                &format!("[hunt] iteration {n}"),
+                stderr_color()
+            )
+        );
+
+        // Inject the reframing instruction the engine chose last iteration (nothing
+        // on the first pass — the seed goal stands).
+        if let Some(instr) = next_instruction.take() {
+            let m = Message::user(instr);
+            recorder.on_message(&m);
+            messages.push(m);
+        }
+
+        // One iteration toward the goal, racing Ctrl-C.
+        let mut sink = TtySink::new(display, channel.clone());
+        let outcome = {
+            let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => res?,
+                _ = tokio::signal::ctrl_c() => {
+                    break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+                }
+            }
+        };
+        sink.finish();
+        total = add_usage(total, &outcome.usage);
+        if let Some(l) = log.as_mut() {
+            l.log_tokens(&outcome.usage, &cfg.model);
+            l.flush_turn();
+        }
+        tracker.complete_iteration();
+
+        // Ask for the structured self-assessment on a dedicated, text-only call,
+        // kept OUT of the persisted transcript (pushed then popped, recorded
+        // nowhere). Race Ctrl-C so a long call can be interrupted.
+        messages.push(Message::user(autonomy::ASSESSMENT_REQUEST.to_string()));
+        let assess = {
+            let fut = agent.complete_text(messages.as_slice());
+            tokio::pin!(fut);
+            tokio::select! {
+                res = &mut fut => Some(res),
+                _ = tokio::signal::ctrl_c() => None,
+            }
+        };
+        messages.pop();
+        let assessment_text = match assess {
+            Some(Ok((t, u))) => {
+                total = add_usage(total, &u); // the assessment call spends tokens too
+                t
+            }
+            Some(Err(e)) => return Err(e.into()),
+            None => break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into()),
+        };
+        let parsed = autonomy::parse_assessment(&assessment_text);
+        report_assessment(parsed.as_ref(), &channel, log.as_mut());
+
+        // The code-owned engine decides. `took_action` = the iteration ran ≥1 tool
+        // step (the hard-floor signal); an unparseable assessment is `Unknown`.
+        let verdict = engine.evaluate(match &parsed {
+            Some(a) => autonomy::EngineInput {
+                status: a.status,
+                next_focus: &a.next_focus,
+                new_findings: a.evidenced_findings(),
+                took_action: outcome.steps > 0,
+            },
+            None => autonomy::EngineInput {
+                status: autonomy::AssessStatus::Unknown,
+                next_focus: "",
+                new_findings: 0,
+                took_action: outcome.steps > 0,
+            },
+        });
+        let verdict_line = format!("[hunt] {}", describe_verdict(&verdict));
+        eprintln!("{}", style::line(Role::Dim, &verdict_line, stderr_color()));
+        if let Some(l) = log.as_mut() {
+            l.log_note(&verdict_line);
+        }
+
+        match verdict {
+            autonomy::Verdict::Complete => break 'outer Terminal::Done,
+            autonomy::Verdict::Blocked(r) => break 'outer Terminal::Blocked(r),
+            autonomy::Verdict::Pivot => next_instruction = Some(autonomy::PIVOT_NUDGE.to_string()),
+            autonomy::Verdict::Act => next_instruction = Some(autonomy::ACT_NUDGE.to_string()),
+            autonomy::Verdict::Continue => {
+                next_instruction = Some(autonomy::CONTINUE_NUDGE.to_string())
+            }
+        }
+
+        // Sleep between iterations (interruptible), unless the budget is now hit.
+        if tracker.hit().is_none()
+            && let Some(secs) = interval
+            && secs > 0
+        {
+            eprintln!(
+                "{}",
+                style::line(
+                    Role::Dim,
+                    &format!("[hunt] sleeping {secs}s"),
+                    stderr_color()
+                )
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                _ = tokio::signal::ctrl_c() => {
+                    break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+                }
+            }
+        }
+    };
+
+    finalize_hunt(
+        &store,
+        &id,
+        Some(&terminal),
+        tracker.iterations() as usize,
+        engine.findings_banked(),
+    );
+    report_usage(cfg, Some(total));
+    Ok(())
+}
+
+/// Surface a parsed self-assessment (status + progress + any banked findings) to
+/// the operator on stderr — redacted through the channel — and mirror a terse note
+/// into the transcript log (the dedicated assessment call bypasses the agent's
+/// sink, so this is how it reaches the log). `None` = unparseable (fail-safe).
+fn report_assessment(
+    assessment: Option<&autonomy::Assessment>,
+    channel: &RedactionChannel,
+    log: Option<&mut LogSink>,
+) {
+    let color = stderr_color();
+    match assessment {
+        None => eprintln!(
+            "{}",
+            style::line(
+                Role::Dim,
+                "[hunt] assessment unparseable — treating as continue",
+                color
+            )
+        ),
+        Some(a) => {
+            let status = match a.status {
+                autonomy::AssessStatus::Complete => "complete",
+                autonomy::AssessStatus::Blocked => "blocked",
+                autonomy::AssessStatus::InProgress => "in progress",
+                autonomy::AssessStatus::Unknown => "unknown",
+            };
+            let progress = channel.render(a.progress.trim());
+            let body = if progress.is_empty() {
+                format!("[hunt] assessment: {status}")
+            } else {
+                format!("[hunt] assessment: {status} — {}", one_line(&progress, 160))
+            };
+            eprintln!("{}", style::line(Role::Prompt, &body, color));
+            for f in &a.findings {
+                let title = channel.render(f.title.trim());
+                let evidence = channel.render(f.evidence.trim());
+                let line = if evidence.is_empty() {
+                    format!("[finding] {title}")
+                } else {
+                    format!("[finding] {title} — {}", one_line(&evidence, 160))
+                };
+                eprintln!("{}", style::line(Role::Ok, &line, color));
+            }
+        }
+    }
+    if let Some(l) = log {
+        match assessment {
+            None => l.log_note("[hunt] assessment unparseable — treating as continue"),
+            Some(a) => {
+                l.log_note(&format!(
+                    "[hunt] assessment status={status:?} findings={n} progress={progress}",
+                    status = a.status,
+                    n = a.findings.len(),
+                    progress = a.progress.trim(),
+                ));
+                for f in &a.findings {
+                    l.log_note(&format!(
+                        "[finding] {} — {}",
+                        f.title.trim(),
+                        f.evidence.trim()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// A one-line operator-facing description of an engine verdict.
+fn describe_verdict(verdict: &autonomy::Verdict) -> String {
+    match verdict {
+        autonomy::Verdict::Complete => "goal met — evidence banked".to_string(),
+        autonomy::Verdict::Continue => "continuing".to_string(),
+        autonomy::Verdict::Pivot => {
+            "stagnation detected — forcing a different approach".to_string()
+        }
+        autonomy::Verdict::Act => "no concrete progress — demanding a concrete action".to_string(),
+        autonomy::Verdict::Blocked(r) => format!("blocked: {r}"),
+    }
+}
+
+/// Finalize a hunt session and print the stop summary. A `Done` hunt (goal met,
+/// evidence-backed) is marked `Done`; an `Exhausted`/`Blocked` hunt (or a `None`
+/// terminal, e.g. the TUI quit before the engine decided) stays `Running`
+/// (resumable), as a loop does. Shared by the plain and TUI paths.
+fn finalize_hunt(
+    store: &Store,
+    id: &str,
+    terminal: Option<&Terminal>,
+    iterations: usize,
+    findings: u64,
+) {
+    let status = match terminal {
+        Some(Terminal::Done) => SessionStatus::Done,
+        _ => SessionStatus::Running,
+    };
+    if let Err(e) = store.set_status(id, status) {
+        tracing::warn!(error = %e, "failed to finalize hunt session status");
+    }
+    let reason = match terminal {
+        Some(Terminal::Done) => "goal met (evidence banked)".to_string(),
+        Some(Terminal::Exhausted(hit)) => hit.describe().to_string(),
+        Some(Terminal::Blocked(r)) => r.clone(),
+        None => "stopped".to_string(),
+    };
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &format!(
+                "[hunt] stopped: {reason} after {iterations} iteration(s), {findings} finding(s) banked"
+            ),
+            stderr_color()
+        )
+    );
+    eprintln!("[hunt] session {id} saved — resume with: berserker resume {id}");
 }
 
 /// Load the editable system-prompt body and the persistent-memory layer from

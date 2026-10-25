@@ -824,24 +824,101 @@ autonomy, and the budget primitives everything else reuses.
   existing interactive `resume`); iteration markers inside the `--log`; evolving
   per-iteration instructions + the stop-condition engine (5b).
 
-**Slice 5b — Goal mode + the stop-condition engine (`berserker hunt --goal`).** The
-core of safe autonomy.
-- [ ] `StopEngine` (code-owned, pure, tested): after each iteration it consumes a
-      structured self-assessment + run state → continue / `Done` / `Exhausted` /
-      `Blocked`. Includes the **stagnation fingerprint** (a `next_focus` direction
-      repeated ≥3× with zero new findings ⇒ force a *pivot*, not a stop), the
-      **hard-floor** (goal unmet + nothing in progress ⇒ must act), and **`prove_goal`**
-      (the goal is met only when backed by evidence / a banked finding — an LLM
-      "done" claim alone never completes it).
-- [ ] Orchestrator: each iteration runs `Agent::run` toward the goal, then asks the
-      model for a **structured self-assessment** (`{status, progress, next_focus,
-      findings[]}`), parsed **fail-safe** (unparseable ⇒ treat as continue, capped);
-      the engine decides; on pivot the next instruction is reframed.
-- [ ] **Settlement wrap-up:** before any budget cutoff, force a final "write up what
-      you found" iteration so results are banked, never lost to a hard stop.
-- [ ] Tests: stop taxonomy from assessments; stagnation pivots at the 3rd repeat;
-      hard-floor fires; `prove_goal` rejects an unevidenced "done"; settlement runs
-      before cutoff; an unparseable assessment degrades safely.
+**Slice 5b — Goal mode + the stop-condition engine (`berserker hunt --goal`).** ✅
+**DONE (uncommitted; 230 lib + 10 bin tests, `clippy -D` + `fmt` clean).** The
+core of safe autonomy. Decisions (operator, 2026-10-24, AskUserQuestion): the
+self-assessment is a **dedicated follow-up call** per iteration (robust, kept out
+of the work transcript) over parse-from-the-answer; `hunt` ships on the **plain
+streaming sink now** (the TUI hunt-view is a focused follow-on, 5b-ii) over a full
+TUI auto-view in this slice; and `prove_goal` is **strict — completion requires a
+banked, evidence-backed finding** (a bare model "done" never completes it).
+- [x] `StopEngine` (code-owned, pure, tested — the Phase-5 redactor-analog) in
+      `src/autonomy.rs`. `evaluate(EngineInput{status, next_focus, new_findings,
+      took_action}) -> Verdict` where `Verdict = Complete | Continue | Pivot | Act |
+      Blocked(String)`. Clock-free + stateful across iterations (like
+      `Tracker::hit_at`): it banks cumulative evidence-backed findings, tracks the
+      stagnation streak, and counts unparseable assessments. Checks, in order: the
+      **unparseable cap** (`UNPARSEABLE_CAP=3` consecutive `Unknown` ⇒ `Blocked`,
+      the fail-safe); a self-reported **`blocked`** ⇒ `Blocked`; **`prove_goal`** —
+      a `complete` claim is honored **only** if ≥1 evidence-backed finding is banked,
+      else downgraded to `Act` (an unevidenced "done" never completes); the
+      **hard-floor** — goal unmet + the iteration took no concrete action (0 tool
+      steps) + 0 findings ⇒ `Act`; the **stagnation fingerprint** — the same
+      normalized `next_focus` proposed `STAGNATION_LIMIT=3`× with no new findings ⇒
+      `Pivot` (a new finding resets the streak — progress is not stagnation); else
+      `Continue`. The orchestrator maps `Complete → Terminal::Done`, `Blocked →
+      Terminal::Blocked`, and a budget hit → `Terminal::Exhausted` (the engine owns
+      semantics; the `Tracker` owns time/iterations). Budgets are **not** the
+      engine's concern — a clean split that keeps it a pure unit.
+- [x] `Assessment {status, progress, next_focus, findings[]}` + `AssessStatus
+      {InProgress, Complete, Blocked, Unknown}` + `AssessFinding {title, evidence}`;
+      `parse_assessment(text)` is **fence/prose-tolerant** (takes the first-`{`..
+      last-`}` span, requires ≥1 schema key) and **fail-safe** (`None` on junk ⇒ the
+      orchestrator feeds `Unknown`, counted toward the cap). `evidenced_findings()`
+      counts only findings with non-empty evidence (what `prove_goal` trusts).
+- [x] Orchestrator `run_hunt` (`main.rs`, mirrors `run_loop`): seeds the goal as the
+      opening instruction on a continued, resumable session; each iteration runs
+      `Agent::run` toward the goal, then a **dedicated text-only assessment call**
+      (`Agent::complete_text`, system-prompt-framed, tools off) — pushed then popped,
+      **never persisted** — is parsed and fed to the engine with `took_action =
+      (tool steps > 0)`. On `Pivot`/`Act`/`Continue` the next in-transcript user turn
+      is a reframing nudge (`PIVOT_NUDGE`/`ACT_NUDGE`/`CONTINUE_NUDGE`); `Complete`/
+      `Blocked`/budget end the run. New `autonomy::hunt_system_note(goal, read_only)`
+      (reuses `SystemPrompt::with_loop_note`, after memory + before the tails). The
+      assessment call's `Usage` is folded into the cost total (accurate accounting).
+      Findings + status surface as `[hunt] assessment …` / `[finding] …` lines
+      (redacted via the channel) and into `--log` (new `LogSink::log_note`).
+- [x] **Settlement wrap-up:** when the budget trips (and ≥1 iteration ran), the
+      orchestrator forces ONE final `SETTLEMENT_NUDGE` write-up iteration before
+      breaking `Exhausted`, so confirmed findings + leads are banked and never lost
+      to a hard stop. (It runs as an extra iteration at the cutoff — a `Done`/
+      `Blocked` stop needs no settlement.)
+- [x] Both the iteration run and the assessment call (and the inter-iteration sleep)
+      race Ctrl-C → `Terminal::Blocked`. A `Done` hunt marks the session `Done`;
+      `Exhausted`/`Blocked` stay `Running` (resumable), like a loop.
+- [x] Tests (13 new, all in `autonomy.rs`): `parse_assessment` full-schema /
+      fence+prose / fail-safe-on-junk + evidence counting; the engine stop taxonomy
+      (continue / self-reported-block); `prove_goal` rejects an unevidenced "done"
+      then honors it once a finding is banked; the hard-floor fires on a no-action
+      iteration; stagnation pivots on the 3rd repeat and resets after; a new finding
+      resets the streak; changing focus avoids a pivot; unparseable degrades to
+      continue then caps to `Blocked`, and a good assessment resets the run; the
+      hunt note states the goal + read-only clause.
+- Out of scope / noted: the settlement runs one iteration *past* a wall/deadline
+      budget (accepted — banking beats a strict cutoff); the orchestrator flow
+      (settlement, pivot reframing live) is operator-run end-to-end — the engine +
+      parser are the unit-tested core, as the 5a loop orchestrator was. The findings
+      here are a lightweight `prove_goal` signal; the session-scoped **findings table
+      + quality gate are Slice 5e**.
+
+**Slice 5b-ii — TUI hunt-view (operator feedback 2026-10-24: `hunt` must show the
+TUI like `loop`/`run`, not the plain sink).** ✅ **DONE (uncommitted; 232 lib + 10
+bin tests, `clippy -D` + `fmt` clean).** Pulled the deferred hunt TUI forward the
+same session, after the operator saw `hunt` render plain. The TUI auto-driver
+(`tui::run`, built for `loop` in 5a) gained a **hunt branch**, selected by
+`AutoConfig.hunt`: after each `Done` iteration it runs the same code-owned flow as
+the plain orchestrator — a **dedicated, interruptible self-assessment call**
+(`assess_or_interrupt` → `Agent::complete_text`, pushed-then-popped, usage folded
+into the footer cost), `parse_assessment`, `StopEngine::evaluate` with
+`took_action = steps>0`, the assessment + findings surfaced in the activity pane
+(`report_assessment_tui`, redacted at render), and the verdict → a reframing nudge
+(`PIVOT_/ACT_/CONTINUE_NUDGE`), `Terminal::Done`, `Terminal::Blocked`, or (on a
+budget trip) a forced `SETTLEMENT_NUDGE` write-up turn via a deferred
+`hunt_settle_hit` → `Exhausted`. The assessment call + the inter-iteration sleep
+both race Ctrl-C/Esc. When the hunt ends it **drops to interactive** (keeps the TUI
+up) exactly like the loop. `run_hunt` now picks TUI vs plain like `loop`
+(`!--no-tui && is_terminal()`), using the denying approver under the TUI;
+`TurnsSummary` gained `findings` (banked count, 0 for loop); title / input-pane /
+footer read `hunt`. New tests: `hunt_mode_labels_the_title_and_input_pane`,
+`report_assessment_notes_status_and_findings`. **Follow-up (operator feedback: the
+footer cost went missing in hunt):** the running-cost footer was gated on
+`usage.total_tokens > 0`, so it looked absent for the whole of hunt's long first
+iteration (which reports no usage until it finishes — loop/run turns are short, so
+it appeared fast). Now the cost shows whenever the **model is priceable** — from the
+first frame at `~$0.000000`, growing per iteration (unpriced models still show
+nothing). Tests `footer_shows_running_cost_from_the_start` (updated) +
+`footer_cost_shows_from_zero_usage_when_priceable` (frame-level, hunt mode). 233 lib
++ 10 bin tests.
 
 **Slice 5c — Full-auto research orchestrator + operator PARK + unattended doctrine.**
 - [ ] Lead/hunt state: pick the highest-value lead, go **deeper** before abandoning

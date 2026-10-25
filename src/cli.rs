@@ -152,6 +152,32 @@ pub enum Commands {
         #[arg(long, value_name = "TS")]
         deadline: Option<String>,
     },
+    /// Autonomously pursue a goal: iterate toward it, with a code-owned stop engine.
+    ///
+    /// Each iteration works toward `--goal`, then the harness asks the model for a
+    /// structured self-assessment and a code-owned engine decides whether to
+    /// continue, force a different approach (on stagnation), demand a concrete
+    /// action, finish (only with banked evidence), or hand back to the operator.
+    /// A budget (`--max-iterations`/`--max-wall`/`--deadline`) backstops the run;
+    /// a final write-up iteration is forced before a budget cutoff. Always
+    /// persists a resumable session; pair with `--log` to keep a transcript.
+    Hunt {
+        /// The goal to pursue (fixed for the whole run).
+        #[arg(long, value_name = "TEXT")]
+        goal: String,
+        /// Sleep this many seconds between iterations (default: none).
+        #[arg(long)]
+        interval: Option<u64>,
+        /// Stop after this many iterations (capped by a hard safety backstop).
+        #[arg(long = "max-iterations", value_name = "N")]
+        max_iterations: Option<u64>,
+        /// Stop after this much wall-clock time (e.g. 30m, 2h, 1h30m, 90s).
+        #[arg(long = "max-wall", value_name = "DUR")]
+        max_wall: Option<String>,
+        /// Stop at this absolute time (RFC3339, e.g. 2026-10-25T18:00:00Z).
+        #[arg(long, value_name = "TS")]
+        deadline: Option<String>,
+    },
     /// Resume a persisted session, reloading its full transcript and continuing.
     Resume {
         /// The session id to resume (see `berserker sessions`).

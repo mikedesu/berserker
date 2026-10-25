@@ -239,6 +239,373 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total))
 }
 
+// ---------------------------------------------------------------------------
+// Slice 5b — goal mode + the stop-condition engine.
+//
+// The orchestrator runs `Agent::run` toward a fixed goal each iteration, then
+// asks the model for a structured self-assessment and feeds it to the
+// code-owned [`StopEngine`]. The engine — the Phase-5 redactor-analog — is
+// pure and clock-free (like [`Tracker::hit_at`]), so its decision logic is
+// unit-tested without a provider or a sleep. The model proposes; the code
+// disposes (`CLAUDE.md` §4 immutable-surfaces principle).
+// ---------------------------------------------------------------------------
+
+/// How many consecutive iterations proposing the *same* next focus, with no new
+/// evidence-backed findings, before the engine forces a pivot to a different
+/// approach (ARTEX's stagnation fingerprint).
+pub const STAGNATION_LIMIT: u32 = 3;
+
+/// How many consecutive unparseable self-assessments before the engine gives up
+/// and blocks for the operator — the fail-safe cap for a model that will not emit
+/// the structured report (an unparseable assessment is otherwise treated as
+/// "continue").
+pub const UNPARSEABLE_CAP: u32 = 3;
+
+/// The loop-mode framing's goal-driven sibling, injected into the system prompt
+/// (via [`SystemPrompt::with_loop_note`](crate::prompt::SystemPrompt::with_loop_note),
+/// after memory and before the safety tails) so the agent knows it is on a
+/// `berserker hunt`: a fixed goal, a code-owned stop engine above it, and
+/// completion that requires concrete evidence (not a bare claim).
+pub fn hunt_system_note(goal: &str, read_only: bool) -> String {
+    let mut s = format!(
+        "--- HUNT MODE (berserker hunt) ---\n\
+         You are on an autonomous, goal-driven engagement. Your GOAL, fixed for \
+         the whole run, is:\n\n    {}\n\n\
+         Work toward the goal one iteration at a time. Each iteration: pick the \
+         highest-value lead, take a CONCRETE action with the tools (recon, fetch, \
+         read, test) rather than only planning, and go deeper on a promising lead \
+         before abandoning it. A code-owned stop engine runs ABOVE you: it tracks \
+         your progress, forces a different approach if you stall on one angle, and \
+         ends the run when the goal is met or a budget is reached. You cannot mark \
+         the goal complete by assertion — completion requires concrete, reproduced \
+         EVIDENCE (a demonstrated finding), so bank findings with their evidence as \
+         you get them. After each iteration the harness asks you for a short \
+         structured self-assessment; answer it honestly.",
+        goal.trim()
+    );
+    if read_only {
+        s.push_str(
+            "\nThis is a READ-ONLY hunt: you have no file-writing tools. Observe, \
+             analyze, fetch, and report only.",
+        );
+    }
+    s
+}
+
+/// The ephemeral user turn appended (and immediately removed, never persisted) to
+/// request a structured self-assessment after each hunt iteration. The reply is
+/// parsed by [`parse_assessment`]; anything unparseable is treated fail-safe as
+/// "continue" (and counts toward [`UNPARSEABLE_CAP`]).
+pub const ASSESSMENT_REQUEST: &str = "\
+Self-assessment checkpoint for the harness (this is NOT part of the task, and you \
+are not being asked to do more work now). Reply with ONLY a single JSON object and \
+no other text, in exactly this shape:\n\
+{\"status\":\"in_progress|complete|blocked\",\"progress\":\"one or two sentences on \
+what changed this iteration\",\"next_focus\":\"the single most valuable concrete \
+step you will take next\",\"findings\":[{\"title\":\"short label\",\"evidence\":\"how \
+you reproduced or proved it, and where\"}]}\n\
+Rules: use \"complete\" ONLY if the goal is fully achieved AND backed by concrete \
+evidence (a reproduced finding). Use \"blocked\" ONLY if you cannot proceed \
+without the operator (an action that needs approval, or missing authorization). \
+List an item under \"findings\" only when you have evidence for it this iteration; \
+use [] if none. Do not call tools; return only the JSON object.";
+
+/// Injected as the next user turn when the engine forces a pivot (stagnation).
+pub const PIVOT_NUDGE: &str = "\
+The harness has detected you repeating the same approach without new results. Stop \
+that line of attack now. Choose a GENUINELY DIFFERENT angle toward the goal — a \
+different surface, technique, endpoint, parameter, or lead — and take a concrete \
+action on it this iteration.";
+
+/// Injected as the next user turn on the hard-floor: the iteration took no concrete
+/// action, or the model claimed completion without evidence.
+pub const ACT_NUDGE: &str = "\
+You have not made concrete progress toward the goal. Do not just plan or restate \
+intentions, and do not claim completion without evidence. Take a concrete action \
+with the tools right now (run a command, fetch a URL, read a file, test an input) \
+and report the result.";
+
+/// Injected as the next user turn for a normal continue (no reframing needed).
+pub const CONTINUE_NUDGE: &str = "\
+Continue toward the goal. Take the next concrete step you identified and report \
+what changed. Do not repeat work already done.";
+
+/// Injected for the forced settlement iteration before a budget cutoff, so results
+/// are written up and never lost to a hard stop.
+pub const SETTLEMENT_NUDGE: &str = "\
+We are stopping now — the run budget is reached. Do not start new work. Write up \
+concisely what you found: confirmed findings with their evidence, promising leads \
+you did not get to confirm, and the next steps a future run should take. This is \
+your final iteration.";
+
+/// The model's self-reported status for an iteration, parsed from the assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssessStatus {
+    /// Still working toward the goal.
+    InProgress,
+    /// The model claims the goal is met (subject to `prove_goal`).
+    Complete,
+    /// The model cannot proceed without the operator.
+    Blocked,
+    /// The assessment could not be parsed this iteration (fail-safe).
+    Unknown,
+}
+
+impl AssessStatus {
+    /// Map the model's free-form status string to a status. An unrecognized
+    /// string is the safe default (`InProgress` ⇒ keep going).
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "complete" | "done" | "finished" | "completed" => AssessStatus::Complete,
+            "blocked" | "stuck" | "parked" | "park" => AssessStatus::Blocked,
+            _ => AssessStatus::InProgress,
+        }
+    }
+}
+
+/// One finding the model banked in a self-assessment. In 5b a finding is a
+/// lightweight signal for `prove_goal` and the activity log; the session-scoped
+/// findings table + quality gate are Slice 5e.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssessFinding {
+    pub title: String,
+    pub evidence: String,
+}
+
+/// A parsed per-iteration self-assessment: `{status, progress, next_focus,
+/// findings[]}`. Produced by [`parse_assessment`] (fail-safe — unparseable input
+/// yields `None`, which the orchestrator maps to an `Unknown`-status continue).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    pub status: AssessStatus,
+    pub progress: String,
+    pub next_focus: String,
+    pub findings: Vec<AssessFinding>,
+}
+
+impl Assessment {
+    /// Findings reported this iteration that carry evidence (non-empty
+    /// `evidence`) — the only ones that count toward proving the goal.
+    pub fn evidenced_findings(&self) -> u64 {
+        self.findings
+            .iter()
+            .filter(|f| !f.evidence.trim().is_empty())
+            .count() as u64
+    }
+}
+
+/// Parse a self-assessment out of the model's reply, tolerant of fences / prose
+/// around the JSON (it takes the span from the first `{` to the last `}`).
+/// Returns `None` when there is no JSON object, it does not parse, or it carries
+/// none of the expected keys — the orchestrator treats `None` as a fail-safe
+/// "continue" (counted toward [`UNPARSEABLE_CAP`]).
+pub fn parse_assessment(text: &str) -> Option<Assessment> {
+    let json = extract_json_object(text)?;
+    let v: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let obj = v.as_object()?;
+    // Guard against an unrelated JSON object elsewhere in the reply: require at
+    // least one of the schema's keys before trusting it as an assessment.
+    const KEYS: [&str; 4] = ["status", "progress", "next_focus", "findings"];
+    if !KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    let str_field = |k: &str| -> String {
+        obj.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let status = obj
+        .get("status")
+        .and_then(|x| x.as_str())
+        .map(AssessStatus::parse)
+        .unwrap_or(AssessStatus::InProgress);
+    let findings = obj
+        .get("findings")
+        .and_then(|f| f.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let o = f.as_object()?;
+                    let title = o
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let evidence = o
+                        .get("evidence")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    // Drop a wholly-empty entry.
+                    (!title.is_empty() || !evidence.is_empty())
+                        .then_some(AssessFinding { title, evidence })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Assessment {
+        status,
+        progress: str_field("progress"),
+        next_focus: str_field("next_focus"),
+        findings,
+    })
+}
+
+/// Take the substring from the first `{` to the last `}` (inclusive), so a JSON
+/// object wrapped in ``` fences or surrounding prose still parses. `serde_json`
+/// validates it; a malformed span simply fails to parse upstream.
+fn extract_json_object(text: &str) -> Option<String> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    (end >= start).then(|| text[start..=end].to_string())
+}
+
+/// What the [`StopEngine`] reads from one completed iteration.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineInput<'a> {
+    /// The model's self-reported status (`Unknown` if the assessment was unparseable).
+    pub status: AssessStatus,
+    /// The model's proposed next step (the stagnation fingerprint; `""` if unknown).
+    pub next_focus: &'a str,
+    /// Evidence-backed findings reported THIS iteration.
+    pub new_findings: u64,
+    /// Whether the iteration took a concrete action (ran ≥1 tool step).
+    pub took_action: bool,
+}
+
+/// The engine's decision for the orchestrator after an iteration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Goal met AND evidence-backed — the hunt may finish ([`Terminal::Done`]).
+    Complete,
+    /// Keep going on the model's proposed focus (normal progress).
+    Continue,
+    /// Stagnation: the same focus repeated with no new findings — force a
+    /// different approach next iteration.
+    Pivot,
+    /// Hard-floor: the goal is unmet and the iteration took no concrete action (or
+    /// an unevidenced completion was claimed) — the model must act, not stall.
+    Act,
+    /// Stop and hand back to the operator — a self-reported block, or the
+    /// unparseable-assessment cap tripped ([`Terminal::Blocked`]).
+    Blocked(String),
+}
+
+/// The code-owned stop-condition engine: the Phase-5 analog of the redactor —
+/// pure, deterministic, and the most-tested code in the phase. It consumes a
+/// per-iteration [`EngineInput`] and decides whether the hunt continues, pivots,
+/// must act, is complete, or is blocked. Budgets/time are **not** its concern —
+/// the orchestrator's [`Tracker`] owns those; the engine owns the *semantics*
+/// (`prove_goal`, stagnation, the hard-floor, the unparseable cap).
+#[derive(Debug, Default)]
+pub struct StopEngine {
+    /// Cumulative evidence-backed findings banked across the hunt (`prove_goal`).
+    findings_banked: u64,
+    /// The normalized focus of the current stagnation streak, if any.
+    streak_focus: Option<String>,
+    /// How many consecutive iterations the streak focus has been proposed with no
+    /// new findings.
+    streak_len: u32,
+    /// Consecutive unparseable assessments (the fail-safe cap).
+    unparseable_run: u32,
+}
+
+impl StopEngine {
+    pub fn new() -> Self {
+        StopEngine::default()
+    }
+
+    /// Cumulative evidence-backed findings banked so far.
+    pub fn findings_banked(&self) -> u64 {
+        self.findings_banked
+    }
+
+    /// Decide what the orchestrator should do after an iteration. Order matters:
+    /// the fail-safe cap and the explicit block/complete claims are resolved
+    /// first, then the hard-floor, then stagnation, else continue.
+    pub fn evaluate(&mut self, input: EngineInput) -> Verdict {
+        // Bank this iteration's findings first, so `prove_goal` and the stagnation
+        // reset below both see them.
+        self.findings_banked = self.findings_banked.saturating_add(input.new_findings);
+
+        // Fail-safe cap: a model that never returns a parseable assessment must not
+        // spin forever — after N in a row, hand back to the operator.
+        if input.status == AssessStatus::Unknown {
+            self.unparseable_run = self.unparseable_run.saturating_add(1);
+            if self.unparseable_run >= UNPARSEABLE_CAP {
+                return Verdict::Blocked(format!(
+                    "the model returned no parseable self-assessment for {} iterations in a row",
+                    self.unparseable_run
+                ));
+            }
+        } else {
+            self.unparseable_run = 0;
+        }
+
+        match input.status {
+            // Self-reported hard block ⇒ operator handoff (PARK in 5c).
+            AssessStatus::Blocked => {
+                return Verdict::Blocked(
+                    "the model reported it is blocked and needs the operator".into(),
+                );
+            }
+            // prove_goal: a "complete" claim counts only when backed by banked
+            // evidence; an unevidenced "done" is rejected and the hunt continues.
+            AssessStatus::Complete => {
+                return if self.findings_banked > 0 {
+                    Verdict::Complete
+                } else {
+                    Verdict::Act
+                };
+            }
+            AssessStatus::InProgress | AssessStatus::Unknown => {}
+        }
+
+        // Hard-floor: goal unmet and nothing concrete happened this iteration ⇒
+        // the model must act, not keep planning. (Takes priority over stagnation,
+        // which is about an *active* approach that is not paying off.)
+        if !input.took_action && input.new_findings == 0 {
+            return Verdict::Act;
+        }
+
+        // Stagnation fingerprint. New findings are progress, so they reset the
+        // streak; otherwise the same proposed focus repeated STAGNATION_LIMIT times
+        // forces a pivot (and resets, so we pivot once, not every turn after).
+        let fp = normalize_focus(input.next_focus);
+        if input.new_findings > 0 {
+            self.streak_focus = Some(fp);
+            self.streak_len = 1;
+            return Verdict::Continue;
+        }
+        match &self.streak_focus {
+            Some(prev) if *prev == fp => self.streak_len = self.streak_len.saturating_add(1),
+            _ => {
+                self.streak_focus = Some(fp);
+                self.streak_len = 1;
+            }
+        }
+        if self.streak_len >= STAGNATION_LIMIT {
+            self.streak_focus = None;
+            self.streak_len = 0;
+            return Verdict::Pivot;
+        }
+        Verdict::Continue
+    }
+}
+
+/// Normalize a proposed next focus for the stagnation fingerprint: collapse
+/// whitespace and lowercase, so trivial rewording does not dodge the detector.
+fn normalize_focus(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +756,208 @@ mod tests {
             Terminal::Exhausted(BudgetHit::HardCap)
         );
         assert_ne!(Terminal::Blocked("a".into()), Terminal::Blocked("b".into()));
+    }
+
+    // --- Slice 5b: parse_assessment + StopEngine -------------------------------
+
+    /// An `EngineInput` with sensible defaults for a test (acting, no findings).
+    fn input(status: AssessStatus, focus: &str) -> EngineInput<'_> {
+        EngineInput {
+            status,
+            next_focus: focus,
+            new_findings: 0,
+            took_action: true,
+        }
+    }
+
+    #[test]
+    fn parse_assessment_reads_the_full_schema() {
+        let text = r#"{"status":"in_progress","progress":"enumerated endpoints",
+            "next_focus":"test the login form for SQLi",
+            "findings":[{"title":"reflected XSS","evidence":"payload fired at /q?s="}]}"#;
+        let a = parse_assessment(text).unwrap();
+        assert_eq!(a.status, AssessStatus::InProgress);
+        assert_eq!(a.progress, "enumerated endpoints");
+        assert_eq!(a.next_focus, "test the login form for SQLi");
+        assert_eq!(a.findings.len(), 1);
+        assert_eq!(a.findings[0].title, "reflected XSS");
+        assert_eq!(a.evidenced_findings(), 1);
+    }
+
+    #[test]
+    fn parse_assessment_tolerates_fences_and_prose() {
+        let text = "Here is my checkpoint:\n```json\n{\"status\":\"complete\",\
+            \"progress\":\"done\",\"next_focus\":\"\",\"findings\":[]}\n```\nThanks!";
+        let a = parse_assessment(text).unwrap();
+        assert_eq!(a.status, AssessStatus::Complete);
+        assert!(a.findings.is_empty());
+        assert_eq!(a.evidenced_findings(), 0);
+    }
+
+    #[test]
+    fn parse_assessment_is_fail_safe_on_junk() {
+        // No JSON at all, and a JSON object with none of the schema keys.
+        assert!(parse_assessment("I could not find anything this round.").is_none());
+        assert!(parse_assessment("{\"unrelated\":true}").is_none());
+        // A finding with no evidence does not count toward proving the goal.
+        let a =
+            parse_assessment("{\"status\":\"in_progress\",\"findings\":[{\"title\":\"maybe\"}]}")
+                .unwrap();
+        assert_eq!(a.findings.len(), 1);
+        assert_eq!(a.evidenced_findings(), 0);
+    }
+
+    #[test]
+    fn engine_continues_on_plain_progress() {
+        let mut e = StopEngine::new();
+        assert_eq!(
+            e.evaluate(input(AssessStatus::InProgress, "probe the API")),
+            Verdict::Continue
+        );
+    }
+
+    #[test]
+    fn engine_blocks_on_self_reported_block() {
+        let mut e = StopEngine::new();
+        assert!(matches!(
+            e.evaluate(input(AssessStatus::Blocked, "need approval")),
+            Verdict::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn prove_goal_rejects_unevidenced_done() {
+        let mut e = StopEngine::new();
+        // "complete" with nothing banked ⇒ not Complete, keep hunting (Act).
+        assert_eq!(e.evaluate(input(AssessStatus::Complete, "")), Verdict::Act);
+        // Bank a finding, then a completion claim is honored.
+        assert_eq!(
+            e.evaluate(EngineInput {
+                status: AssessStatus::InProgress,
+                next_focus: "confirm the IDOR",
+                new_findings: 1,
+                took_action: true,
+            }),
+            Verdict::Continue
+        );
+        assert_eq!(e.findings_banked(), 1);
+        assert_eq!(
+            e.evaluate(input(AssessStatus::Complete, "")),
+            Verdict::Complete
+        );
+    }
+
+    #[test]
+    fn hard_floor_fires_when_no_action_taken() {
+        let mut e = StopEngine::new();
+        let stalled = EngineInput {
+            status: AssessStatus::InProgress,
+            next_focus: "think about the problem",
+            new_findings: 0,
+            took_action: false,
+        };
+        assert_eq!(e.evaluate(stalled), Verdict::Act);
+    }
+
+    #[test]
+    fn stagnation_pivots_on_the_third_repeat() {
+        let mut e = StopEngine::new();
+        let same = || input(AssessStatus::InProgress, "brute force the login");
+        assert_eq!(e.evaluate(same()), Verdict::Continue); // streak 1
+        assert_eq!(e.evaluate(same()), Verdict::Continue); // streak 2
+        assert_eq!(e.evaluate(same()), Verdict::Pivot); // streak 3 ⇒ pivot
+        // After a pivot the streak resets, so the next same-focus turn continues.
+        assert_eq!(e.evaluate(same()), Verdict::Continue);
+    }
+
+    #[test]
+    fn a_new_finding_resets_stagnation() {
+        let mut e = StopEngine::new();
+        let dry = || input(AssessStatus::InProgress, "fuzz the upload endpoint");
+        assert_eq!(e.evaluate(dry()), Verdict::Continue); // streak 1
+        assert_eq!(e.evaluate(dry()), Verdict::Continue); // streak 2
+        // A finding on the same focus is progress — reset, do not pivot.
+        assert_eq!(
+            e.evaluate(EngineInput {
+                status: AssessStatus::InProgress,
+                next_focus: "fuzz the upload endpoint",
+                new_findings: 1,
+                took_action: true,
+            }),
+            Verdict::Continue
+        );
+        // Streak restarts from here, so one more dry turn still continues.
+        assert_eq!(e.evaluate(dry()), Verdict::Continue);
+    }
+
+    #[test]
+    fn changing_focus_avoids_a_pivot() {
+        let mut e = StopEngine::new();
+        assert_eq!(
+            e.evaluate(input(AssessStatus::InProgress, "approach A")),
+            Verdict::Continue
+        );
+        assert_eq!(
+            e.evaluate(input(AssessStatus::InProgress, "approach B")),
+            Verdict::Continue
+        );
+        assert_eq!(
+            e.evaluate(input(AssessStatus::InProgress, "approach A")),
+            Verdict::Continue
+        );
+        // Three turns, but never the same focus thrice in a row ⇒ no pivot.
+    }
+
+    #[test]
+    fn unparseable_assessments_degrade_then_cap() {
+        let mut e = StopEngine::new();
+        // Unknown status (unparseable) with an action taken ⇒ continue, until the
+        // cap, which hands back to the operator.
+        for _ in 0..(UNPARSEABLE_CAP - 1) {
+            assert_eq!(
+                e.evaluate(input(AssessStatus::Unknown, "")),
+                Verdict::Continue
+            );
+        }
+        assert!(matches!(
+            e.evaluate(input(AssessStatus::Unknown, "")),
+            Verdict::Blocked(_)
+        ));
+    }
+
+    #[test]
+    fn a_parseable_assessment_resets_the_unparseable_run() {
+        let mut e = StopEngine::new();
+        assert_eq!(
+            e.evaluate(input(AssessStatus::Unknown, "")),
+            Verdict::Continue
+        );
+        assert_eq!(
+            e.evaluate(input(AssessStatus::Unknown, "")),
+            Verdict::Continue
+        );
+        // A good assessment resets the counter...
+        assert_eq!(
+            e.evaluate(input(AssessStatus::InProgress, "a")),
+            Verdict::Continue
+        );
+        // ...so two more unparseable ones do not trip the cap.
+        assert_eq!(
+            e.evaluate(input(AssessStatus::Unknown, "")),
+            Verdict::Continue
+        );
+        assert_eq!(
+            e.evaluate(input(AssessStatus::Unknown, "")),
+            Verdict::Continue
+        );
+    }
+
+    #[test]
+    fn hunt_note_states_goal_and_read_only() {
+        let note = hunt_system_note("find an IDOR in the billing API", false);
+        assert!(note.contains("HUNT MODE"));
+        assert!(note.contains("find an IDOR in the billing API"));
+        assert!(!note.contains("READ-ONLY"));
+        assert!(hunt_system_note("x", true).contains("READ-ONLY"));
     }
 }
