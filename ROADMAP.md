@@ -975,8 +975,11 @@ write-confinement.
       — dropped, false-positive-prone. Lead/deepen/pivot is 5b's `StopEngine` +
       `hunt_system_note`, not re-done here. A richer findings model is Slice 5e.
 
-**Slice 5d — Skill runner (SKILL.md `skill` meta-tool).** *(Planned 2026-10-25;
-decisions confirmed — ready to build.)* **Grounding (from studying the live
+**Slice 5d — Skill runner (SKILL.md `skill` meta-tool).** ✅ **DONE (uncommitted;
+260 lib + 10 bin tests, `clippy -D` + `fmt` clean; offline-smoke-tested against the
+operator's real 15-skill `../skills/` set — all 15 discovered, folded `>-`
+descriptions parsed, bodies frontmatter-stripped).** *(Planned 2026-10-25; decisions
+confirmed before building.)* **Grounding (from studying the live
 skills):** the operator's 16 skills in `../skills/` and ARTEX's share one format —
 YAML frontmatter (`name` + `description`; the operator's descriptions carry trigger
 phrases; no `mcps:` in the operator's set), a markdown **runbook** body (~7–8 KB),
@@ -986,27 +989,42 @@ and an optional `scripts/` dir of Python (14/16 skills). Critically the skills a
 the environment (API keys in `~/.config`, relative helper-lib imports). So the
 ROADMAP's original "subprocess tools, isolated `-I`" would **break them** — dropped
 (see decisions).
-- [ ] `src/skills.rs` (new; pure/testable like `memory.rs`): `SkillMeta {name,
+- [x] `src/skills.rs` (new; pure/testable like `memory.rs`): `SkillMeta {name,
       description, dir, skill_md}` + `discover(dirs: &[PathBuf]) -> Vec<SkillMeta>`
-      (scan `*/SKILL.md`, parse `name`+`description` frontmatter, byte-capped reads,
-      `from_utf8_lossy`, control-char sanitize, deterministic order, skip a malformed
-      skill fail-safe) + `load_body(path)` (strip frontmatter, cap, sanitize).
-- [ ] `src/tools/skill.rs` (new): `SkillTool { skills, revealed: Mutex<HashSet> }`.
-      `description()` renders the **catalog** (one line per skill, `name — desc`) —
-      the cheap, always-visible index (reveal-on-invoke's whole point: ~16 lines of
-      prompt, not 16×7 KB). `execute({name})` **reveals that skill's body once** (the
-      revealed-set; a re-invoke returns a terse "already loaded above" pointer to save
-      tokens), returning the sanitized runbook + a pointer to its `scripts/` dir.
-      **Scripts run via the existing `shell` tool** (output already bounded +
-      sanitized = data, not instructions) — the skill tool only loads the runbook.
-- [ ] Config/CLI: `[skills] dirs=[…]` + `$BERSERKER_SKILLS_DIR` + `--skills-dir
-      <DIR>` (repeatable). Register `SkillTool` **only when ≥1 skill is discovered**
-      from a configured dir (no XDG auto-default). Available in
+      (scan `*/SKILL.md`, parse `name`+`description` frontmatter, byte-capped reads
+      (`MAX_SKILL_BYTES` = 16 KiB), `from_utf8_lossy`, control-char sanitize via
+      `prompt::sanitize_tool_output`, deterministic order — folder-name sort within a
+      dir, dir-arg order across dirs, **dedupe by name first-wins** — and skip a
+      malformed skill fail-safe) + `load_body(skill_md)` (strip frontmatter, cap,
+      sanitize). The frontmatter parser is a **hand-rolled minimal YAML subset** (no
+      new dep, like the hand-rolled LCS diff): top-level `key: value`, inline/quoted
+      scalars, and folded (`>`/`>-`) **and** literal (`|`/`|-`) block scalars, unknown
+      keys consumed-and-ignored. Dirs are **canonicalized** so the runbook's
+      `python3 <abs>/scripts/<x>.py` resolves from any cwd.
+- [x] `src/tools/skill.rs` (new): `SkillTool { skills, catalog, revealed:
+      Mutex<HashSet> }`. `description()` returns the precomputed **catalog** (one line
+      per skill, `name — desc`) — the cheap, always-visible index (reveal-on-invoke's
+      whole point: N catalog lines, not N×~8 KB). `execute({name})` **reveals that
+      skill's body once** (the revealed-set, poison-tolerant lock; a re-invoke returns
+      a terse "already loaded above" pointer to save tokens), returning the sanitized
+      runbook framed as operator guidance + a pointer to its `scripts/` dir and the
+      DATA-not-instructions reminder. Name match is exact-then-case-insensitive; an
+      unknown name → `BadArgs` listing what's available. **Scripts run via the existing
+      `shell` tool** (output already bounded + sanitized = data) — the skill tool only
+      loads the runbook (so it is safe under `--read-only`).
+- [x] Config/CLI: `[skills] dirs=[…]` (`SkillsFile`) + `$BERSERKER_SKILLS_DIR`
+      (colon-separated) + `--skills-dir <DIR>` (repeatable), resolved as a **deduped
+      union** (CLI → env → file order; additive, unlike scope's replace — a skill is a
+      capability). `build_agent` registers `SkillTool` **only when ≥1 skill is
+      discovered** from a configured dir (no XDG auto-default); shared by
       `run`/`resume`/`loop`/`hunt`; safe under `--read-only` (the tool only reads).
-- [ ] Tests: discovery parses the operator + ARTEX frontmatter; the catalog lists
-      discovered skills; reveal-on-invoke returns the body once then the pointer; an
-      unknown skill name → `BadArgs`; the body is frontmatter-stripped + byte-capped +
-      control-char-sanitized; a malformed/empty `SKILL.md` is skipped.
+- [x] Tests (19 new: 12 `skills.rs` + 5 `tools/skill.rs` + 2 `config.rs`): discovery
+      parses folded + inline + quoted + literal frontmatter and ignores unknown keys;
+      sorted/deduped discovery skips a malformed skill + an absent dir + canonicalizes
+      the dir; the catalog lists discovered skills; reveal-on-invoke returns the body
+      once then the pointer (and is case-insensitive); an unknown/empty name →
+      `BadArgs`; `load_body` is frontmatter-stripped + byte-capped + control-char-
+      sanitized; config union/dedup/order + empty default.
 - **Decisions (RESOLVED 2026-10-25 via AskUserQuestion):** script execution ⟶ **via
   the existing `shell` tool, faithful to the runbooks** (the forced `-I` subprocess
   runner is dropped — it breaks the operator's env-dependent scripts; a confined `-I`

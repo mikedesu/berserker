@@ -15,6 +15,7 @@ pub mod output;
 pub mod park;
 pub mod remember;
 pub mod shell;
+pub mod skill;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

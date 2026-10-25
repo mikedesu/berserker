@@ -38,6 +38,10 @@ pub struct Config {
     /// Token threshold at which context is folded (capped by the window ceiling);
     /// `0` = unset (fold only at the ceiling).
     pub compact_at: u64,
+    /// Directories scanned for `SKILL.md` skills (see [`crate::skills`]). The union
+    /// of `--skills-dir`, `$BERSERKER_SKILLS_DIR` (colon-separated), and
+    /// `[skills].dirs`, deduped. Empty ⇒ the `skill` tool is not registered.
+    pub skills_dirs: Vec<PathBuf>,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -48,6 +52,8 @@ pub struct FileConfig {
     pub provider: ProviderFile,
     #[serde(default)]
     pub engagement: EngagementFile,
+    #[serde(default)]
+    pub skills: SkillsFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -69,6 +75,13 @@ pub struct EngagementFile {
     pub rate: Option<f64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SkillsFile {
+    /// Directories to scan for `SKILL.md` skills.
+    #[serde(default)]
+    pub dirs: Vec<String>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -80,6 +93,8 @@ pub struct Overrides {
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
     pub rate: Option<f64>,
+    /// `--skills-dir` (repeatable); unioned with env + file dirs during resolution.
+    pub skills_dirs: Vec<PathBuf>,
 }
 
 impl Config {
@@ -155,6 +170,23 @@ impl Config {
             .or(file.provider.compact_at)
             .unwrap_or_else(|| profile.default_compact_at());
 
+        // Skill dirs are **additive** (unlike scope's replace): a skill is a
+        // capability, so every configured source contributes. Union CLI (`--skills-dir`)
+        // + env (`$BERSERKER_SKILLS_DIR`, colon-separated) + file (`[skills].dirs`),
+        // deduped, in that precedence order (CLI entries first).
+        let mut skills_dirs: Vec<PathBuf> = Vec::new();
+        for p in cli.skills_dirs {
+            push_unique(&mut skills_dirs, p);
+        }
+        if let Some(env) = get_env("BERSERKER_SKILLS_DIR") {
+            for part in env.split(':').filter(|s| !s.is_empty()) {
+                push_unique(&mut skills_dirs, PathBuf::from(part));
+            }
+        }
+        for p in file.skills.dirs {
+            push_unique(&mut skills_dirs, PathBuf::from(p));
+        }
+
         Ok(Config {
             profile,
             base_url,
@@ -166,7 +198,15 @@ impl Config {
             rate,
             context_window,
             compact_at,
+            skills_dirs,
         })
+    }
+}
+
+/// Append `p` to `acc` unless it is empty or already present (order-preserving dedupe).
+fn push_unique(acc: &mut Vec<PathBuf>, p: PathBuf) {
+    if !p.as_os_str().is_empty() && !acc.contains(&p) {
+        acc.push(p);
     }
 }
 
@@ -475,5 +515,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.compact_at, 123_456);
+    }
+
+    #[test]
+    fn skills_dirs_union_dedup_and_order() {
+        let file = FileConfig {
+            skills: SkillsFile {
+                dirs: vec!["/file/skills".into(), "/shared".into()],
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(
+            file,
+            env_from(&[("BERSERKER_SKILLS_DIR", "/env/a:/shared")]),
+            Overrides {
+                skills_dirs: vec![PathBuf::from("/cli/x"), PathBuf::from("/env/a")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // CLI first, then env, then file; `/env/a` (CLI+env) and `/shared` (env+file)
+        // each appear once, at their first occurrence.
+        assert_eq!(
+            cfg.skills_dirs,
+            vec![
+                PathBuf::from("/cli/x"),       // CLI
+                PathBuf::from("/env/a"),       // CLI (also in env, deduped)
+                PathBuf::from("/shared"),      // env (also in file, deduped)
+                PathBuf::from("/file/skills"), // file
+            ]
+        );
+    }
+
+    #[test]
+    fn skills_dirs_default_empty() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert!(cfg.skills_dirs.is_empty());
     }
 }

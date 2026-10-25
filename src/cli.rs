@@ -51,6 +51,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub rate: Option<f64>,
 
+    /// Directory of `SKILL.md` skills to make available via the `skill` tool
+    /// (repeatable). Unioned with `[skills].dirs` and `$BERSERKER_SKILLS_DIR`; the
+    /// `skill` tool is registered only when at least one skill is discovered.
+    #[arg(long = "skills-dir", global = true, value_name = "DIR")]
+    pub skills_dir: Vec<PathBuf>,
+
     /// Use the prompted text tool-call protocol (for models without native tool calls).
     #[arg(long, global = true)]
     pub prompted: bool,

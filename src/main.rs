@@ -36,6 +36,7 @@ use berserker::provider::{
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, Store};
+use berserker::skills;
 use berserker::style::{self, Role};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
@@ -44,6 +45,7 @@ use berserker::tools::http::HttpFetchTool;
 use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
+use berserker::tools::skill::SkillTool;
 use berserker::tools::{ToolCtx, ToolRegistry};
 use uuid::Uuid;
 
@@ -68,6 +70,7 @@ async fn main() -> Result<()> {
         context_window: cli.context_window,
         compact_at: cli.compact_at,
         rate: cli.rate,
+        skills_dirs: cli.skills_dir,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -749,6 +752,26 @@ fn build_agent(
     let block_outward = park.is_some();
     if let Some(pc) = park {
         registry.register(Arc::new(ParkTool::new(pc.store, pc.session_id)));
+    }
+
+    // Skill runbooks (SKILL.md): a reveal-on-invoke meta-tool over the operator's
+    // hunt-skills, registered only when ≥1 skill is discovered from a configured dir
+    // (`--skills-dir` / `$BERSERKER_SKILLS_DIR` / `[skills].dirs`). It only reads a
+    // runbook (scripts run via `shell`), so it is safe under `--read-only`.
+    if !cfg.skills_dirs.is_empty() {
+        let skills = skills::discover(&cfg.skills_dirs);
+        if skills.is_empty() {
+            eprintln!(
+                "[skills] no SKILL.md skills found under the configured dir(s): {}",
+                cfg.skills_dirs
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else {
+            registry.register(Arc::new(SkillTool::new(skills)));
+        }
     }
 
     let workdir = std::env::current_dir()
