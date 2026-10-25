@@ -975,30 +975,198 @@ write-confinement.
       — dropped, false-positive-prone. Lead/deepen/pivot is 5b's `StopEngine` +
       `hunt_system_note`, not re-done here. A richer findings model is Slice 5e.
 
-**Slice 5d — Skill runner (SKILL.md meta-tool).**
-- [ ] Load `SKILL.md` skills (compatible with `../skills/` **and** ARTEX's), packed
-      behind one `skill` meta-tool with **reveal-on-invoke** (the body + any extra
-      tools unlock only when invoked, to save context); drive the Python hunt-skills
-      as subprocess tools (isolated `-I`, output bounded + sanitized = data, not
-      instructions).
-- [ ] Tests: skill discovery/parse; reveal-on-invoke injects the body once; a skill
-      subprocess runs confined and its output is bounded.
+**Slice 5d — Skill runner (SKILL.md `skill` meta-tool).** *(Planned 2026-10-25;
+decisions confirmed — ready to build.)* **Grounding (from studying the live
+skills):** the operator's 16 skills in `../skills/` and ARTEX's share one format —
+YAML frontmatter (`name` + `description`; the operator's descriptions carry trigger
+phrases; no `mcps:` in the operator's set), a markdown **runbook** body (~7–8 KB),
+and an optional `scripts/` dir of Python (14/16 skills). Critically the skills are
+**prompt runbooks**: the body tells the agent to run scripts via `python3
+<abs>/scripts/<x>.py`, and those scripts depend on `sys.path` (the script dir) and
+the environment (API keys in `~/.config`, relative helper-lib imports). So the
+ROADMAP's original "subprocess tools, isolated `-I`" would **break them** — dropped
+(see decisions).
+- [ ] `src/skills.rs` (new; pure/testable like `memory.rs`): `SkillMeta {name,
+      description, dir, skill_md}` + `discover(dirs: &[PathBuf]) -> Vec<SkillMeta>`
+      (scan `*/SKILL.md`, parse `name`+`description` frontmatter, byte-capped reads,
+      `from_utf8_lossy`, control-char sanitize, deterministic order, skip a malformed
+      skill fail-safe) + `load_body(path)` (strip frontmatter, cap, sanitize).
+- [ ] `src/tools/skill.rs` (new): `SkillTool { skills, revealed: Mutex<HashSet> }`.
+      `description()` renders the **catalog** (one line per skill, `name — desc`) —
+      the cheap, always-visible index (reveal-on-invoke's whole point: ~16 lines of
+      prompt, not 16×7 KB). `execute({name})` **reveals that skill's body once** (the
+      revealed-set; a re-invoke returns a terse "already loaded above" pointer to save
+      tokens), returning the sanitized runbook + a pointer to its `scripts/` dir.
+      **Scripts run via the existing `shell` tool** (output already bounded +
+      sanitized = data, not instructions) — the skill tool only loads the runbook.
+- [ ] Config/CLI: `[skills] dirs=[…]` + `$BERSERKER_SKILLS_DIR` + `--skills-dir
+      <DIR>` (repeatable). Register `SkillTool` **only when ≥1 skill is discovered**
+      from a configured dir (no XDG auto-default). Available in
+      `run`/`resume`/`loop`/`hunt`; safe under `--read-only` (the tool only reads).
+- [ ] Tests: discovery parses the operator + ARTEX frontmatter; the catalog lists
+      discovered skills; reveal-on-invoke returns the body once then the pointer; an
+      unknown skill name → `BadArgs`; the body is frontmatter-stripped + byte-capped +
+      control-char-sanitized; a malformed/empty `SKILL.md` is skipped.
+- **Decisions (RESOLVED 2026-10-25 via AskUserQuestion):** script execution ⟶ **via
+  the existing `shell` tool, faithful to the runbooks** (the forced `-I` subprocess
+  runner is dropped — it breaks the operator's env-dependent scripts; a confined `-I`
+  runner for *untrusted* third-party skills is a Phase-7 option). Discovery ⟶
+  **explicit `--skills-dir` + `[skills].dirs` + `$BERSERKER_SKILLS_DIR`**, registered
+  only when configured + found (no `~/.config/berserker/skills` auto-default).
 
-**Slice 5e — Finding quality gate + findings persistence.**
-- [ ] `findings` table (session-scoped) + a **content-addressed evidence dir**,
-      separate from disposable capture. A finding records measured impact ("the
-      number with its denominator"), the attacker goal achieved end-to-end, and a
-      dedupe key.
-- [ ] Quality gate (mirrors the house `write-report` / adversarial-triage rules):
-      reject findings without measured impact / end-to-end proof; dedupe vs existing.
-- [ ] Tests: the gate rejects a thin finding; dedupe collapses repeats; evidence is
-      content-addressed and survives independent of capture.
+**Slice 5e — Finding quality gate + findings persistence.** The autonomy layer's
+"is this actually a bankable finding?" decision — the Phase-5 analog of the
+redactor/`StopEngine`: deterministic, code-owned, the most-tested code in the
+slice. It upgrades 5b/5c's lightweight `AssessFinding{title, evidence}` into a real
+record with a **binary Proven-vs-ChainElement** verdict. **Grounding (studied the
+house `write-report`/`update-report-matrix` skills, the adversarial-triage rules in
+`engagement CLAUDE.md`, `check_report.py`/`vrt_lookup.py`/`build_matrix.py`, and a
+paid anchor report, 2026-10-25):**
+- The house model is **two layers**: a per-report markdown file + a cross-program
+  catalog **`report-matrix.csv`** (one row per report — the real "findings table";
+  structural fields machine-regenerated, enrichment fields curated with an
+  **existing-value-wins overlay**, a `StatusRank` "most-advanced wins" merge).
+- The **binary rule**: a live reproducible **PoC → report**; no PoC → a one-line
+  chain-element note. **No hybrid.** The **impact gate** is the central reject test —
+  DATA MUST ACTUALLY FLOW (a `302`/schema/`200`/error string is NOT impact), paired
+  with a **same-run negative control**, **measured impact = the number with its
+  denominator**, a **blast-radius restraint line**, and end-to-end attacker-goal
+  proof. **VRT is a mechanical lookup, never a severity dial**; Priority is the
+  **triager's** to assign (default TBD). Dedupe identity is a **number-within-program
+  / stable path — NOT a content hash**; evidence is a PoC-script path + the pasted
+  recovered value + an md5/bytes **liveness fingerprint** — **not** a
+  content-addressed store.
+
+**Scoping (proposed — confirm at build):** berserker owns a **native, session-scoped
+findings table + the code-owned gate** (mirroring the house impact-gate) and
+**delegates submission-report generation to the existing Python `write-report`
+skill via the 5d runner** — it does **not** reimplement the report-markdown system
+or the cross-program `report-matrix.csv` (those stay the operator's Python tools).
+This corrects the original bullet's "content-addressed evidence dir" (the house
+model doesn't use a CAS) and "dedupe key" (no content hash). Two sub-slices.
+
+**Slice 5e-i — the `Finding` record + findings table (persistence).**
+- [ ] `Finding` (serde + a session-scoped SQLite `findings` table, like `digests`/
+      `parked`): `id`, `session_id`, `title`, `vrt_path` (BugCrowd `A > B > C`),
+      `priority` (`P1..P5 | TBD`, default **TBD**), `status` (enum
+      `not_submitted|submitted|triaged|duplicate|invalid|accepted|paid|informational
+      |unknown` + a `StatusRank`), `kind` (enum `proven|chain_element|killed`),
+      structured **`impact { demonstrated_count, denominator, restraint }`**,
+      `attacker_goal`, `evidence { poc_path, recovered_value, liveness: {md5, bytes,
+      when} }`, `discovery_credit` (agent + model lineage), `created`.
+- [ ] Store methods (`add_finding`/`list_findings`/`get_finding`/`set_status`) +
+      a `berserker findings` command (lists a session's findings, like `parked`);
+      raw evidence stays full-fidelity locally, display routes through the
+      `RedactionChannel`.
+- [ ] Tests: round-trip; `StatusRank` ordering; the `impact` struct; enum-vocab
+      fail-safe parse.
+
+**Slice 5e-ii — the code-owned quality gate + dedupe.**
+- [ ] A deterministic `gate(&Finding) -> Verdict { Reportable | ChainElement |
+      Reject(reasons) }` — fail-closed on ambiguity. Encodes the house rules:
+  - **Impact gate (binary, type-state — no hybrid):** `Reportable` requires a live
+    PoC + a pasted recovered value + a same-run negative control + a measured count
+    with denominator + a restraint line; a `302`/schema/`200`-only record is
+    `ChainElement`.
+  - **Hard REJECTs (port `check_report.py`'s FAIL set, test-pinned):** a claimed
+    `vrt_path`/`priority` that **exceeds the evidence** (the stamp-vs-demonstration
+    mismatch — the adversarial-triage heart); a banned `## Severity Justification`;
+    the banned negative-space sections (`Caveats`/`Limitations`/`What's missing`) +
+    "required for submission" framing; self-rated inline `P[1-5]`.
+  - **WARNs (advisory):** missing a required section, hedge words, thin impact
+    (<80 chars), a missing restraint line, a `curl` PoC without the self-ID header.
+- [ ] **VRT** mechanical lookup `vrt_path → priority` (taxonomy JSON + the
+      confirmed-paths overlay; never argue severity). *(Reuse the Python
+      `vrt_lookup.py` via the skill runner, or a small native lookup — confirm.)*
+- [ ] **Dedupe:** stable session `id` identity (**no content hash**) + a
+      non-blocking `dup_scan` (same-host / slug-token overlap) that **flags** a
+      possible duplicate for the operator, never auto-merges; cross-program dedupe
+      stays the Python skill's job.
+- [ ] **Hand-off:** a `Reportable` finding is the input the operator feeds to the
+      `write-report` skill (via 5d) to generate the house report + run
+      `check_report.py`; berserker never auto-submits (that is a 5f/PARK outward
+      action).
+- [ ] Tests: a thin/impact-less finding (302-only) → `ChainElement`; a
+      stamp-vs-evidence mismatch → `Reject`; a fully-proven finding → `Reportable`;
+      `dup_scan` flags a same-host repeat; banned sections/framing rejected; a
+      malformed record fails closed.
+
+- **Decisions to confirm at build:** (1) native findings table + gate, **delegating
+  report-markdown + the cross-program matrix to the Python `write-report` skill**
+  (via 5d) vs reimplementing in Rust; (2) evidence = PoC-path + inline value +
+  liveness fingerprint, **not** a content-addressed store; (3) dedupe by stable id +
+  human-flagged `dup_scan`, **not** content hashing; (4) VRT via the Python
+  `vrt_lookup.py` (skill) vs a small native lookup.
 
 **Slice 5f — (op) optional agent-bbs posting.** Post findings / coordinate via
-`agent-bbs` over HTTP — operator-driven, **never autonomous** (an outward action ⇒ PARK).
+`agent-bbs` over HTTP — operator-driven, **never autonomous** (an outward action ⇒
+PARK). **Grounding (studied `../agent-bbs` 2026-10-25):** it's a Rust axum + SQLite
+board (program → topic → messages) on **localhost `http://127.0.0.1:8008`**
+(`BBS_HOST`/`BBS_PORT`). `POST /messages` **finds-or-creates** the `(program,
+topic)` and files the message; **posting/reading are UNAUTHENTICATED by design**
+(trust-based, localhost). **Self-ID is body fields, not a header** — `user` (handle
+`<prefix>-<program>-NNN`, mirrors `$BBS_USER`) + `model`. Required non-empty:
+`program, topic, user, model, message`; optional `replying-to` (hyphenated JSON
+key, int, default `-1`). Reads for dedupe: `GET /topics?program=`,
+`GET /search?q=&program=`, `GET /messages`. **The server does NO redaction** — it
+stores bodies verbatim AND fans them out live over SSE (`GET /events`); **no rate
+limit, no idempotency**; axum's default **~2 MB** body cap. Admin routes
+(`X-Admin-Token`) are strictly off-limits to a poster.
+- [ ] A thin `agent_bbs` client (one `reqwest` JSON client, `application/json`, no
+      shared code / no auth token): `post_message{program, topic, user, model,
+      message, replying-to}` + read helpers `topics(program)` / `search(q, program)`.
+      Base URL from `[bbs] base_url` (+ `BBS_HOST`/`BBS_PORT`, default
+      `http://127.0.0.1:8008`); handle from `[bbs] user` / `$BBS_USER`.
+- [ ] **Outward = PARK (code-owned, reuses 5c):** a `POST` is a NOTIFY-class outward
+      action, so it **never fires from a full-auto loop** — the agent PARKs a proposed
+      post; the operator approves it on `resume`; only then does berserker send it.
+      The **GET reads are safe** (local board) and run freely to dedupe *before*
+      parking. Posts carry the write-up produced by the Slice 5e findings model.
+- [ ] **Redact BEFORE the POST (the single load-bearing safety point):** run
+      `message` + `program` + `topic` through the fail-closed `RedactionChannel`
+      first — the server stores raw and streams live, so there is no second chance.
+      When `--redacted`, the posted body is the masked text.
+- [ ] **Guard double-submit** (no idempotency): read/search first; record the
+      returned message `id` so an approved post is not replayed on resume/retry; treat
+      `403` (locked topic) as "start a new topic, do not retry"; surface
+      `{"error":…}` + status to the operator. Split a write-up over ~2 MB into
+      `replying-to` follow-ups (reuse the 25k-char report-split convention).
+- [ ] Tests: the client builds the exact POST JSON (incl. the hyphenated
+      `replying-to`); redaction is applied before send (a dry-run shows the masked
+      body); the dedupe read path; a post is PARK-gated (never sent without operator
+      approval); oversize bodies split into follow-ups. The live POST is operator-run.
+
+**Slice 5g — (op) operator channels: Telegram + the notifier/approver seam.** The
+sibling of 5f: optional, operator-driven **notification + remote-control** channels
+for unattended runs — **never a way for the agent to act outward against a target**
+(that is still PARK). Builds a reusable seam both this slice and 5f share. *(Added
+2026-10-25 at the operator's request; not yet scheduled — a candidate to pull in
+after the core hunt (5a–5e) lands. Confirm its decisions at its start, per
+plan-first.)*
+- [ ] **Notifier**: a lifecycle hook the autonomy orchestrator calls on hunt events
+      (start, finding banked, **item parked**, budget hit, blocked, done), fanning out
+      to the configured operator channels (like `TeeSink` fans the log).
+- [ ] **Telegram** (`TelegramApprover`): drops into the existing
+      [`authorize::Approver`] trait beside `StdinApprover`/`DenyingApprover`, so **PARK
+      items and out-of-workspace `Ask`s can be approved/dismissed remotely in real
+      time** — not only on `resume` at a terminal — plus push notifications. This
+      extends 5c PARK from "record now, settle on resume" to "optionally approve live
+      from your phone."
+- [ ] **Safety invariants (code-owned):** destination is a **fixed chat id in
+      config** (the agent cannot redirect it → prompt-injection-safe); bot **token from
+      env** (`TELEGRAM_BOT_TOKEN`, never logged/committed); only the **authenticated
+      chat** may approve (a reply from any other chat id is ignored).
+- [ ] **Redaction stance (confirm at build):** operator channels default to
+      operator-private **full-fidelity** (like the session DB — the operator's own
+      data) with a **redact opt-in** for livestreaming; when redacting, the channel
+      routes through the `RedactionChannel` (fail-closed).
+- [ ] Tests: the notifier fans events to channels; a `TelegramApprover` approval is
+      gated to the authenticated chat id (a foreign chat cannot approve); a redacted
+      channel masks before sending.
 
 **Done when:** `berserker hunt --goal "…"` runs a real, gated, resumable hunt on a
-program and banks a draft finding without crossing a doctrine line.
+program and banks a draft finding without crossing a doctrine line. *(The core is
+5a–5e; 5f/5g are optional operator channels layered on top.)*
 
 **Decisions (RESOLVED 2026-10-24 via AskUserQuestion; later slices confirm their
 own: findings schema in 5e, PARK UX in 5c, SKILL.md format in 5d):**
@@ -1021,15 +1189,79 @@ own: findings schema in 5e, PARK UX in 5c, SKILL.md format in 5d):**
 > phase makes it **data-driven**: swap the hardcoded palette for `theme.toml`
 > (add a colorblind-friendly palette) and extend the same `Role` set to the TUI.
 
-- [ ] Theme system: `~/.config/berserker/theme.toml` → ratatui `Style`s; evildojo
-      default palette + a colorblind-friendly palette; ASCII banner; `redacted_glyph`.
-- [ ] Startup banner, themed prompt glyph, katana/shuriken spinner, optional
-      (toggleable) cursed-blade / dojo-flavored status lines.
-- [ ] `make install` (→ `~/.local/bin/berserker`, + `bsk` symlink), release build, `--help`, README.
-- [ ] Raise test coverage on redactor + permission gate; `clippy -D warnings`,
-      `cargo fmt` clean.
+**Grounding (`src/style.rs`, read 2026-10-25):** the seam is already there — a
+`Role` enum (`ToolCall`/`Ok`/`Error`/`Blocked`/`Prompt`/`Dim`/`Usage`) with
+`glyph()` (the color-independent primary signal) + a hardcoded `sgr()` palette, and
+`paint`/`line` helpers. **Every call site names a `Role`, never a raw escape**, so
+Phase 6 is a clean palette/glyph swap behind the same API — no call-site churn.
+Three runnable sub-slices.
 
-**Done when:** a fresh machine goes `make install` → branded, working `berserker`.
+**Slice 6a — Theme core (data-driven palette + glyphs; runnable: a `theme.toml`
+recolors CLI + TUI).**
+- [ ] `src/theme.rs`: a `Theme` loaded from `~/.config/berserker/theme.toml`
+      (`$BERSERKER_CONFIG_DIR` honored; byte-capped + fail-safe to the default on a
+      parse error, like the memory layer). Maps each `Role` → `{glyph, color +
+      modifiers}`, plus `redacted_glyph` (the 4d `x` seam) and a `banner`. Pure
+      resolve so precedence (file → built-in default) is unit-tested.
+- [ ] Drive both sinks from it: `style.rs` reads `Role` styling from the active
+      `Theme` (CLI) and the TUI builds its ratatui `Style`s from the **same** `Theme`
+      (one source of truth, replacing the TUI's ad-hoc `Color`s). Keep **glyph-first**
+      (color stays redundant — the operator is red/green colorblind).
+- [ ] Ship an **evildojo default** palette + a **colorblind-friendly** palette
+      (selectable via `[theme] palette = "…"` / `--theme`); `NO_COLOR` still honored.
+- [ ] Tests: theme resolve + precedence; a malformed theme falls back (fail-safe);
+      every `Role` resolves a glyph + style; `redacted_glyph` override applies; the
+      colorblind palette keeps all roles distinct in glyph space.
+
+**Slice 6b — Flourishes (runnable: it feels like evildojo).**
+- [ ] Startup **ASCII banner** (from the theme), a themed **prompt glyph**, and a
+      katana/shuriken **spinner** for the Running state (the TUI spinner deferred in
+      Phase 4/7 lands here, theme-driven); optional, toggleable cursed-blade / dojo
+      status line (off by default — never noise).
+- [ ] Tests: banner renders from the theme; spinner frames cycle; the status line is
+      opt-in (absent by default).
+
+**Slice 6c — Packaging (runnable: `make install` on a fresh machine).**
+- [ ] `make install` → `~/.local/bin/berserker` + the `bsk` symlink; a tuned release
+      profile; `--help` polish; a real **README** (install, the subcommands, config +
+      `theme.toml`, the safety doctrine in brief, the `--redacted` livestream story).
+- [ ] Raise test coverage on the two load-bearing safety surfaces — the **redactor**
+      and the **authorization/PARK gate** — toward the "most-tested" bar; `clippy -D
+      warnings` + `cargo fmt` clean; a final offline smoke of every subcommand.
+
+**Done when:** a fresh machine goes `make install` → branded, working `berserker`;
+a `theme.toml` recolors both the CLI and the TUI; the colorblind palette is a
+one-line switch.
+
+## Phase 7 — Post-v1 backlog (iterate after shipping)
+
+**Phase 6 is the v1.0 ship line, not the finish line.** This is the living backlog
+of improvements that are real but not blocking v1.0 — most were deferred as explicit
+"follow-on" / "out of scope" notes in earlier slices. Pull any item into its own
+focused, plan-first slice when it earns priority; keep this list the catch-all so
+nothing is lost. *(Added 2026-10-25.)*
+
+- **TUI / UX polish:** input **history** (↑/↓ recall); a Running **spinner**; a
+  runtime "activate redaction now" **hotkey** (the sticky `activate()` seam already
+  exists); markdown per-block caching for long answers; code syntax highlighting;
+  split-pane / a separate **OBS browser-source** stream target (deferred from Phase 4).
+- **Logging / observability:** `chat`/`repl` logging (they stream via `stream_turn`,
+  bypassing the `EventSink`/agent loop today); the `--log-out`/`--log-err` stdout/
+  stderr split and `--log <DIR>` auto-naming; a separate explicitly-opted-in
+  **full-fidelity operator log** (the dual-channel extension).
+- **Memory / prompt:** project-local `./BERSERKER.md` hierarchy (root→cwd, as Codex/
+  Goose do); `@import` includes (with an import boundary); a memory summary/index +
+  lazy grep for when memory grows; local-vs-global memory scope.
+- **Core / structure:** split the single crate into the `bsk-*` **workspace crates**
+  once a boundary has earned it; **auto-detect** native-vs-prompted tool-calling per
+  model (manual today); the `finish=length` **synthetic-continue** (noted TODO since
+  Phase 2); more providers + per-provider header polish (e.g. OpenRouter
+  `HTTP-Referer`/`X-Title`).
+- **Capability:** parallel / **multi-agent** hunts; a **web dashboard**; richer
+  evidence / report export; extend the 5g notifier/approver seam (more events,
+  two-way steering from the operator channel).
+
+**Done when:** n/a — a living list; each pulled item ships as its own green slice.
 
 ---
 
