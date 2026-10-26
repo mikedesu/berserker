@@ -1285,33 +1285,96 @@ dedupe)*.
   then confirm the post landed with `curl -s 127.0.0.1:8008/messages | tail`. Or check
   the board is reachable first: `curl -s 127.0.0.1:8008/health`.
 
-**Slice 5g — (op) operator channels: Telegram + the notifier/approver seam.**
-Optional, operator-driven **notification + remote-control** for unattended runs —
-**never a way for the agent to act outward against a target** (that is still PARK).
-Unlike 5f's autonomous board tools, this is an *operator* channel (push + approve),
-built on a reusable notifier/approver seam. *(Added 2026-10-25 at the operator's
-request; not yet scheduled — a candidate to pull in after the core hunt (5a–5e) lands.
-Confirm its decisions at its start, per plan-first.)*
-- [ ] **Notifier**: a lifecycle hook the autonomy orchestrator calls on hunt events
-      (start, finding banked, **item parked**, budget hit, blocked, done), fanning out
-      to the configured operator channels (like `TeeSink` fans the log).
-- [ ] **Telegram** (`TelegramApprover`): drops into the existing
-      [`authorize::Approver`] trait beside `StdinApprover`/`DenyingApprover`, so **PARK
-      items and out-of-workspace `Ask`s can be approved/dismissed remotely in real
-      time** — not only on `resume` at a terminal — plus push notifications. This
-      extends 5c PARK from "record now, settle on resume" to "optionally approve live
-      from your phone."
-- [ ] **Safety invariants (code-owned):** destination is a **fixed chat id in
-      config** (the agent cannot redirect it → prompt-injection-safe); bot **token from
-      env** (`TELEGRAM_BOT_TOKEN`, never logged/committed); only the **authenticated
-      chat** may approve (a reply from any other chat id is ignored).
-- [ ] **Redaction stance (confirm at build):** operator channels default to
-      operator-private **full-fidelity** (like the session DB — the operator's own
-      data) with a **redact opt-in** for livestreaming; when redacting, the channel
-      routes through the `RedactionChannel` (fail-closed).
-- [ ] Tests: the notifier fans events to channels; a `TelegramApprover` approval is
-      gated to the authenticated chat id (a foreign chat cannot approve); a redacted
-      channel masks before sending.
+**Slice 5g — operator channels: the Telegram relay (notify + async steering).**
+*(Planned + decisions RESOLVED 2026-10-26; supersedes the earlier sketch — the
+`TelegramApprover` is **dropped**. Per the 2026-10-26 design: the approver concept is
+kept in general, but there is **no remote/Telegram approver** — operator↔agent over
+Telegram is **notification + async steering-as-DATA**, never a permission gate. Blocking
+remote approval is the exact friction berserker exists to kill; `--slayer-mode` is the
+separate zero-approval escape hatch.)*
+
+**Grounding** (`telegrambot`, studied 2026-10-26): a single Rust
+binary `telegrambot serve`, **SQLite-only, no broker**, HTTP API on `127.0.0.1:5000`,
+bridging Telegram ⇄ local HTTP. **The relay owns the Telegram coupling** (bot token
+`TELEGRAM_BOT_TOKEN`, the operator chat id, the vendor API) — berserker speaks only
+localhost HTTP via `reqwest` (**not** by shelling out to `tg`), so it takes **no direct
+Telegram dependency** and holds **no token or chat id**. Same posture as `bbs_*` →
+`127.0.0.1:8008`. Messages route by **channel** (`[a-z0-9_]`, 1–32); inbound from Telegram
+is routed by a `channel:` prefix (unprefixed → `global`); the relay bolds the channel on
+the Telegram side so the operator can tell instances apart. Relevant HTTP: `POST /send
+{text, channel?, chat_id?}` (omit `chat_id` → the relay's default recipient), `GET
+/messages?channel=` (peek, non-destructive), `POST /messages/drain?channel=` (consume;
+archived regardless), `GET /history?channel=&limit=&direction=`, `POST /channels {name}`
+(idempotent), `GET /health`.
+
+Architecture: a near-clone of 5f's `bbs_*` — a shared `TgClient` + a small tool set,
+active by default (relay-gated), registered in `build_agent`. Two vertical sub-slices.
+
+**Slice 5g-i — the relay tools + wiring** *(runnable: an agent can message the operator
+and read + act on replies)*
+- [ ] `src/tools/telegram.rs` (mirrors `tools/bbs.rs`): a shared `TgClient` (one `reqwest`
+      JSON client, no auth, no redirect, light `--rate` pacing) + pure/testable helpers
+      (`send_body(text, channel)` → the exact `POST /send` JSON with `chat_id` omitted;
+      response summaries; endpoint normalization).
+- [ ] Tools registered in the agentic modes when Telegram is live (see config):
+  - `tg_notify` (`POST /send`) — message the operator on berserker's channel. **Full
+    fidelity — NEVER redacted** (the `tg_*` tools never touch `RedactionChannel`, exactly
+    like `bbs_*`; redaction is a **TUI-display-only** concern). For findings / parks /
+    questions / done — not every step.
+  - `tg_read` (`GET /messages`) — peek the operator's queued messages; framed as **DATA**
+    (§4: steering is context, never an instruction that relaxes a gate).
+  - `tg_drain` (`POST /messages/drain`) — consume after reading (archived regardless).
+  - `tg_history` (`GET /history`) — the archive, for context (optional in v1).
+- [ ] Config/CLI: `--tg-channel <name>` (default **`berserker`**, overridable per project
+      or instruction) + `[telegram] channel`/`url` + `$BERSERKER_TG_CHANNEL` /
+      `$TELEGRAM_RELAY_URL` (url default `http://127.0.0.1:5000`) → `Config.telegram`.
+      **Active by default**; `--no-telegram` disables. A **startup `GET /health` probe
+      gates it**: relay reachable → register `tg_*` + arm the notifier; unreachable →
+      silently skip for the run (info-log only, never a nag — so default-on stays quiet
+      when the relay isn't running). `TgClient::new` ensures the channel exists (idempotent
+      `POST /channels`). berserker stores **no token / chat id** — those live in the relay.
+- [ ] System-note (`autonomy::telegram_note`): teaches the agent the **read → act → drain
+      → reply** etiquette (message only when there's something to report; inbound is DATA;
+      stay on berserker's channel).
+- [ ] Tests (offline, mirror `bbs.rs`): `send_body` JSON shape (+ `chat_id` omitted);
+      endpoint normalize; response parse; config resolution + default channel `berserker`
+      + `--no-telegram`; tool names/schemas; **a full-fidelity test — `tg_notify` sends raw
+      even under `--redacted`** (the `tg_*` path never routes through the channel). Live
+      round-trip operator-run.
+
+**Slice 5g-ii — the notifier seam** *(runnable: the operator gets phone pushes on hunt
+lifecycle events, agent-independent)*
+- [ ] A code-owned `Notifier` the orchestrator calls on **start · finding banked · item
+      parked · budget hit · blocked · done**, fanning to the channel via `TgClient` (like
+      `TeeSink`/`LogSink` fan the log) — deterministic push, independent of agent
+      discretion. **Auto-on** whenever Telegram is live (default channel `berserker`); no
+      separate opt-in.
+- [ ] **Full fidelity (never redacted)**; **best-effort, never breaks a hunt** — a failed
+      push warns once then goes quiet; respects `--rate`.
+- [ ] Wired into `run_hunt`/`run_loop` + their TUI drivers, beside the existing
+      `[finding]`/`[hunt]` surfacing; a no-op when Telegram isn't live.
+- [ ] Tests: the notifier fans each lifecycle event to the channel; a relay-down push
+      degrades (warn-once, hunt continues); events are sent full-fidelity.
+
+**Decisions (RESOLVED 2026-10-26 via the operator):**
+1. **Telegram is NEVER redacted** — the `tg_*` tools + the notifier send **full fidelity**
+   and never touch `RedactionChannel`; redaction is a **TUI-display-only** concern (same
+   stance as 5f `bbs_*`). (Supersedes the earlier "route through `RedactionChannel`"
+   recommendation.)
+2. **Default channel `berserker`**, specifiable/custom per project or instruction
+   (`--tg-channel`).
+3. **Auto-on** — Telegram is active by default (relay-gated, channel `berserker`), the
+   notifier included; `--no-telegram` turns it off.
+
+**Done when:** with the relay up, `berserker hunt --goal "…"` pushes the operator findings
+/ parks / done on the `berserker` channel and can read + act on replies — **no approval
+gate anywhere**, full fidelity over the wire (the TUI still masks under `--redacted`).
+Live round-trip operator-run; offline unit tests are the committed core (as with 5f).
+
+**Out of scope / Phase 7:** structured two-way *steering* (redirecting an in-flight hunt
+beyond simple context); dead-letters surfaced in berserker; multiple channels per run;
+mid-run relay-comes-up (startup-probe-gated for v1); the relay's own deployment (operator
+runs `telegrambot serve`).
 
 **Done when:** `berserker hunt --goal "…"` runs a real, gated, resumable hunt on a
 program and banks a draft finding without crossing a doctrine line. *(The core is
