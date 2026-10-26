@@ -202,7 +202,10 @@ impl Pane {
 /// input is empty. Pure, so the (notable) key model is unit-tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Quit,
+    /// A quit *request* (idle Ctrl-C): the first arms a confirmation, a second
+    /// consecutive one actually quits. See [`App::request_quit`]. This is the only
+    /// quit path — there is no single-key immediate quit.
+    RequestQuit,
     Cancel,
     Submit,
     ClearInput,
@@ -265,6 +268,9 @@ pub struct App {
     /// climbs during a long multi-step turn, not only when it ends. Reset at each
     /// turn boundary (the authoritative turn total is folded into `usage` there).
     turn_usage: Usage,
+    /// Idle quit-confirmation state: `true` after a first Ctrl-C, so a second
+    /// consecutive Ctrl-C exits and any other key cancels. See [`App::request_quit`].
+    quit_armed: bool,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -298,6 +304,7 @@ impl Default for App {
             commands: Vec::new(),
             palette_sel: 0,
             turn_usage: Usage::default(),
+            quit_armed: false,
         }
     }
 }
@@ -305,6 +312,26 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Handle an idle Ctrl-C. The first press arms a confirmation (the footer then
+    /// reads "press Ctrl-C again to quit") and returns `false`; a second
+    /// **consecutive** press returns `true`, telling the run loop to exit. Any other
+    /// key calls [`App::disarm_quit`] first, so the two presses must be consecutive —
+    /// a stray Ctrl-C can't later combine with another to kill the session.
+    fn request_quit(&mut self) -> bool {
+        if self.quit_armed {
+            true
+        } else {
+            self.quit_armed = true;
+            false
+        }
+    }
+
+    /// Cancel a pending quit confirmation (invoked on any key other than a second
+    /// consecutive Ctrl-C). A no-op when nothing is armed.
+    fn disarm_quit(&mut self) {
+        self.quit_armed = false;
     }
 
     /// Fold one loop event into the state.
@@ -608,8 +635,10 @@ enum PaletteRun {
 }
 
 /// Resolve a key to an [`Action`] given the mode and whether the input is empty.
-/// Pure. Note the key model: once there is a text box, **`q` can't quit** — quit
-/// is `Ctrl-C` (idle) and `Esc` on an empty input; during a turn those *cancel*.
+/// Pure. Note the key model: once there is a text box, **`q` can't quit** — the only
+/// quit is a *double* `Ctrl-C` while idle (see [`App::request_quit`]). `Esc` clears a
+/// non-empty input and otherwise does nothing (it never quits); during a turn
+/// `Ctrl-C`/`Esc` *cancel* the turn.
 pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -627,12 +656,17 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
         },
         Mode::Idle => {
             if ctrl && key.code == KeyCode::Char('c') {
-                return Action::Quit;
+                // Guarded: the run loop requires a second consecutive Ctrl-C to
+                // actually exit (so a reflexive Ctrl-C doesn't kill the session).
+                return Action::RequestQuit;
             }
             match key.code {
+                // Esc clears a non-empty input; on an empty input it does NOTHING.
+                // It is deliberately NOT a quit path — a stray Esc must never kill
+                // the session (quitting is a double Ctrl-C only).
                 KeyCode::Esc => {
                     if input_empty {
-                        Action::Quit
+                        Action::None
                     } else {
                         Action::ClearInput
                     }
@@ -796,7 +830,12 @@ fn activity_text(app: &App) -> Text<'static> {
 }
 
 fn footer_line(app: &App) -> Line<'static> {
-    let hint = if app.auto {
+    // A pending quit confirmation (first idle Ctrl-C) takes over the hint and is
+    // highlighted, so the operator sees that one more Ctrl-C exits.
+    let armed = !app.auto && matches!(app.mode, Mode::Idle) && app.quit_armed;
+    let hint = if armed {
+        " press Ctrl-C again to quit · any other key cancels "
+    } else if app.auto {
         if app.hunt {
             " hunt · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
         } else {
@@ -804,11 +843,18 @@ fn footer_line(app: &App) -> Line<'static> {
         }
     } else {
         match app.mode {
-            Mode::Idle => " Enter send · Ctrl-C quit · Tab pane · PgUp/PgDn scroll ",
+            Mode::Idle => " Enter send · Ctrl-C ×2 quit · Tab pane · PgUp/PgDn scroll ",
             Mode::Running => " working… · Ctrl-C cancel · Tab pane · PgUp/PgDn scroll ",
         }
     };
-    let mut spans = vec![Span::styled(hint, Style::default().fg(Color::DarkGray))];
+    let hint_style = if armed {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let mut spans = vec![Span::styled(hint, hint_style)];
     if let Some((used, _, window)) = app.context {
         let ctx = if window > 0 {
             let pct = used
@@ -875,9 +921,7 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     let title_line = Line::from(vec![
         Span::styled(
             " berserker ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             if app.auto {
@@ -1610,10 +1654,16 @@ pub async fn run<P: Provider>(
             {
                 let ctrl_c =
                     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+                // Any key other than a (second) Ctrl-C cancels a pending quit
+                // confirmation, so the two Ctrl-C presses must be consecutive.
+                if !ctrl_c {
+                    app.disarm_quit();
+                }
                 if app.palette_open() && !ctrl_c {
                     // Slash-command palette is open: navigate / run / complete /
-                    // dismiss instead of the ordinary editor bindings. (Ctrl-C above
-                    // still quits.) A run may quit, submit a turn, or just note.
+                    // dismiss instead of the ordinary editor bindings. (Ctrl-C falls
+                    // through to the quit path below.) A run may quit, submit a turn,
+                    // or just note.
                     match slash::palette_key(key.code) {
                         PaletteAction::Up => app.palette_move(-1),
                         PaletteAction::Down => app.palette_move(1),
@@ -1636,7 +1686,14 @@ pub async fn run<P: Provider>(
                     continue;
                 }
                 match classify(key, app.mode, app.input_empty()) {
-                    Action::Quit => break 'outer,
+                    // First idle Ctrl-C arms a confirmation (footer shows "press
+                    // Ctrl-C again to quit"); a second consecutive one exits. This
+                    // is the only quit path (Esc never quits).
+                    Action::RequestQuit => {
+                        if app.request_quit() {
+                            break 'outer;
+                        }
+                    }
                     Action::Submit => {
                         if app.backslash_before_cursor() {
                             // `\`+Enter is a line continuation, not a send.
@@ -1662,6 +1719,7 @@ pub async fn run<P: Provider>(
             // whole block verbatim — embedded newlines become real lines, so a
             // multi-line paste never submits early. Masked on render when redacting.
             Some(Ok(Event::Paste(data))) => {
+                app.disarm_quit(); // pasting is activity — cancel a pending quit
                 app.input.insert_str(&data);
                 guard.draw(&app)?;
             }
@@ -1974,21 +2032,63 @@ mod tests {
     }
 
     #[test]
+    fn idle_ctrl_c_requires_two_consecutive_presses() {
+        let mut app = App::new();
+        assert!(!app.request_quit(), "first Ctrl-C must not quit");
+        assert!(app.quit_armed, "first Ctrl-C arms the confirmation");
+        assert!(app.request_quit(), "second consecutive Ctrl-C quits");
+    }
+
+    #[test]
+    fn any_other_key_cancels_the_pending_quit() {
+        let mut app = App::new();
+        assert!(!app.request_quit()); // arm
+        app.disarm_quit(); // stands in for any non-Ctrl-C key / paste
+        assert!(!app.quit_armed, "another key cancels the pending quit");
+        // After cancelling, a lone Ctrl-C only re-arms (does not quit).
+        assert!(!app.request_quit());
+    }
+
+    #[test]
+    fn footer_shows_quit_confirmation_only_while_armed() {
+        let mut app = App::new();
+        app.mode = Mode::Idle;
+        let plain: String = footer_line(&app)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(plain.contains("quit"), "{plain}");
+        assert!(!plain.contains("again to quit"), "{plain}");
+
+        app.request_quit(); // arm
+        let armed: String = footer_line(&app)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(armed.contains("press Ctrl-C again to quit"), "{armed}");
+    }
+
+    #[test]
     fn key_model_idle() {
         // q is NOT quit — it types.
         assert_eq!(
             classify(key(KeyCode::Char('q')), Mode::Idle, true),
             Action::Edit
         );
+        // Idle Ctrl-C is a *request* (guarded by the two-press confirm), not an
+        // immediate quit; Esc on an empty input still quits outright.
         assert_eq!(
             classify(
                 KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
                 Mode::Idle,
                 true
             ),
-            Action::Quit
+            Action::RequestQuit
         );
-        assert_eq!(classify(key(KeyCode::Esc), Mode::Idle, true), Action::Quit);
+        // Esc never quits: a no-op on an empty input, clear otherwise.
+        assert_eq!(classify(key(KeyCode::Esc), Mode::Idle, true), Action::None);
         assert_eq!(
             classify(key(KeyCode::Esc), Mode::Idle, false),
             Action::ClearInput
