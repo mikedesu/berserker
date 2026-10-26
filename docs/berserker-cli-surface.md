@@ -1,0 +1,109 @@
+# berserker CLI surface — enumerated from the built binary
+
+Binary: `target/debug/berserker` (package `berserker` 0.1.0, `src/main.rs`)
+Source of truth: `src/cli.rs` (clap derive) — every item below was reproduced by
+running `--help` on the real binary, not inferred.
+
+`berserker --version` → `berserker 0.1.0` (exit 0)
+
+## Top-level subcommands (8 + clap's `help`)
+
+| Subcommand | Purpose | Positional args |
+|---|---|---|
+| `chat` | Send a single prompt and stream the reply (no tools advertised) | `<PROMPT>` (required) |
+| `repl` | Interactive multi-turn chat; Ctrl-D or `/exit` to quit | none |
+| `run` | Agentic task: model may call tools (shell, …) | `<TASK>` (required) |
+| `loop` | Re-run a task on a loop until budget/Ctrl-C; transcript continued across iterations | `<TASK>` (required) |
+| `hunt` | Autonomously pursue a goal with a code-owned stop engine | `--goal <TEXT>` (required) |
+| `resume` | Resume a persisted session from its full transcript | `<ID>` (required), `[INSTRUCTION]` (optional) |
+| `sessions` | List persisted sessions, most recently updated first | none |
+| `prompt` | Inspect/manage system-prompt (BERSERKER.md body) versions | nested subcommands |
+
+Unknown subcommand is rejected: `berserker frobnicate` →
+`error: unrecognized subcommand 'frobnicate'`.
+
+### Per-subcommand options
+
+- `run`: `--session` (persist as resumable session, prints id)
+- `loop`: `--interval <SECS>`, `--max-iterations <N>`, `--max-wall <DUR>`
+  (`30m`, `2h`, `1h30m`, `90s`), `--deadline <RFC3339 TS>`
+- `hunt`: `--goal <TEXT>` (required) plus the same four budget flags
+  (`--interval`, `--max-iterations`, `--max-wall`, `--deadline`)
+- `chat`, `repl`, `sessions`, `resume`: no command-specific options
+
+`hunt` without its goal fails closed:
+`error: the following required arguments were not provided: --goal <TEXT>`
+
+## Nested `prompt` subcommands (6 + `help`)
+
+| Subcommand | Purpose | Args |
+|---|---|---|
+| `log` | List saved prompt-body versions (oldest first) | none |
+| `show` | Print a version's body, or current BERSERKER.md if omitted | `[VERSION]` |
+| `diff` | Diff two versions, or latest saved vs current body | `[A] [B]` |
+| `save` | Save current BERSERKER.md body as a new version (no-op if unchanged) | `[NOTE]` |
+| `revert` | Restore a version's body to BERSERKER.md (records as new version) | `<VERSION>` (required) |
+| `path` | Print path to the BERSERKER.md body file | none |
+
+Verified offline:
+- `prompt path` → `$HOME/.config/berserker/BERSERKER.md`
+- `prompt log` → `* v1  2026-10-24T23:32:53Z  You are berserker, an autonomous agent ...`
+- `prompt show` → prints the current prompt body
+
+## Global options (accepted by every subcommand)
+
+| Flag | Meaning |
+|---|---|
+| `--profile <PROFILE>` | `deepseek` \| `openrouter` \| `openai` \| `local` |
+| `--model <MODEL>` | override model (else config → env → profile default) |
+| `--base-url <URL>` | override provider base URL |
+| `--no-stream` | buffer whole reply instead of streaming tokens |
+| `-q`, `--quiet` | suppress activity log; only final answer |
+| `--no-thinking` | hide `[thinking]` reasoning blocks |
+| `--no-tools` | hide tool call/result activity lines |
+| `--scope <HOST>` | in-scope host for networked tools (repeatable) |
+| `--bb-handle <HANDLE>` | sent as `X-Bug-Bounty` self-ID header |
+| `--rate <F64>` | `http_fetch` pacing req/s per host (default 6; 0 = unlimited) |
+| `--prompted` | prompted text tool-call protocol for models w/o native tool calls |
+| `--remember` | enable the `remember` tool (persist facts to memory) |
+| `--read-only` | drop write_file/edit_file and `remember` (shell can still redirect) |
+| `--no-tui` | disable full-screen TUI for `run`/`resume` |
+| `--no-markdown` | plain text instead of markdown in the TUI answer pane |
+| `--redacted` | redact streamed output (URLs/hosts/IPs/emails/tokens/program names); sticky, forces buffering |
+| `--redact-style <STYLE>` | `mask` (default) or `pseudonym` (HOST-1 style labels) |
+| `--redact-words <FILE>` | extra words to redact (`#` comments allowed) |
+| `--log <FILE>` | tee session to a plain-text transcript (append-only) |
+| `--context-window <TOKENS>` | override context window (0 = unknown, disables auto-compaction) |
+| `--compact-at <TOKENS>` | fold context at N tokens (capped by window ceiling) |
+
+`--redact-style` validates its value: `nope` →
+`Error: unknown --redact-style 'nope' (mask | pseudonym)`.
+
+## Tools exposed to `run` / `loop` / `hunt` / `resume`
+
+Built in `build_registry` (`src/main.rs`); names from each tool's `name()`:
+
+- `shell` — always
+- `read_file` — always
+- `grep` — always
+- `http_fetch` — always (paced, scope-checked, attaches `X-Bug-Bounty`)
+- `write_file` — unless `--read-only`
+- `edit_file` — unless `--read-only`
+- `remember` — only with `--remember`, and never under `--read-only`
+
+`chat` and `repl` advertise no tools (single-turn streaming only).
+
+## Other runtime behaviors
+
+- REPL slash commands: `/exit`, `/quit` (quit), `/reset` (clear history).
+- Provider profiles and defaults (`src/provider/profile.rs`):
+  `deepseek` → `https://api.deepseek.com` / `deepseek-flash`;
+  `openrouter` → `https://openrouter.ai/api/v1` / `deepseek/deepseek-chat`;
+  `openai` → `https://api.openai.com/v1` / `gpt-4o-mini`;
+  `local` → `http://localhost:11434/v1` / `llama3` and requires no key.
+- Config file: `~/.config/berserker/config.toml` (ProjectDirs, qualifier `""`,
+  org `evildojo`, app `berserker`).
+- Fails fast without a key: `chat hi` with no key →
+  `Error: no API key for profile 'deepseek' — set DEEPSEEK_API_KEY (or BERSERKER_API_KEY)`.
+- `sessions` reads a SQLite store and works fully offline (listed 14 rows).
+- `resume <bogus-id>` → `Error: no session with id 'deadbeef' (see: berserker sessions)`.
