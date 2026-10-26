@@ -66,6 +66,8 @@ pub struct TelegramConfig {
     pub url: String,
     /// The channel berserker posts/reads on (default `berserker`).
     pub channel: String,
+    /// Seconds between background inbound polls of the relay (default 60).
+    pub poll_secs: u64,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -126,6 +128,8 @@ pub struct TelegramFile {
     pub channel: Option<String>,
     /// Set `false` to disable the Telegram integration (default on).
     pub enabled: Option<bool>,
+    /// Seconds between background inbound polls (default 60).
+    pub poll_secs: Option<u64>,
 }
 
 /// CLI overrides passed into resolution.
@@ -151,6 +155,8 @@ pub struct Overrides {
     pub tg_url: Option<String>,
     /// `--no-telegram`; disable the Telegram integration entirely.
     pub no_telegram: bool,
+    /// `--tg-poll <secs>`; background inbound poll interval (default 60).
+    pub tg_poll: Option<u64>,
 }
 
 impl Config {
@@ -281,7 +287,17 @@ impl Config {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| crate::tools::telegram::DEFAULT_CHANNEL.to_string());
-            Some(TelegramConfig { url, channel })
+            let poll_secs = cli
+                .tg_poll
+                .or_else(|| get_env("BERSERKER_TG_POLL").and_then(|s| s.parse().ok()))
+                .or(file.telegram.poll_secs)
+                .filter(|&s| s > 0)
+                .unwrap_or(60);
+            Some(TelegramConfig {
+                url,
+                channel,
+                poll_secs,
+            })
         };
 
         Ok(Config {
@@ -717,6 +733,7 @@ mod tests {
         let tg = cfg.telegram.expect("telegram active by default");
         assert_eq!(tg.channel, "berserker");
         assert_eq!(tg.url, "http://127.0.0.1:5000");
+        assert_eq!(tg.poll_secs, 60);
     }
 
     #[test]
@@ -753,6 +770,7 @@ mod tests {
                 url: Some("http://file:1".into()),
                 channel: Some("filechan".into()),
                 enabled: None,
+                poll_secs: None,
             },
             ..Default::default()
         };

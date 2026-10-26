@@ -85,6 +85,10 @@ pub struct Cli {
     #[arg(long = "no-telegram", global = true)]
     pub no_telegram: bool,
 
+    /// Seconds between background polls of the Telegram relay for your replies (default 60).
+    #[arg(long = "tg-poll", global = true, value_name = "SECS")]
+    pub tg_poll: Option<u64>,
+
     /// Use the prompted text tool-call protocol (for models without native tool calls).
     #[arg(long, global = true)]
     pub prompted: bool,

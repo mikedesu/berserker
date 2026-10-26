@@ -1369,6 +1369,43 @@ lifecycle events, agent-independent)* ✅ **DONE 2026-10-26 (323 lib + 10 bin te
       `Assessment::evidenced_titles`. (Fan-to-channel + relay-down-degrade are exercised by
       the operator-run live round-trip, as with 5f / 5g-i.)
 
+**Slice 5g-iii — ambient Telegram inbound: background poll → inject (no new mode).** ✅
+**DONE 2026-10-26 (324 lib + 10 bin tests, `clippy -D` + `fmt` clean). Live round-trip
+operator-run.** Closes the gap the operator hit 2026-10-26: `tg_read` was pull-only and a
+plain `run` stops after one turn, so *"message me, then wait for my instruction"* had nothing
+listening. The fix is a **background task, separate from the agent loop**, that polls the
+relay for queued operator messages and **injects them into the loop at the next turn
+boundary** — **ambient across `run`/`loop`/`hunt`, NOT a new mode** (operator: don't inflate
+modes). **Supersedes 5g-i's agent-pull inbound**: a draining poller would race the
+`tg_read`/`tg_drain` tools, so those were **retired** (kept: `tg_notify` outbound +
+`tg_history` archive). **Decisions RESOLVED 2026-10-26:** retire the pull tools; default poll
+**60s** (overridable); **drain-on-poll** into an in-memory inbox (an unconsumed message still
+lives in the relay `/history` if berserker exits).
+- [x] `TgClient::poll_inbound()` — `GET /messages?channel=` → pure `parse_inbound` (`.messages
+      []. text`); if any, `POST /messages/drain`; return the texts.
+- [x] `spawn_telegram_poller(client, interval) -> (UnboundedReceiver<String>, PollerGuard)`:
+      a tokio task looping sleep → `poll_inbound` → send; best-effort (warn-once, keeps
+      polling); `PollerGuard` aborts the task on drop; a closed receiver also ends it.
+      Spawned via `spawn_inbound_poller(cfg, &client)` when Telegram is live.
+- [x] **TUI interactive idle** (`tui::run`): the idle wait is now a `select!` over keyboard
+      input **vs** `recv_opt(&mut tg_inbound)` — an inbound message is `submit_turn`'d as the
+      next turn. Covers the reported `berserker run` case (and TUI loop/hunt once they drop to
+      interactive). *(Mid-auto-iteration steering of a live TUI hunt/loop is DEFERRED — the
+      idle select! only fires when idle; a TUI hunt picks messages up when it next idles. A
+      noted follow-on.)*
+- [x] **Plain loop/hunt**: `fold_telegram_inbound` drains queued messages into the transcript
+      as user turns at each iteration boundary (so headless `--no-tui` hunts are steerable);
+      content is full-fidelity to the model, only a **count** is echoed (safe under
+      `--redacted`). Plain one-shot `--no-tui run` has no seam → skipped.
+- [x] Retired `tg_read`/`tg_drain`; `autonomy::telegram_note` updated (operator messages
+      **arrive as injected user turns**; reply with `tg_notify`). Config: `[telegram].poll_secs`
+      + `--tg-poll` + `$BERSERKER_TG_POLL` (default 60).
+- [x] Tests: `parse_inbound` extracts texts + skips junk; the tool set is now `tg_notify` +
+      `tg_history`; the updated note. (Live inject + poll are operator-run, as with 5f/5g-i.)
+- **Done when:** `berserker run "message me, then do what I tell you"` → operator replies on
+  Telegram → berserker actions it and replies, no `tg_read` in the task, no new mode. ✅ MET
+  (code-complete + green; the live round-trip is operator-run).
+
 **Decisions (RESOLVED 2026-10-26 via the operator):**
 1. **Telegram is NEVER redacted** — the `tg_*` tools + the notifier send **full fidelity**
    and never touch `RedactionChannel`; redaction is a **TUI-display-only** concern (same

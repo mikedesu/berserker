@@ -48,7 +48,8 @@ use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::skill::SkillTool;
 use berserker::tools::telegram::{
-    Notifier, NotifyEvent, TgClient, TgDrainTool, TgHistoryTool, TgNotifyTool, TgReadTool,
+    Notifier, NotifyEvent, PollerGuard, TgClient, TgHistoryTool, TgNotifyTool,
+    spawn_telegram_poller,
 };
 use berserker::tools::{ToolCtx, ToolRegistry};
 use berserker::triage::{self, Verdict};
@@ -81,6 +82,7 @@ async fn main() -> Result<()> {
         tg_channel: cli.tg_channel,
         tg_url: cli.tg_url,
         no_telegram: cli.no_telegram,
+        tg_poll: cli.tg_poll,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -554,6 +556,13 @@ async fn run_agent(
     // (the slash-command palette lists the same set).
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
+    // Background Telegram poller (5g-iii), only under the interactive TUI — its idle wait
+    // is where an operator message gets injected; a plain one-shot run has no such seam.
+    let (tg_inbound, _tg_poller) = if use_tui {
+        spawn_inbound_poller(cfg, &telegram)
+    } else {
+        (None, None)
+    };
     let mut agent = build_agent(
         provider,
         cfg,
@@ -629,6 +638,7 @@ async fn run_agent(
                 // Interactive run/resume has no autonomy lifecycle, so no code-driven
                 // pushes — but the `tg_*` tools (if telegram is live) still work.
                 notifier: Notifier::new(None, "run"),
+                tg_inbound,
             },
         )
         .await?;
@@ -784,6 +794,57 @@ async fn connect_telegram(cfg: &Config) -> Option<Arc<TgClient>> {
     Some(client)
 }
 
+/// Spawn the background Telegram inbound poller (5g-iii) when Telegram is live: it polls
+/// the relay every `[telegram].poll_secs` and forwards operator messages over the returned
+/// channel, which the orchestrators inject at a turn boundary — **separate from the agent
+/// loop**, no new mode. `(None, None)` when Telegram is off; the guard aborts the task when
+/// dropped (run end).
+fn spawn_inbound_poller(
+    cfg: &Config,
+    client: &Option<Arc<TgClient>>,
+) -> (
+    Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    Option<PollerGuard>,
+) {
+    match (client, cfg.telegram.as_ref()) {
+        (Some(c), Some(tc)) => {
+            let (rx, guard) = spawn_telegram_poller(c.clone(), Duration::from_secs(tc.poll_secs));
+            (Some(rx), Some(guard))
+        }
+        _ => (None, None),
+    }
+}
+
+/// Fold any operator messages the background Telegram poller (5g-iii) queued into
+/// `messages` as user turns (recorded), before the next iteration runs. Content reaches
+/// the model at full fidelity; only a count is echoed, so nothing leaks under `--redacted`.
+fn fold_telegram_inbound(
+    tg_inbound: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    messages: &mut Vec<Message>,
+    recorder: &dyn Recorder,
+) {
+    let Some(rx) = tg_inbound.as_mut() else {
+        return;
+    };
+    let mut n = 0;
+    while let Ok(text) = rx.try_recv() {
+        let m = Message::user(text);
+        recorder.on_message(&m);
+        messages.push(m);
+        n += 1;
+    }
+    if n > 0 {
+        eprintln!(
+            "{}",
+            style::line(
+                Role::Prompt,
+                &format!("[telegram] folded in {n} operator message(s)"),
+                stderr_color()
+            )
+        );
+    }
+}
+
 /// Build the agent for an agentic run or loop: the provider + the built-in tool
 /// registry + the engagement policy + context budgeting + the layered system prompt
 /// (BERSERKER.md body + memory, read fresh, + an optional run-mode note). Shared by
@@ -873,8 +934,6 @@ fn build_agent(
     // channel; inbound operator messages are DATA, never authorization.
     if let Some(tg) = telegram.as_ref() {
         registry.register(Arc::new(TgNotifyTool::new(tg.clone())));
-        registry.register(Arc::new(TgReadTool::new(tg.clone())));
-        registry.register(Arc::new(TgDrainTool::new(tg.clone())));
         registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
     }
 
@@ -1069,6 +1128,7 @@ async fn run_loop(
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "loop");
+    let (mut tg_inbound, _tg_poller) = spawn_inbound_poller(cfg, &telegram);
     let agent = build_agent(
         provider,
         cfg,
@@ -1108,6 +1168,7 @@ async fn run_loop(
                 }),
                 skills: discovered,
                 notifier: notifier.clone(),
+                tg_inbound,
             },
         )
         .await?;
@@ -1140,6 +1201,11 @@ async fn run_loop(
                 stderr_color()
             )
         );
+
+        // Fold in any operator messages the background Telegram poller queued (5g-iii)
+        // as user turns before this iteration runs. Content goes to the model (full
+        // fidelity); only a count is echoed, so nothing leaks under `--redacted`.
+        fold_telegram_inbound(&mut tg_inbound, &mut messages, recorder.as_ref());
 
         // Continued transcript: from the 2nd pass on, nudge the agent to build on
         // prior work (recorded at the loop's sequence, like the seed task).
@@ -1441,6 +1507,7 @@ async fn run_hunt(
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "hunt");
+    let (mut tg_inbound, _tg_poller) = spawn_inbound_poller(cfg, &telegram);
     let agent = build_agent(
         provider,
         cfg,
@@ -1483,6 +1550,7 @@ async fn run_hunt(
                 }),
                 skills: discovered,
                 notifier: notifier.clone(),
+                tg_inbound,
             },
         )
         .await?;
@@ -1558,6 +1626,11 @@ async fn run_hunt(
                 stderr_color()
             )
         );
+
+        // Fold in any operator messages the background Telegram poller queued (5g-iii)
+        // as user turns before this iteration runs (full fidelity to the model; only a
+        // count is echoed, so nothing leaks under `--redacted`).
+        fold_telegram_inbound(&mut tg_inbound, &mut messages, recorder.as_ref());
 
         // Inject the reframing instruction the engine chose last iteration (nothing
         // on the first pass — the seed goal stands).

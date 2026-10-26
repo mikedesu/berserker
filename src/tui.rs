@@ -1235,6 +1235,9 @@ pub struct TuiConfig {
     /// from inside the driver; the terminal push is done by the caller's `finalize_*`.
     /// Inactive (Telegram off / relay down) ⇒ every send is a no-op.
     pub notifier: crate::tools::telegram::Notifier,
+    /// Inbound operator messages from the background Telegram poller (Slice 5g-iii),
+    /// injected as a user turn when the TUI is idle. `None` ⇒ Telegram off (never fires).
+    pub tg_inbound: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -1282,6 +1285,16 @@ fn submit_turn(
     messages.push(m);
 }
 
+/// Await the next inbound Telegram message from the optional poller receiver. When the
+/// receiver is `None` (Telegram off), this never resolves — so a `select!` arm using it
+/// simply waits on the other branches.
+async fn recv_opt(rx: &mut Option<mpsc::UnboundedReceiver<String>>) -> Option<String> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// How a single turn ended.
 enum TurnEnd {
     Done(RunOutcome),
@@ -1311,6 +1324,7 @@ pub async fn run<P: Provider>(
         auto,
         skills,
         notifier,
+        mut tg_inbound,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -1673,8 +1687,27 @@ pub async fn run<P: Provider>(
             guard.draw(&app)?;
         }
 
+        // Race operator keyboard input against an inbound Telegram message (5g-iii): a
+        // message from the background poller is submitted as the next turn (we are idle
+        // here, so "after current work completes" holds). `recv_opt` never resolves when
+        // Telegram is off, so this reduces to the plain input wait.
+        let input_ev = tokio::select! {
+            ev = input.next() => ev,
+            maybe_tg = recv_opt(&mut tg_inbound), if tg_inbound.is_some() => {
+                match maybe_tg {
+                    Some(text) => {
+                        app.disarm_quit();
+                        submit_turn(&mut app, &recorder, messages, text);
+                        pending_turn = true;
+                    }
+                    None => tg_inbound = None, // poller ended; stop racing it
+                }
+                guard.draw(&app)?;
+                continue;
+            }
+        };
         // Idle: edit the input until the operator submits or quits.
-        match input.next().await {
+        match input_ev {
             Some(Ok(Event::Key(key)))
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
             {
