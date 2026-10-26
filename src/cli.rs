@@ -70,6 +70,21 @@ pub struct Cli {
     #[arg(long = "bbs-user", global = true, value_name = "NAME")]
     pub bbs_user: Option<String>,
 
+    /// Telegram relay channel for operator notifications + async steering (default
+    /// `berserker`; override per project/instruction). Routes through the local
+    /// `telegrambot` relay, which owns the bot token + chat id — berserker holds neither.
+    #[arg(long = "tg-channel", global = true, value_name = "NAME")]
+    pub tg_channel: Option<String>,
+
+    /// Telegram relay base URL (default `http://127.0.0.1:5000`, or `$TELEGRAM_RELAY_URL`).
+    #[arg(long = "tg-url", global = true, value_name = "URL")]
+    pub tg_url: Option<String>,
+
+    /// Disable the Telegram relay integration (it is active by default on channel
+    /// `berserker` whenever the relay is reachable).
+    #[arg(long = "no-telegram", global = true)]
+    pub no_telegram: bool,
+
     /// Use the prompted text tool-call protocol (for models without native tool calls).
     #[arg(long, global = true)]
     pub prompted: bool,

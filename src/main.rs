@@ -47,6 +47,7 @@ use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::skill::SkillTool;
+use berserker::tools::telegram::{TgClient, TgDrainTool, TgHistoryTool, TgNotifyTool, TgReadTool};
 use berserker::tools::{ToolCtx, ToolRegistry};
 use berserker::triage::{self, Verdict};
 use uuid::Uuid;
@@ -75,6 +76,9 @@ async fn main() -> Result<()> {
         skills_dirs: cli.skills_dir,
         agent_bbs: cli.agent_bbs,
         bbs_user: cli.bbs_user,
+        tg_channel: cli.tg_channel,
+        tg_url: cli.tg_url,
+        no_telegram: cli.no_telegram,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -547,6 +551,7 @@ async fn run_agent(
     // Discover skills once; share them with the agent (the `skill` tool) and the TUI
     // (the slash-command palette lists the same set).
     let discovered = discover_skills(cfg);
+    let telegram = connect_telegram(cfg).await;
     let mut agent = build_agent(
         provider,
         cfg,
@@ -558,6 +563,7 @@ async fn run_agent(
             loop_note: None,
             park: None, // interactive run/resume: operator present, no PARK handoff
             skills: discovered.clone(),
+            telegram,
         },
     )?;
 
@@ -705,6 +711,10 @@ struct AgentBuild {
     /// `skill` meta-tool is registered. Discovered once per run by the caller and
     /// shared with the TUI (so the slash-command palette lists the same skills).
     skills: Vec<SkillMeta>,
+    /// Live Telegram relay client (see [`connect_telegram`]). `Some` ⇒ the `tg_*`
+    /// operator-channel tools are registered and the telegram note is appended; `None`
+    /// ⇒ Telegram is disabled or the relay was unreachable at startup.
+    telegram: Option<Arc<TgClient>>,
 }
 
 /// What the `park` tool needs: the session store + the session id it records
@@ -736,6 +746,39 @@ fn discover_skills(cfg: &Config) -> Vec<SkillMeta> {
     found
 }
 
+/// Build + probe the Telegram relay client when Telegram is active (default-on unless
+/// `--no-telegram` / `[telegram].enabled = false`). Returns `Some` **only** if the relay
+/// answers `/health`, so default-on stays quiet when the relay is not running: a bad
+/// channel/URL or an unreachable relay logs and returns `None` (never fatal). Also
+/// ensures berserker's channel exists. Called once per agentic run by each orchestrator.
+async fn connect_telegram(cfg: &Config) -> Option<Arc<TgClient>> {
+    let tc = cfg.telegram.as_ref()?;
+    let client = match TgClient::new(&tc.url, tc.channel.clone(), cfg.rate) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("[telegram] disabled: {e}");
+            return None;
+        }
+    };
+    if let Err(e) = client.health().await {
+        tracing::info!(url = client.base_url(), error = %e, "telegram relay not reachable; skipping");
+        return None;
+    }
+    if let Err(e) = client.ensure_channel().await {
+        eprintln!(
+            "[telegram] could not ensure channel '{}': {e}",
+            client.channel()
+        );
+        return None;
+    }
+    tracing::info!(
+        url = client.base_url(),
+        channel = client.channel(),
+        "telegram relay connected"
+    );
+    Some(client)
+}
+
 /// Build the agent for an agentic run or loop: the provider + the built-in tool
 /// registry + the engagement policy + context budgeting + the layered system prompt
 /// (BERSERKER.md body + memory, read fresh, + an optional run-mode note). Shared by
@@ -754,6 +797,7 @@ fn build_agent(
         loop_note,
         park,
         skills,
+        telegram,
     } = build;
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ShellTool));
@@ -818,6 +862,17 @@ fn build_agent(
         registry.register(Arc::new(BbsReadTool::new(client)));
     }
 
+    // Telegram operator channel: the four `tg_*` tools over the local relay, registered
+    // when the relay was reachable at startup (see `connect_telegram` — default-on, but
+    // gated by a `/health` probe). Full fidelity — they never touch the redaction
+    // channel; inbound operator messages are DATA, never authorization.
+    if let Some(tg) = telegram.as_ref() {
+        registry.register(Arc::new(TgNotifyTool::new(tg.clone())));
+        registry.register(Arc::new(TgReadTool::new(tg.clone())));
+        registry.register(Arc::new(TgDrainTool::new(tg.clone())));
+        registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
+    }
+
     let workdir = std::env::current_dir()
         .context("resolving the working directory")?
         .canonicalize()
@@ -849,10 +904,23 @@ fn build_agent(
     // Editable body (BERSERKER.md) + persistent memory (memory/*.md), read fresh
     // each run and injected between the body and the code-owned safety tails.
     let (body, mem) = load_prompt_layers();
+    // Compose the run-mode note(s): the loop/hunt note (if any) plus the telegram
+    // operator-channel etiquette (when the `tg_*` tools are live). Both share the one
+    // `with_loop_note` slot, which renders after memory and before the safety tails.
+    let run_note = {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(n) = loop_note {
+            parts.push(n);
+        }
+        if let Some(tg) = telegram.as_ref() {
+            parts.push(autonomy::telegram_note(tg.channel()));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    };
     agent = agent.with_system(
         berserker::prompt::SystemPrompt::new(body)
             .with_memory(mem)
-            .with_loop_note(loop_note),
+            .with_loop_note(run_note),
     );
     Ok(agent)
 }
@@ -994,6 +1062,7 @@ async fn run_loop(
     // corrupt the frame and stall an unattended loop) — see `build_agent`.
     let use_tui = tui && std::io::stdout().is_terminal();
     let discovered = discover_skills(cfg);
+    let telegram = connect_telegram(cfg).await;
     let agent = build_agent(
         provider,
         cfg,
@@ -1008,6 +1077,7 @@ async fn run_loop(
                 session_id: id.clone(),
             }),
             skills: discovered.clone(),
+            telegram,
         },
     )?
     .with_recorder(recorder.clone());
@@ -1338,6 +1408,7 @@ async fn run_hunt(
     // corrupt the frame and stall an unattended hunt) — see `build_agent`.
     let use_tui = tui && std::io::stdout().is_terminal();
     let discovered = discover_skills(cfg);
+    let telegram = connect_telegram(cfg).await;
     let agent = build_agent(
         provider,
         cfg,
@@ -1352,6 +1423,7 @@ async fn run_hunt(
                 session_id: id.clone(),
             }),
             skills: discovered.clone(),
+            telegram,
         },
     )?
     .with_recorder(recorder.clone());

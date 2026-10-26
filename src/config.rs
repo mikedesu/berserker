@@ -51,6 +51,21 @@ pub struct Config {
     /// unauthenticated); `--bbs-user`, default `berserker`. The companion `model`
     /// self-ID field is `model` above.
     pub bbs_user: String,
+    /// Telegram-relay config (operator notifications + async steering via the local
+    /// `telegrambot` relay). `Some` ⇒ the `tg_*` tools are eligible (actual
+    /// registration is further gated at runtime by a relay `/health` probe); `None` ⇒
+    /// disabled (`--no-telegram` or `[telegram].enabled = false`). Active by default.
+    pub telegram: Option<TelegramConfig>,
+}
+
+/// Resolved Telegram-relay settings. The relay owns the bot token + chat id; berserker
+/// only needs where it lives and which channel to speak on.
+#[derive(Debug, Clone)]
+pub struct TelegramConfig {
+    /// Relay base URL (default `http://127.0.0.1:5000`).
+    pub url: String,
+    /// The channel berserker posts/reads on (default `berserker`).
+    pub channel: String,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -65,6 +80,8 @@ pub struct FileConfig {
     pub skills: SkillsFile,
     #[serde(default)]
     pub agent_bbs: AgentBbsFile,
+    #[serde(default)]
+    pub telegram: TelegramFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +118,16 @@ pub struct AgentBbsFile {
     pub user: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct TelegramFile {
+    /// Relay base URL (default `http://127.0.0.1:5000`).
+    pub url: Option<String>,
+    /// Channel to post/read on (default `berserker`).
+    pub channel: Option<String>,
+    /// Set `false` to disable the Telegram integration (default on).
+    pub enabled: Option<bool>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -118,6 +145,12 @@ pub struct Overrides {
     pub agent_bbs: Option<String>,
     /// `--bbs-user <name>`; the self-ID `user` field for agent-bbs posts.
     pub bbs_user: Option<String>,
+    /// `--tg-channel <name>`; the Telegram relay channel (default `berserker`).
+    pub tg_channel: Option<String>,
+    /// `--tg-url <url>`; the Telegram relay base URL (default `http://127.0.0.1:5000`).
+    pub tg_url: Option<String>,
+    /// `--no-telegram`; disable the Telegram integration entirely.
+    pub no_telegram: bool,
 }
 
 impl Config {
@@ -226,6 +259,31 @@ impl Config {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "berserker".to_string());
 
+        // Telegram relay: active by default (operator decision 2026-10-26). Disabled
+        // only by `--no-telegram` or `[telegram].enabled = false`. URL from CLI >
+        // `$TELEGRAM_RELAY_URL` > file > the relay's default; channel from CLI >
+        // `$BERSERKER_TG_CHANNEL` > file > `berserker`. (Runtime registration is further
+        // gated by a `/health` probe, so default-on stays quiet when the relay is down.)
+        let telegram = if cli.no_telegram || file.telegram.enabled == Some(false) {
+            None
+        } else {
+            let url = cli
+                .tg_url
+                .or_else(|| get_env("TELEGRAM_RELAY_URL"))
+                .or(file.telegram.url)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::tools::telegram::DEFAULT_RELAY_URL.to_string());
+            let channel = cli
+                .tg_channel
+                .or_else(|| get_env("BERSERKER_TG_CHANNEL"))
+                .or(file.telegram.channel)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::tools::telegram::DEFAULT_CHANNEL.to_string());
+            Some(TelegramConfig { url, channel })
+        };
+
         Ok(Config {
             profile,
             base_url,
@@ -240,6 +298,7 @@ impl Config {
             skills_dirs,
             agent_bbs,
             bbs_user,
+            telegram,
         })
     }
 }
@@ -650,5 +709,91 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.agent_bbs.is_none());
+    }
+
+    #[test]
+    fn telegram_defaults_on_with_default_channel_and_url() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        let tg = cfg.telegram.expect("telegram active by default");
+        assert_eq!(tg.channel, "berserker");
+        assert_eq!(tg.url, "http://127.0.0.1:5000");
+    }
+
+    #[test]
+    fn telegram_no_flag_disables() {
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                no_telegram: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cfg.telegram.is_none());
+    }
+
+    #[test]
+    fn telegram_enabled_false_in_file_disables() {
+        let file = FileConfig {
+            telegram: TelegramFile {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, |_| None, Overrides::default()).unwrap();
+        assert!(cfg.telegram.is_none());
+    }
+
+    #[test]
+    fn telegram_channel_and_url_precedence() {
+        let mk_file = || FileConfig {
+            telegram: TelegramFile {
+                url: Some("http://file:1".into()),
+                channel: Some("filechan".into()),
+                enabled: None,
+            },
+            ..Default::default()
+        };
+        // file only
+        let tg = Config::resolve(mk_file(), |_| None, Overrides::default())
+            .unwrap()
+            .telegram
+            .unwrap();
+        assert_eq!(tg.url, "http://file:1");
+        assert_eq!(tg.channel, "filechan");
+        // env beats file
+        let tg = Config::resolve(
+            mk_file(),
+            env_from(&[
+                ("TELEGRAM_RELAY_URL", "http://env:2"),
+                ("BERSERKER_TG_CHANNEL", "envchan"),
+            ]),
+            Overrides::default(),
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert_eq!(tg.url, "http://env:2");
+        assert_eq!(tg.channel, "envchan");
+        // cli beats env + file
+        let tg = Config::resolve(
+            mk_file(),
+            env_from(&[
+                ("TELEGRAM_RELAY_URL", "http://env:2"),
+                ("BERSERKER_TG_CHANNEL", "envchan"),
+            ]),
+            Overrides {
+                tg_channel: Some("clichan".into()),
+                tg_url: Some("http://cli:3".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert_eq!(tg.url, "http://cli:3");
+        assert_eq!(tg.channel, "clichan");
     }
 }

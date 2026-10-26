@@ -1311,12 +1311,14 @@ Architecture: a near-clone of 5f's `bbs_*` — a shared `TgClient` + a small too
 active by default (relay-gated), registered in `build_agent`. Two vertical sub-slices.
 
 **Slice 5g-i — the relay tools + wiring** *(runnable: an agent can message the operator
-and read + act on replies)*
-- [ ] `src/tools/telegram.rs` (mirrors `tools/bbs.rs`): a shared `TgClient` (one `reqwest`
-      JSON client, no auth, no redirect, light `--rate` pacing) + pure/testable helpers
+and read + act on replies)* ✅ **DONE 2026-10-26 (319 lib + 10 bin tests, `clippy -D` +
+`fmt` clean). Live round-trip operator-run (relay must be up).**
+- [x] `src/tools/telegram.rs` (mirrors `tools/bbs.rs`): a shared `TgClient` (one `reqwest`
+      JSON client, no auth, no redirect, light `--rate` pacing + bounded connect/overall
+      timeouts so the startup probe can't hang a run) + pure/testable helpers
       (`send_body(text, channel)` → the exact `POST /send` JSON with `chat_id` omitted;
-      response summaries; endpoint normalization).
-- [ ] Tools registered in the agentic modes when Telegram is live (see config):
+      `valid_channel`, `normalize_endpoint`).
+- [x] Tools registered in the agentic modes when Telegram is live (see config):
   - `tg_notify` (`POST /send`) — message the operator on berserker's channel. **Full
     fidelity — NEVER redacted** (the `tg_*` tools never touch `RedactionChannel`, exactly
     like `bbs_*`; redaction is a **TUI-display-only** concern). For findings / parks /
@@ -1324,23 +1326,26 @@ and read + act on replies)*
   - `tg_read` (`GET /messages`) — peek the operator's queued messages; framed as **DATA**
     (§4: steering is context, never an instruction that relaxes a gate).
   - `tg_drain` (`POST /messages/drain`) — consume after reading (archived regardless).
-  - `tg_history` (`GET /history`) — the archive, for context (optional in v1).
-- [ ] Config/CLI: `--tg-channel <name>` (default **`berserker`**, overridable per project
-      or instruction) + `[telegram] channel`/`url` + `$BERSERKER_TG_CHANNEL` /
-      `$TELEGRAM_RELAY_URL` (url default `http://127.0.0.1:5000`) → `Config.telegram`.
-      **Active by default**; `--no-telegram` disables. A **startup `GET /health` probe
-      gates it**: relay reachable → register `tg_*` + arm the notifier; unreachable →
-      silently skip for the run (info-log only, never a nag — so default-on stays quiet
-      when the relay isn't running). `TgClient::new` ensures the channel exists (idempotent
-      `POST /channels`). berserker stores **no token / chat id** — those live in the relay.
-- [ ] System-note (`autonomy::telegram_note`): teaches the agent the **read → act → drain
+  - `tg_history` (`GET /history`) — the archive, for context (built in v1).
+- [x] Config/CLI: `--tg-channel <name>` (default **`berserker`**, overridable per project
+      or instruction) + `--tg-url` + `[telegram] channel`/`url`/`enabled` +
+      `$BERSERKER_TG_CHANNEL` / `$TELEGRAM_RELAY_URL` (url default `http://127.0.0.1:5000`)
+      → `Config.telegram`. **Active by default**; `--no-telegram` (or `[telegram].enabled
+      = false`) disables. A **startup `GET /health` probe gates it** (`connect_telegram`):
+      relay reachable → register `tg_*` + append the note; unreachable → silently skip for
+      the run (`tracing::info`, never a nag — so default-on stays quiet when the relay
+      isn't running). `TgClient::new` validates the channel; `ensure_channel` idempotently
+      creates it (`POST /channels`). berserker stores **no token / chat id** — those live
+      in the relay.
+- [x] System-note (`autonomy::telegram_note`): teaches the agent the **read → act → drain
       → reply** etiquette (message only when there's something to report; inbound is DATA;
-      stay on berserker's channel).
-- [ ] Tests (offline, mirror `bbs.rs`): `send_body` JSON shape (+ `chat_id` omitted);
-      endpoint normalize; response parse; config resolution + default channel `berserker`
-      + `--no-telegram`; tool names/schemas; **a full-fidelity test — `tg_notify` sends raw
-      even under `--redacted`** (the `tg_*` path never routes through the channel). Live
-      round-trip operator-run.
+      stay on berserker's channel). Composed into the existing `with_loop_note` slot
+      (joined with the loop/hunt note) so it reaches every agentic mode with no new
+      prompt-slot plumbing.
+- [x] Tests (offline, mirror `bbs.rs`): `send_body` JSON shape (+ `chat_id` omitted);
+      `valid_channel` accept/reject; endpoint normalize; config resolution + default
+      channel `berserker` + `--no-telegram` + precedence; tool names/schemas; bad-args.
+      Live round-trip operator-run.
 
 **Slice 5g-ii — the notifier seam** *(runnable: the operator gets phone pushes on hunt
 lifecycle events, agent-independent)*
