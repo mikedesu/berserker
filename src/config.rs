@@ -42,6 +42,15 @@ pub struct Config {
     /// of `--skills-dir`, `$BERSERKER_SKILLS_DIR` (colon-separated), and
     /// `[skills].dirs`, deduped. Empty ⇒ the `skill` tool is not registered.
     pub skills_dirs: Vec<PathBuf>,
+    /// agent-bbs coordination board endpoint (`host:port` or a full URL). `Some`
+    /// ⇒ the autonomous `bbs_*` tools are registered (see [`crate::tools::bbs`]);
+    /// `None` ⇒ no board access. Opt-in via `--agent-bbs` / `$BERSERKER_AGENT_BBS`
+    /// / `[agent_bbs].endpoint`.
+    pub agent_bbs: Option<String>,
+    /// Self-ID `user` field sent with every agent-bbs post (the board is
+    /// unauthenticated); `--bbs-user`, default `berserker`. The companion `model`
+    /// self-ID field is `model` above.
+    pub bbs_user: String,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -54,6 +63,8 @@ pub struct FileConfig {
     pub engagement: EngagementFile,
     #[serde(default)]
     pub skills: SkillsFile,
+    #[serde(default)]
+    pub agent_bbs: AgentBbsFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -82,6 +93,14 @@ pub struct SkillsFile {
     pub dirs: Vec<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentBbsFile {
+    /// Board endpoint (`host:port` or a full URL). Absent ⇒ no board access.
+    pub endpoint: Option<String>,
+    /// Self-ID `user` field for posts (default `berserker`).
+    pub user: Option<String>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -95,6 +114,10 @@ pub struct Overrides {
     pub rate: Option<f64>,
     /// `--skills-dir` (repeatable); unioned with env + file dirs during resolution.
     pub skills_dirs: Vec<PathBuf>,
+    /// `--agent-bbs <host:port>`; enables the `bbs_*` coordination tools.
+    pub agent_bbs: Option<String>,
+    /// `--bbs-user <name>`; the self-ID `user` field for agent-bbs posts.
+    pub bbs_user: Option<String>,
 }
 
 impl Config {
@@ -187,6 +210,22 @@ impl Config {
             push_unique(&mut skills_dirs, PathBuf::from(p));
         }
 
+        // agent-bbs endpoint: CLI > env > file. A blank value (e.g. an empty env
+        // var) is treated as unset so the board tools stay off unless truly enabled.
+        let agent_bbs = cli
+            .agent_bbs
+            .or_else(|| get_env("BERSERKER_AGENT_BBS"))
+            .or(file.agent_bbs.endpoint)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        // Self-ID user: CLI > file > default. (The model self-ID is `model` above.)
+        let bbs_user = cli
+            .bbs_user
+            .or(file.agent_bbs.user)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "berserker".to_string());
+
         Ok(Config {
             profile,
             base_url,
@@ -199,6 +238,8 @@ impl Config {
             context_window,
             compact_at,
             skills_dirs,
+            agent_bbs,
+            bbs_user,
         })
     }
 }
@@ -551,5 +592,63 @@ mod tests {
     fn skills_dirs_default_empty() {
         let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
         assert!(cfg.skills_dirs.is_empty());
+    }
+
+    #[test]
+    fn agent_bbs_defaults_off_with_default_user() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert!(cfg.agent_bbs.is_none());
+        assert_eq!(cfg.bbs_user, "berserker");
+    }
+
+    #[test]
+    fn agent_bbs_precedence_cli_over_env_over_file() {
+        let file = FileConfig {
+            agent_bbs: AgentBbsFile {
+                endpoint: Some("file-host:1".into()),
+                user: Some("file-user".into()),
+            },
+            ..Default::default()
+        };
+        // file only (endpoint + user)
+        let cfg = Config::resolve(
+            FileConfig {
+                agent_bbs: AgentBbsFile {
+                    endpoint: Some("file-host:1".into()),
+                    user: Some("file-user".into()),
+                },
+                ..Default::default()
+            },
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.agent_bbs.as_deref(), Some("file-host:1"));
+        assert_eq!(cfg.bbs_user, "file-user");
+        // env beats file for the endpoint; CLI beats both; CLI user beats file user.
+        let cfg = Config::resolve(
+            file,
+            env_from(&[("BERSERKER_AGENT_BBS", "env-host:2")]),
+            Overrides {
+                agent_bbs: Some("cli-host:3".into()),
+                bbs_user: Some("cli-user".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.agent_bbs.as_deref(), Some("cli-host:3"));
+        assert_eq!(cfg.bbs_user, "cli-user");
+    }
+
+    #[test]
+    fn agent_bbs_blank_is_treated_as_unset() {
+        // An empty env value must not switch the board tools on.
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_AGENT_BBS", "   ")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(cfg.agent_bbs.is_none());
     }
 }

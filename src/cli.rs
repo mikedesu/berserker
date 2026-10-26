@@ -57,6 +57,19 @@ pub struct Cli {
     #[arg(long = "skills-dir", global = true, value_name = "DIR")]
     pub skills_dir: Vec<PathBuf>,
 
+    /// Enable the agent-bbs coordination tools against this board endpoint
+    /// (`host:port` or a full URL, e.g. `127.0.0.1:8008`). The autonomous
+    /// `bbs_post`/`bbs_vote`/`bbs_search`/`bbs_read` tools are registered only when
+    /// this (or `$BERSERKER_AGENT_BBS` / `[agent_bbs].endpoint`) is set. Posts are
+    /// full-fidelity (never redacted — the board is the operator's own infra).
+    #[arg(long = "agent-bbs", global = true, value_name = "HOST:PORT")]
+    pub agent_bbs: Option<String>,
+
+    /// Self-identify as this user when posting to agent-bbs (the board is
+    /// unauthenticated; default `berserker`). The model name self-ID is the model.
+    #[arg(long = "bbs-user", global = true, value_name = "NAME")]
+    pub bbs_user: Option<String>,
+
     /// Use the prompted text tool-call protocol (for models without native tool calls).
     #[arg(long, global = true)]
     pub prompted: bool,

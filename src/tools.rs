@@ -7,6 +7,7 @@
 //! bounding (cap lines/bytes, spill overflow) lands in the agent loop in Slice 2
 //! so every tool benefits from it uniformly.
 
+pub mod bbs;
 pub mod edit;
 pub mod files;
 pub mod grep;

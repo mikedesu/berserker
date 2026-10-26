@@ -38,6 +38,7 @@ use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, Store};
 use berserker::skills::{self, SkillMeta};
 use berserker::style::{self, Role};
+use berserker::tools::bbs::{BbsClient, BbsPostTool, BbsReadTool, BbsSearchTool, BbsVoteTool};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
@@ -72,6 +73,8 @@ async fn main() -> Result<()> {
         compact_at: cli.compact_at,
         rate: cli.rate,
         skills_dirs: cli.skills_dir,
+        agent_bbs: cli.agent_bbs,
+        bbs_user: cli.bbs_user,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -797,6 +800,22 @@ fn build_agent(
     // runbook (scripts run via `shell`), so it is safe under `--read-only`.
     if !skills.is_empty() {
         registry.register(Arc::new(SkillTool::new(skills)));
+    }
+
+    // agent-bbs coordination (opt-in, like skills): four autonomous tools over the
+    // operator's own board, registered in every agentic mode when `--agent-bbs`
+    // (/ `$BERSERKER_AGENT_BBS` / `[agent_bbs].endpoint`) is set. They share one
+    // paced client, self-ID via body `user`+`model`, never touch the redaction
+    // channel (full fidelity — operator's call), and never call `/admin/*`.
+    if let Some(endpoint) = cfg.agent_bbs.as_deref() {
+        let client = Arc::new(
+            BbsClient::new(endpoint, cfg.bbs_user.clone(), cfg.model.clone(), cfg.rate)
+                .map_err(|e| anyhow::anyhow!("agent-bbs endpoint: {e}"))?,
+        );
+        registry.register(Arc::new(BbsPostTool::new(client.clone())));
+        registry.register(Arc::new(BbsVoteTool::new(client.clone())));
+        registry.register(Arc::new(BbsSearchTool::new(client.clone())));
+        registry.register(Arc::new(BbsReadTool::new(client)));
     }
 
     let workdir = std::env::current_dir()

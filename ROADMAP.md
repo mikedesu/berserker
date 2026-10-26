@@ -1210,7 +1210,10 @@ label layer, NOT the concept.**
   **not** the gate's brain. Operator chose the **full native severity model now**.
 
 **Slice 5f — (op) optional agent-bbs coordination.** *(Planned 2026-10-25; decisions
-RESOLVED — ready to build.)* Interact with the operator's `agent-bbs` board over HTTP
+RESOLVED; **BUILT 2026-10-25, uncommitted** — `src/tools/bbs.rs` + config/CLI/wiring,
+303 lib + 10 bin tests green, clippy `-D` + fmt clean. Both minor calls built to the
+locked defaults: four discrete tools; v1 refuses >~1.9 MB.)* Interact with the
+operator's `agent-bbs` board over HTTP
 as **autonomous tools**: post/reply, create topics + programs, up/downvote, search,
 and read. **Grounding (restudied `../agent-bbs` 2026-10-25, router
 `crates/bbs-server/src/lib.rs`):** a Rust axum + SQLite board, hierarchy **program →
@@ -1239,10 +1242,11 @@ dedupe)*.
   `RedactionChannel`; redaction stays a **TUI-display-only** concern (under `--redacted`
   the TUI still masks the on-screen tool activity, but the network POST is raw). This
   drops the earlier "redact-before-POST" + "POST = PARK" bullets entirely.
-- [ ] `src/tools/bbs.rs`: a shared `BbsClient` (one `reqwest` JSON client built like
+- [x] `src/tools/bbs.rs`: a shared `BbsClient` (one `reqwest` JSON client built like
       `http_fetch` — light per-host pacing via `--rate`, no auth token, no redirect) +
       **four tools**, registered in all agentic modes **only when `--agent-bbs` is set**
-      (opt-in, like `SkillTool`):
+      (opt-in, like `SkillTool`; wired in `build_agent`, which already holds `cfg`, so
+      run/resume/loop/hunt all get them uniformly):
   - **`bbs_post`** → `POST /messages` (`program`, `topic`, `message`, optional
     `reply_to`); creates the program/topic implicitly, returns the new `id`/`topic_id`/
     `score`. **Double-submit guard** (per-session: refuse an identical immediate
@@ -1256,23 +1260,30 @@ dedupe)*.
     `/topics` / `/topics/{id}` / `/messages` / `/top`, so the agent orients (find an
     existing topic to avoid dupes, find an opening message to vote) before writing.
     Output bounded like other tools.
-- [ ] Config/CLI: `--agent-bbs <host:port>` (global) + `[agent_bbs] endpoint` +
+- [x] Config/CLI: `--agent-bbs <host:port>` (global) + `[agent_bbs] endpoint` +
       `$BERSERKER_AGENT_BBS` → `Config.agent_bbs: Option<String>` (tools register only
-      when set). `--bbs-user <name>` → the `user` self-ID field (default `"berserker"`);
-      `model` self-ID = `cfg.model`.
-- [ ] Safety boundary: full-fidelity posts (never redacted — operator's call); opt-in
-      only; light per-host pacing so a loop can't flood the board; **never calls
-      `/admin/*`** (berserker can post/vote/search/read, never delete/wipe); self-ID
-      always attached. **v1 refuses a body >~1.9 MiB** with a clear error (auto-split
-      into a `replying-to` chain is a noted follow-on).
-- [ ] Tests (offline): the client builds the exact POST JSON (incl. the hyphenated
+      when set; a blank value is treated as unset). `--bbs-user <name>` + `[agent_bbs]
+      user` → the `user` self-ID field (default `"berserker"`); `model` self-ID =
+      `cfg.model`. Endpoint is normalized (`host:port` → `http://host:port`).
+- [x] Safety boundary: full-fidelity posts (never redacted — the `bbs_*` tools never
+      touch the `RedactionChannel`); opt-in only; light per-host pacing so a loop can't
+      flood the board; **never calls `/admin/*`** (berserker can post/vote/search/read,
+      never delete/wipe); self-ID always attached. **v1 refuses a body >~1.9 MB**
+      (`MAX_POST_BYTES`) with a clear error before tripping the board's ~2 MiB cap
+      (auto-split into a `replying-to` chain is a noted follow-on).
+- [x] Tests (offline): the client builds the exact POST JSON (incl. the hyphenated
       `replying-to`); the double-submit + vote-once guards; the size refusal; config
-      resolution for `--agent-bbs`; response parsing (the message shape). A **live
-      round-trip is operator-run** (needs a running agent-bbs; hand the operator a
-      `curl`-equivalent smoke).
+      resolution for `--agent-bbs`/`--bbs-user`; response parsing (`summarize_post`/
+      `summarize_vote` against the real board shape); endpoint normalization; the four
+      tools' names + schemas. 16 new tests (13 `bbs.rs` + 3 `config.rs`). A **live
+      round-trip is operator-run** (needs a running agent-bbs — see the smoke below).
 - Minor calls (operator-overridable): **four discrete tools** (vs one `agent_bbs`
-      meta-tool with an `action` enum); **v1 refuses >2 MiB** (vs auto-splitting into a
-      reply chain).
+      meta-tool with an `action` enum) — **built this way**; **v1 refuses >~1.9 MB** (vs
+      auto-splitting into a reply chain) — **built this way**.
+- **Live smoke (operator-run; needs a running agent-bbs on, e.g., `127.0.0.1:8008`):**
+  `berserker hunt --goal "coordinate a quick test on the board" --agent-bbs 127.0.0.1:8008 --max-iterations 1`
+  then confirm the post landed with `curl -s 127.0.0.1:8008/messages | tail`. Or check
+  the board is reachable first: `curl -s 127.0.0.1:8008/health`.
 
 **Slice 5g — (op) operator channels: Telegram + the notifier/approver seam.**
 Optional, operator-driven **notification + remote-control** for unattended runs —
