@@ -47,7 +47,9 @@ use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::skill::SkillTool;
-use berserker::tools::telegram::{TgClient, TgDrainTool, TgHistoryTool, TgNotifyTool, TgReadTool};
+use berserker::tools::telegram::{
+    Notifier, NotifyEvent, TgClient, TgDrainTool, TgHistoryTool, TgNotifyTool, TgReadTool,
+};
 use berserker::tools::{ToolCtx, ToolRegistry};
 use berserker::triage::{self, Verdict};
 use uuid::Uuid;
@@ -624,6 +626,9 @@ async fn run_agent(
                 log,
                 auto: None,
                 skills: discovered,
+                // Interactive run/resume has no autonomy lifecycle, so no code-driven
+                // pushes — but the `tg_*` tools (if telegram is live) still work.
+                notifier: Notifier::new(None, "run"),
             },
         )
         .await?;
@@ -1063,6 +1068,7 @@ async fn run_loop(
     let use_tui = tui && std::io::stdout().is_terminal();
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
+    let notifier = Notifier::new(telegram.clone(), "loop");
     let agent = build_agent(
         provider,
         cfg,
@@ -1081,6 +1087,9 @@ async fn run_loop(
         },
     )?
     .with_recorder(recorder.clone());
+    notifier
+        .send(NotifyEvent::Start { what: task.clone() })
+        .await;
 
     if use_tui {
         let summary = berserker::tui::run(
@@ -1098,6 +1107,7 @@ async fn run_loop(
                     hunt: false,
                 }),
                 skills: discovered,
+                notifier: notifier.clone(),
             },
         )
         .await?;
@@ -1106,7 +1116,9 @@ async fn run_loop(
             &id,
             summary.terminal.as_ref(),
             summary.loop_iterations as usize,
-        );
+            &notifier,
+        )
+        .await;
         report_usage(cfg, Some(summary.usage));
         return Ok(());
     }
@@ -1193,7 +1205,14 @@ async fn run_loop(
         }
     };
 
-    finalize_loop(&store, &id, Some(&terminal), tracker.iterations() as usize);
+    finalize_loop(
+        &store,
+        &id,
+        Some(&terminal),
+        tracker.iterations() as usize,
+        &notifier,
+    )
+    .await;
     report_usage(cfg, Some(total));
     Ok(())
 }
@@ -1202,7 +1221,13 @@ async fn run_loop(
 /// (resumable) — 5a's loop never declares the goal `Done` (that is 5b's stop
 /// engine), so a budget/operator stop can always be resumed. Shared by the TUI and
 /// plain paths.
-fn finalize_loop(store: &Store, id: &str, terminal: Option<&Terminal>, iterations: usize) {
+async fn finalize_loop(
+    store: &Store,
+    id: &str,
+    terminal: Option<&Terminal>,
+    iterations: usize,
+    notifier: &Notifier,
+) {
     if let Err(e) = store.set_status(id, SessionStatus::Running) {
         tracing::warn!(error = %e, "failed to finalize loop session status");
     }
@@ -1212,6 +1237,12 @@ fn finalize_loop(store: &Store, id: &str, terminal: Option<&Terminal>, iteration
         Some(Terminal::Done) => "done".to_string(),
         None => "stopped".to_string(),
     };
+    notifier
+        .send(NotifyEvent::Ended {
+            reason: reason.clone(),
+            findings: 0,
+        })
+        .await;
     eprintln!(
         "{}",
         style::line(
@@ -1409,6 +1440,7 @@ async fn run_hunt(
     let use_tui = tui && std::io::stdout().is_terminal();
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
+    let notifier = Notifier::new(telegram.clone(), "hunt");
     let agent = build_agent(
         provider,
         cfg,
@@ -1427,6 +1459,9 @@ async fn run_hunt(
         },
     )?
     .with_recorder(recorder.clone());
+    notifier
+        .send(NotifyEvent::Start { what: goal.clone() })
+        .await;
 
     if use_tui {
         // The TUI hunt-view: the auto-driver runs the same assessment → stop-engine →
@@ -1447,6 +1482,7 @@ async fn run_hunt(
                     hunt: true,
                 }),
                 skills: discovered,
+                notifier: notifier.clone(),
             },
         )
         .await?;
@@ -1456,7 +1492,9 @@ async fn run_hunt(
             summary.terminal.as_ref(),
             summary.loop_iterations as usize,
             summary.findings,
-        );
+            &notifier,
+        )
+        .await;
         report_usage(cfg, Some(summary.usage));
         return Ok(());
     }
@@ -1467,6 +1505,7 @@ async fn run_hunt(
     let mut engine = autonomy::StopEngine::new();
     let mut total = Usage::default();
     let mut next_instruction: Option<String> = None;
+    let mut prev_banked: u64 = 0;
 
     let terminal = 'outer: loop {
         // Budget backstop. Before stopping, force ONE settlement write-up iteration
@@ -1594,6 +1633,22 @@ async fn run_hunt(
             l.log_note(&verdict_line);
         }
 
+        // Notify the operator when the engine banks new evidence-backed finding(s).
+        let banked = engine.findings_banked();
+        if banked > prev_banked {
+            let titles = parsed
+                .as_ref()
+                .map(|a| a.evidenced_titles())
+                .unwrap_or_default();
+            notifier
+                .send(NotifyEvent::Finding {
+                    total: banked,
+                    titles,
+                })
+                .await;
+            prev_banked = banked;
+        }
+
         match verdict {
             autonomy::Verdict::Complete => break 'outer Terminal::Done,
             autonomy::Verdict::Blocked(r) => break 'outer Terminal::Blocked(r),
@@ -1632,7 +1687,9 @@ async fn run_hunt(
         Some(&terminal),
         tracker.iterations() as usize,
         engine.findings_banked(),
-    );
+        &notifier,
+    )
+    .await;
     report_usage(cfg, Some(total));
     Ok(())
 }
@@ -1721,12 +1778,13 @@ fn describe_verdict(verdict: &autonomy::Verdict) -> String {
 /// evidence-backed) is marked `Done`; an `Exhausted`/`Blocked` hunt (or a `None`
 /// terminal, e.g. the TUI quit before the engine decided) stays `Running`
 /// (resumable), as a loop does. Shared by the plain and TUI paths.
-fn finalize_hunt(
+async fn finalize_hunt(
     store: &Store,
     id: &str,
     terminal: Option<&Terminal>,
     iterations: usize,
     findings: u64,
+    notifier: &Notifier,
 ) {
     let status = match terminal {
         Some(Terminal::Done) => SessionStatus::Done,
@@ -1741,6 +1799,12 @@ fn finalize_hunt(
         Some(Terminal::Blocked(r)) => r.clone(),
         None => "stopped".to_string(),
     };
+    notifier
+        .send(NotifyEvent::Ended {
+            reason: reason.clone(),
+            findings,
+        })
+        .await;
     eprintln!(
         "{}",
         style::line(

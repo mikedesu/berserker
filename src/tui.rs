@@ -1231,6 +1231,10 @@ pub struct TuiConfig {
     /// Discovered skills, for the slash-command palette (one `/<skill-name>` each).
     /// Empty ⇒ only the built-in commands; the palette still works.
     pub skills: Vec<SkillMeta>,
+    /// Operator-notification sink (Slice 5g-ii): fires on findings banked (hunt mode)
+    /// from inside the driver; the terminal push is done by the caller's `finalize_*`.
+    /// Inactive (Telegram off / relay down) ⇒ every send is a no-op.
+    pub notifier: crate::tools::telegram::Notifier,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -1306,6 +1310,7 @@ pub async fn run<P: Provider>(
         log,
         auto,
         skills,
+        notifier,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -1327,6 +1332,9 @@ pub async fn run<P: Provider>(
     // budget trips so the NEXT turn is the forced write-up, after which we stop).
     let mut engine = StopEngine::new();
     let mut hunt_settle_hit: Option<BudgetHit> = None;
+    // Cumulative banked-findings count last pushed to the operator (5g-ii), so the
+    // notifier fires once per newly-banked finding, not on every assessment.
+    let mut prev_banked: u64 = 0;
     // Whether the loop is still auto-advancing. Starts on in loop mode; when the
     // loop ends (budget / Ctrl-C / failure) we flip it off and fall into interactive
     // mode — keeping the TUI up so the operator can keep typing — rather than exiting.
@@ -1473,6 +1481,24 @@ pub async fn run<P: Provider>(
                                             Role::Dim,
                                             format!("hunt: {}", describe_verdict_tui(&verdict)),
                                         );
+                                        // Push a notification when the engine banks new
+                                        // evidence-backed finding(s) this iteration (5g-ii).
+                                        let banked = engine.findings_banked();
+                                        if banked > prev_banked {
+                                            let titles = parsed
+                                                .as_ref()
+                                                .map(|a| a.evidenced_titles())
+                                                .unwrap_or_default();
+                                            notifier
+                                                .send(
+                                                    crate::tools::telegram::NotifyEvent::Finding {
+                                                        total: banked,
+                                                        titles,
+                                                    },
+                                                )
+                                                .await;
+                                            prev_banked = banked;
+                                        }
                                         match verdict {
                                             Verdict::Complete => {
                                                 summary.terminal = Some(LoopTerminal::Done)

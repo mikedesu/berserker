@@ -434,6 +434,17 @@ impl Assessment {
             .filter(|f| !f.evidence.trim().is_empty())
             .count() as u64
     }
+
+    /// Titles of the evidenced findings, joined with `; ` — for a notifier push.
+    pub fn evidenced_titles(&self) -> String {
+        self.findings
+            .iter()
+            .filter(|f| !f.evidence.trim().is_empty())
+            .map(|f| f.title.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
 }
 
 /// Parse a self-assessment out of the model's reply, tolerant of fences / prose
@@ -1026,5 +1037,30 @@ mod tests {
         assert!(note.contains("tg_read"));
         assert!(note.contains("tg_drain"));
         assert!(note.to_lowercase().contains("data"));
+    }
+
+    #[test]
+    fn evidenced_titles_joins_only_evidenced() {
+        let a = Assessment {
+            status: AssessStatus::InProgress,
+            progress: String::new(),
+            next_focus: String::new(),
+            findings: vec![
+                AssessFinding {
+                    title: "SQLi".into(),
+                    evidence: "dumped a row".into(),
+                },
+                AssessFinding {
+                    title: "maybe".into(),
+                    evidence: "  ".into(),
+                },
+                AssessFinding {
+                    title: "IDOR".into(),
+                    evidence: "read another user".into(),
+                },
+            ],
+        };
+        assert_eq!(a.evidenced_findings(), 2);
+        assert_eq!(a.evidenced_titles(), "SQLi; IDOR");
     }
 }

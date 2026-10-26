@@ -1348,18 +1348,26 @@ and read + act on replies)* ✅ **DONE 2026-10-26 (319 lib + 10 bin tests, `clip
       Live round-trip operator-run.
 
 **Slice 5g-ii — the notifier seam** *(runnable: the operator gets phone pushes on hunt
-lifecycle events, agent-independent)*
-- [ ] A code-owned `Notifier` the orchestrator calls on **start · finding banked · item
-      parked · budget hit · blocked · done**, fanning to the channel via `TgClient` (like
-      `TeeSink`/`LogSink` fan the log) — deterministic push, independent of agent
-      discretion. **Auto-on** whenever Telegram is live (default channel `berserker`); no
-      separate opt-in.
-- [ ] **Full fidelity (never redacted)**; **best-effort, never breaks a hunt** — a failed
-      push warns once then goes quiet; respects `--rate`.
-- [ ] Wired into `run_hunt`/`run_loop` + their TUI drivers, beside the existing
-      `[finding]`/`[hunt]` surfacing; a no-op when Telegram isn't live.
-- [ ] Tests: the notifier fans each lifecycle event to the channel; a relay-down push
-      degrades (warn-once, hunt continues); events are sent full-fidelity.
+lifecycle events, agent-independent)* ✅ **DONE 2026-10-26 (323 lib + 10 bin tests,
+`clippy -D` + `fmt` clean). Live round-trip operator-run.**
+- [x] A code-owned `Notifier` (`tools/telegram.rs`) the orchestrator calls on **start ·
+      finding banked · ended (done / budget / blocked)**, fanning to the channel via
+      `TgClient` — deterministic push, independent of agent discretion. Cheap-clone
+      (shares the `Arc` client + a one-shot "warned" flag); inactive (Telegram off / relay
+      down) ⇒ every send is a no-op. **Auto-on** whenever Telegram is live. `NotifyEvent`
+      + a pure `format_event(mode, ev)`. *(Auto-push on **item parked** is deferred — it
+      needs per-iteration parked-table polling the orchestrator doesn't yet do; the agent
+      can still `tg_notify` a park via 5g-i. Follow-on.)*
+- [x] **Full fidelity (never redacted)**; **best-effort, never breaks a hunt** — a failed
+      push warns once (`eprintln`) then goes quiet; respects `--rate`.
+- [x] Wired into both paths: **Start** before the driver + **Ended** inside the shared
+      `finalize_hunt`/`finalize_loop` (covers TUI *and* plain); **Finding** on the banked
+      delta in the plain hunt loop *and* the TUI hunt driver (via `TuiConfig.notifier`).
+      Interactive `run`/`resume` passes an inactive notifier (no lifecycle). No-op when
+      Telegram isn't live.
+- [x] Tests: `format_event` per variant; inactive notifier is a no-op; `is_active`;
+      `Assessment::evidenced_titles`. (Fan-to-channel + relay-down-degrade are exercised by
+      the operator-run live round-trip, as with 5f / 5g-i.)
 
 **Decisions (RESOLVED 2026-10-26 via the operator):**
 1. **Telegram is NEVER redacted** — the `tg_*` tools + the notifier send **full fidelity**

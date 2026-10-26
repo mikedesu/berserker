@@ -21,6 +21,7 @@
 //! still masked under `--redacted`; the network payload is raw.)
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -277,6 +278,20 @@ impl TgClient {
         Ok((status, text))
     }
 
+    /// Send `text` to the operator on this channel, returning `Ok` on a 2xx. Shared by
+    /// the `tg_notify` tool and the agent-independent [`Notifier`].
+    pub async fn notify(&self, text: &str) -> Result<(), ToolError> {
+        let (status, body) = self.send(text).await?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(ToolError::Exec(format!(
+                "telegram relay POST /send → HTTP {status}: {}",
+                clip(&body, 200)
+            )))
+        }
+    }
+
     /// `POST /messages/drain?channel=` — consume this agent's queued inbound messages
     /// (they stay in the archive). Returns the drained body on success.
     async fn drain(&self) -> Result<String, ToolError> {
@@ -354,18 +369,11 @@ impl Tool for TgNotifyTool {
                 "`text` must be a non-empty message".into(),
             ));
         }
-        let (status, body) = self.client.send(text).await?;
-        if (200..300).contains(&status) {
-            Ok(format!(
-                "Sent to the operator on channel '{}'.",
-                self.client.channel()
-            ))
-        } else {
-            Err(ToolError::Exec(format!(
-                "telegram relay POST /send → HTTP {status}: {}",
-                clip(&body, 300)
-            )))
-        }
+        self.client.notify(text).await?;
+        Ok(format!(
+            "Sent to the operator on channel '{}'.",
+            self.client.channel()
+        ))
     }
 }
 
@@ -508,6 +516,82 @@ impl Tool for TgHistoryTool {
     }
 }
 
+// --- Notifier (5g-ii) -------------------------------------------------------
+
+/// A hunt/loop lifecycle event worth pushing to the operator over Telegram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyEvent {
+    /// A run began. `what` is a short description (the hunt goal / the loop task).
+    Start { what: String },
+    /// Evidence-backed finding(s) banked. `total` is the cumulative count; `titles`
+    /// are the evidenced finding titles (may be empty).
+    Finding { total: u64, titles: String },
+    /// The run ended. `reason` is the human stop reason; `findings` the banked count.
+    Ended { reason: String, findings: u64 },
+}
+
+/// Format a lifecycle event into the one-line message body sent to the operator.
+/// `mode` is `"hunt"` or `"loop"`. Pure/testable (the relay bolds the channel, so no
+/// prefix is added here).
+pub fn format_event(mode: &str, ev: &NotifyEvent) -> String {
+    match ev {
+        NotifyEvent::Start { what } => format!("▶ {mode} started — {}", clip(what, 200)),
+        NotifyEvent::Finding { total, titles } if titles.trim().is_empty() => {
+            format!("🔭 finding banked ({total} total)")
+        }
+        NotifyEvent::Finding { total, titles } => {
+            format!("🔭 finding banked ({total} total): {}", clip(titles, 240))
+        }
+        NotifyEvent::Ended { reason, findings } => {
+            format!("■ {mode} ended — {reason} ({findings} finding(s) banked)")
+        }
+    }
+}
+
+/// Pushes hunt/loop lifecycle events to the operator over the relay — the code-owned,
+/// **agent-independent** half of the operator channel (Slice 5g-ii). Cheap to clone
+/// (shares the `Arc` client + a one-shot "already warned" flag). A `None` client
+/// (Telegram off / relay unreachable) makes every send a **no-op**. **Best-effort**: a
+/// failed push warns once, then stays silent — it never breaks a hunt. Full fidelity
+/// (never redacted), like the `tg_*` tools.
+#[derive(Clone)]
+pub struct Notifier {
+    client: Option<std::sync::Arc<TgClient>>,
+    mode: &'static str,
+    failed: std::sync::Arc<AtomicBool>,
+}
+
+impl Notifier {
+    /// `mode` is `"hunt"` or `"loop"`; `client` is `None` when Telegram is off.
+    pub fn new(client: Option<std::sync::Arc<TgClient>>, mode: &'static str) -> Self {
+        Notifier {
+            client,
+            mode,
+            failed: std::sync::Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether this notifier will actually send (Telegram live this run).
+    pub fn is_active(&self) -> bool {
+        self.client.is_some()
+    }
+
+    /// Push one lifecycle event. A no-op when inactive; best-effort when active (a
+    /// failure warns once, then goes quiet — never propagated, so a hunt is never
+    /// broken by a down relay mid-run).
+    pub async fn send(&self, ev: NotifyEvent) {
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let msg = format_event(self.mode, &ev);
+        if let Err(e) = client.notify(&msg).await
+            && !self.failed.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("[telegram] notification failed (further failures silenced): {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,5 +699,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::BadArgs(_)));
+    }
+
+    #[test]
+    fn format_event_covers_each_variant() {
+        let start = format_event(
+            "hunt",
+            &NotifyEvent::Start {
+                what: "find an IDOR".into(),
+            },
+        );
+        assert!(start.contains("hunt started"), "{start}");
+        assert!(start.contains("find an IDOR"), "{start}");
+        let f = format_event(
+            "hunt",
+            &NotifyEvent::Finding {
+                total: 2,
+                titles: "SQLi in /api/x".into(),
+            },
+        );
+        assert!(f.contains("finding banked (2 total)"), "{f}");
+        assert!(f.contains("SQLi in /api/x"), "{f}");
+        // no titles → still a sensible message
+        let f0 = format_event(
+            "hunt",
+            &NotifyEvent::Finding {
+                total: 1,
+                titles: "  ".into(),
+            },
+        );
+        assert!(f0.contains("finding banked (1 total)"), "{f0}");
+        let e = format_event(
+            "loop",
+            &NotifyEvent::Ended {
+                reason: "max iterations reached".into(),
+                findings: 0,
+            },
+        );
+        assert!(e.contains("loop ended"), "{e}");
+        assert!(e.contains("max iterations reached"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn inactive_notifier_is_a_noop() {
+        let n = Notifier::new(None, "hunt");
+        assert!(!n.is_active());
+        // Must not panic / must not touch any client.
+        n.send(NotifyEvent::Start { what: "x".into() }).await;
+    }
+
+    #[test]
+    fn active_notifier_reports_active() {
+        let n = Notifier::new(Some(client()), "hunt");
+        assert!(n.is_active());
     }
 }
