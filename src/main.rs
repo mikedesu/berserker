@@ -35,6 +35,7 @@ use berserker::provider::{
     FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
+use berserker::sandbox::{self, WriteSandbox};
 use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, Store};
 use berserker::skills::{self, SkillMeta};
 use berserker::style::{self, Role};
@@ -42,7 +43,7 @@ use berserker::tools::bbs::{BbsClient, BbsPostTool, BbsReadTool, BbsSearchTool, 
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
-use berserker::tools::http::HttpFetchTool;
+use berserker::tools::http::{HttpFetchTool, RateDial, SetRateTool};
 use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
@@ -77,6 +78,8 @@ async fn main() -> Result<()> {
         compact_at: cli.compact_at,
         rate: cli.rate,
         skills_dirs: cli.skills_dir,
+        allow_write: cli.allow_write,
+        slayer: cli.slayer,
         agent_bbs: cli.agent_bbs,
         bbs_user: cli.bbs_user,
         tg_channel: cli.tg_channel,
@@ -137,7 +140,7 @@ async fn main() -> Result<()> {
                 RunOpts {
                     display,
                     prompted: cli.prompted,
-                    remember: cli.remember,
+                    remember: !cli.no_remember,
                     read_only: cli.read_only,
                     channel: channel.clone(),
                     tui: !cli.no_tui,
@@ -168,7 +171,7 @@ async fn main() -> Result<()> {
                     interval,
                     display,
                     prompted: cli.prompted,
-                    remember: cli.remember,
+                    remember: !cli.no_remember,
                     read_only: cli.read_only,
                     channel: channel.clone(),
                     log_path: cli.log.clone(),
@@ -198,7 +201,7 @@ async fn main() -> Result<()> {
                     interval,
                     display,
                     prompted: cli.prompted,
-                    remember: cli.remember,
+                    remember: !cli.no_remember,
                     read_only: cli.read_only,
                     channel: channel.clone(),
                     log_path: cli.log.clone(),
@@ -242,7 +245,7 @@ async fn main() -> Result<()> {
                 RunOpts {
                     display,
                     prompted: cli.prompted,
-                    remember: cli.remember,
+                    remember: !cli.no_remember,
                     read_only: cli.read_only,
                     channel: channel.clone(),
                     tui: !cli.no_tui,
@@ -254,6 +257,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Sessions => print_sessions(&open_store()?)?,
+        Commands::Sandbox => print_sandbox(&cfg)?,
         Commands::Parked => print_parked(&open_store()?)?,
         Commands::Findings { session } => {
             print_findings(&open_store()?, session.as_deref(), &channel)?
@@ -865,8 +869,32 @@ fn build_agent(
         skills,
         telegram,
     } = build;
+    // Resolve the workspace + writable area up front: the shell sandbox (below) and
+    // the engagement policy share them. `workdir` is the canonicalized cwd.
+    let workdir = std::env::current_dir()
+        .context("resolving the working directory")?
+        .canonicalize()
+        .context("canonicalizing the working directory")?;
+    let allow_roots = sandbox::resolve_allow_roots(&workdir, &cfg.allow_write);
+    let temp_roots = sandbox::default_temp_roots();
+    // Shell write confinement (default mode): Landlock confines the shell child's
+    // writes to the writable area (project + --allow-write + temp), kernel-enforced —
+    // airtight where the 5i parser leaks. Off under --slayer; off with a warning when
+    // the kernel lacks Landlock (then the authorization parser is the best-effort
+    // fallback). Reads are never restricted.
+    let shell_sandbox = if cfg.slayer {
+        None
+    } else if sandbox::landlock_available() {
+        Some(WriteSandbox::new(&workdir, &allow_roots, &temp_roots))
+    } else {
+        eprintln!(
+            "[sandbox] kernel Landlock unavailable — shell writes fall back to the \
+             best-effort parser (not kernel-enforced); reads unaffected."
+        );
+        None
+    };
     let mut registry = ToolRegistry::new();
-    registry.register(Arc::new(ShellTool));
+    registry.register(Arc::new(ShellTool::new(shell_sandbox)));
     registry.register(Arc::new(ReadFileTool));
     // Read-only mode drops the file-writing tools (observation / monitoring loops).
     // `shell` stays and can still write via redirects — a documented gap.
@@ -875,22 +903,26 @@ fn build_agent(
         registry.register(Arc::new(EditFileTool));
     }
     registry.register(Arc::new(GrepTool));
+    // A shared, mutable pacing dial: `http_fetch` reads it on each request; under
+    // `--slayer` the `set_rate` tool (below) lets the agent retune it mid-run.
+    let rate_dial = RateDial::new(cfg.rate);
     registry.register(Arc::new(HttpFetchTool::new(
         cfg.bb_header.clone(),
         cfg.bb_handle.clone(),
-        cfg.rate,
+        rate_dial.clone(),
     )));
-    // Opt-in: the agent may persist facts to the memory layer (higher-privilege,
-    // survives sessions) only when the operator enables it — and never in read-only
-    // (the memory write is a write).
-    if remember {
-        if read_only {
-            eprintln!("[read-only] the `remember` tool is disabled (it writes to the memory dir)");
-        } else {
-            match memory::memory_dir() {
-                Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
-                None => eprintln!("[remember] no memory directory available; --remember disabled"),
-            }
+    // Rate self-control (slayer only): the agent may raise/lower its own per-host
+    // pacing (no hard cap — judgment-based). Off without `--slayer` (fixed `--rate`).
+    if cfg.slayer {
+        registry.register(Arc::new(SetRateTool::new(rate_dial)));
+    }
+    // `remember` is on by default (persist facts to the memory layer across runs);
+    // `--no-remember` opts out, and read-only disables it (the memory write is a
+    // write). Both skips are quiet — it is a default now, not an explicit request.
+    if remember && !read_only {
+        match memory::memory_dir() {
+            Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
+            None => tracing::debug!("remember: no memory directory available; skipping"),
         }
     }
 
@@ -937,16 +969,21 @@ fn build_agent(
         registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
     }
 
-    let workdir = std::env::current_dir()
-        .context("resolving the working directory")?
-        .canonicalize()
-        .context("canonicalizing the working directory")?;
     let ctx = ToolCtx {
         workdir: workdir.clone(),
         shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
         default_timeout: Duration::from_secs(120),
     };
-    let policy = EngagementPolicy::new(workdir).blocking_outward(block_outward);
+    if cfg.slayer {
+        eprintln!(
+            "[slayer] no write confinement — the agent may write anywhere (file tools + \
+             shell) and retune its own --rate. Catastrophic floor + VPN block stay on."
+        );
+    }
+    let policy = EngagementPolicy::new(workdir)
+        .blocking_outward(block_outward)
+        .allow_roots(allow_roots)
+        .slayer(cfg.slayer);
     // `Ask` decisions (e.g. an out-of-workspace write) need an operator answer. The
     // stdin approver only works with the plain sink; in the TUI a raw-mode prompt
     // corrupts the frame — and in an unattended loop there is nobody to answer — so
@@ -1945,6 +1982,34 @@ fn sessions_db_path() -> Result<PathBuf> {
 }
 
 /// Print all saved sessions (most recently updated first) to stdout.
+/// `berserker sandbox` — the shell write-sandbox diagnostic (no model call). Shows
+/// whether kernel Landlock is usable here and the exact writable set the `shell` tool
+/// would enforce in default mode for the current directory.
+fn print_sandbox(cfg: &Config) -> Result<()> {
+    let workspace = std::env::current_dir()
+        .context("resolving the working directory")?
+        .canonicalize()
+        .context("canonicalizing the working directory")?;
+    let allow_roots = sandbox::resolve_allow_roots(&workspace, &cfg.allow_write);
+    let temp_roots = sandbox::default_temp_roots();
+    let sb = WriteSandbox::new(&workspace, &allow_roots, &temp_roots);
+    println!("shell write-sandbox (Landlock)");
+    if sandbox::landlock_available() {
+        println!("  kernel landlock: AVAILABLE — shell writes are kernel-confined in default mode");
+    } else {
+        println!(
+            "  kernel landlock: UNAVAILABLE — default mode falls back to the best-effort parser"
+        );
+    }
+    println!("  --slayer: confinement OFF (writes anywhere; catastrophic seatbelt only)");
+    println!("  writable in default mode:");
+    for p in sb.writable_paths() {
+        println!("    rw  {}", p.display());
+    }
+    println!("  everything else: read-only (reads are never restricted)");
+    Ok(())
+}
+
 fn print_sessions(store: &Store) -> Result<()> {
     let sessions = store.list_sessions().context("listing sessions")?;
     if sessions.is_empty() {

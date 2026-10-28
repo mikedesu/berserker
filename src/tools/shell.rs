@@ -14,8 +14,20 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use super::{Tool, ToolCtx, ToolError};
+use crate::sandbox::WriteSandbox;
 
-pub struct ShellTool;
+pub struct ShellTool {
+    /// When `Some`, confine the shell child's writes to this set via Landlock
+    /// (default mode + Landlock available). `None` ⇒ unconfined: `--slayer`, or a
+    /// kernel without Landlock (then the authorization parser is the fallback).
+    sandbox: Option<WriteSandbox>,
+}
+
+impl ShellTool {
+    pub fn new(sandbox: Option<WriteSandbox>) -> Self {
+        ShellTool { sandbox }
+    }
+}
 
 #[derive(Deserialize)]
 struct Args {
@@ -72,6 +84,34 @@ impl Tool for ShellTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        // Default-mode write confinement: enforce the Landlock ruleset on the shell
+        // child via pre_exec (child-only — berserker's own process writes are
+        // untouched). The ruleset is built here in the parent; the child's pre_exec
+        // only runs the alloc-free restrict syscall, which is fork-safe. Fail-closed:
+        // if confinement was requested but can't be enforced, the spawn fails rather
+        // than running unconfined.
+        if let Some(sandbox) = &self.sandbox {
+            match sandbox.restrictor() {
+                Ok(Some(restrictor)) => {
+                    let mut restrictor = Some(restrictor);
+                    // SAFETY: the pre_exec closure only performs the Landlock restrict
+                    // syscall (+ prctl) — async-signal-safe, no allocation.
+                    unsafe {
+                        command.pre_exec(move || match restrictor.take() {
+                            Some(r) => r.restrict(),
+                            None => Err(std::io::Error::other("landlock ruleset already consumed")),
+                        });
+                    }
+                }
+                // Landlock vanished since the startup probe (rare): proceed unconfined;
+                // the authorization parser remains the fallback.
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(ToolError::Exec(format!("shell sandbox setup failed: {e}")));
+                }
+            }
+        }
 
         let child = command
             .spawn()
@@ -132,7 +172,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_a_command_and_reports_exit() {
-        let out = ShellTool
+        let out = ShellTool::new(None)
             .execute(
                 serde_json::json!({"command": "printf hello"}),
                 &ctx_with("sh", Duration::from_secs(5)),
@@ -145,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn nonzero_exit_is_reported() {
-        let out = ShellTool
+        let out = ShellTool::new(None)
             .execute(
                 serde_json::json!({"command": "exit 3"}),
                 &ctx_with("sh", Duration::from_secs(5)),
@@ -157,7 +197,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_command_is_bad_args() {
-        let err = ShellTool
+        let err = ShellTool::new(None)
             .execute(
                 serde_json::json!({"nope": 1}),
                 &ctx_with("sh", Duration::from_secs(5)),
@@ -169,7 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_command_times_out() {
-        let err = ShellTool
+        let err = ShellTool::new(None)
             .execute(
                 serde_json::json!({"command": "sleep 2"}),
                 &ctx_with("sh", Duration::from_millis(50)),
@@ -177,5 +217,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn sandbox_blocks_out_of_area_writes() {
+        // End-to-end Landlock enforcement: a confined shell child may write inside its
+        // workspace but not outside it. Only meaningful where Landlock is available;
+        // skipped otherwise. Confines the child only — never the test process.
+        if !crate::sandbox::landlock_available() {
+            return;
+        }
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let ws = base.join(format!("bsk_sb_ws_{pid}"));
+        let outside = base.join(format!("bsk_sb_out_{pid}"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Only `ws` is writable (no temp roots passed), plus the dev nodes.
+        let sb = crate::sandbox::WriteSandbox::new(&ws, &[], &[]);
+        let ctx = ToolCtx {
+            workdir: ws.clone(),
+            shell: "sh".into(),
+            default_timeout: Duration::from_secs(5),
+        };
+        let ok = ws.join("ok.txt");
+        let denied = outside.join("denied.txt");
+        let cmd = format!(
+            "echo hi > {} ; echo hi > {} 2>/dev/null ; true",
+            ok.display(),
+            denied.display()
+        );
+        ShellTool::new(Some(sb))
+            .execute(serde_json::json!({ "command": cmd }), &ctx)
+            .await
+            .unwrap();
+        assert!(ok.exists(), "in-sandbox write should succeed");
+        assert!(
+            !denied.exists(),
+            "out-of-sandbox write must be blocked by Landlock"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

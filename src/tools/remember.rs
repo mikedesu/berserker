@@ -1,4 +1,5 @@
-//! `remember` — persist a fact to the memory layer (opt-in, behind `--remember`).
+//! `remember` — persist a fact to the memory layer (on by default; `--no-remember`
+//! or `--read-only` disables it).
 //!
 //! Writes a short note to a `*.md` file in the persistent-memory directory, so it
 //! is injected into the system prompt on later runs (see [`crate::memory`]). The

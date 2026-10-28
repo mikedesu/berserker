@@ -57,6 +57,14 @@ pub struct Cli {
     #[arg(long = "skills-dir", global = true, value_name = "DIR")]
     pub skills_dir: Vec<PathBuf>,
 
+    /// Extra folder the agent may write to beyond the project dir (repeatable; also
+    /// `[engagement].allow_write` / `$BERSERKER_ALLOW_WRITE`). Declared up front — a
+    /// write inside one is silent; outside all of them it asks (`--slayer` drops the
+    /// confinement entirely). Applies to shell writes too (`cp`, `>`, `tee`, …). The
+    /// project dir and the system temp dir are always writable.
+    #[arg(long = "allow-write", global = true, value_name = "DIR")]
+    pub allow_write: Vec<PathBuf>,
+
     /// Enable the agent-bbs coordination tools against this board endpoint
     /// (`host:port` or a full URL, e.g. `127.0.0.1:8008`). The autonomous
     /// `bbs_post`/`bbs_vote`/`bbs_search`/`bbs_read` tools are registered only when
@@ -93,15 +101,24 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub prompted: bool,
 
-    /// Enable the `remember` tool so the agent can persist facts to long-term memory.
-    #[arg(long, global = true)]
-    pub remember: bool,
+    /// Disable the `remember` tool. It is **on by default** so the agent can
+    /// persist facts to long-term memory across runs; `--read-only` also disables it.
+    #[arg(long = "no-remember", global = true)]
+    pub no_remember: bool,
 
     /// Drop the file-writing tools (write_file / edit_file, and `remember`) so the
     /// agent can only read, search, fetch, and run commands — for observation /
     /// monitoring loops. (Note: `shell` can still write via redirects like `>`.)
     #[arg(long = "read-only", global = true)]
     pub read_only: bool,
+
+    /// Zero-nag autonomous mode: the agent may write **anywhere**, no asking — project
+    /// write-confinement is off, for the file tools and `shell` alike. The hard floors
+    /// still apply: never `rm -rf /` or clobber `/etc`/`/boot`/system paths (the
+    /// catastrophic floor), plus redaction, injection defense, and the VPN/region block.
+    /// The agent may also retune its own `--rate`. Also `[engagement].slayer` / `$BERSERKER_SLAYER`.
+    #[arg(long, global = true)]
+    pub slayer: bool,
 
     /// Disable the full-screen TUI for `run`/`resume` and use plain streaming
     /// output. (The TUI is also skipped automatically when stdout is not a
@@ -225,6 +242,13 @@ pub enum Commands {
     },
     /// List persisted sessions (most recently updated first).
     Sessions,
+    /// Show the `shell` write-sandbox status (Landlock) and the writable set here.
+    ///
+    /// Diagnostic only — no model call. In default mode the `shell` tool confines
+    /// writes (kernel-enforced via Landlock when available) to the project dir +
+    /// `--allow-write` dirs + the system temp dir; `--slayer` disables confinement.
+    /// Prints whether Landlock is active on this kernel and which paths are writable.
+    Sandbox,
     /// List findings recorded during hunts (optionally scoped to one session).
     ///
     /// Each finding carries the house triage model — a binary proven/chain-element

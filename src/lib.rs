@@ -19,6 +19,7 @@ pub mod pricing;
 pub mod prompt;
 pub mod provider;
 pub mod redact;
+pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod slash;

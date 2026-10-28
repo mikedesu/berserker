@@ -42,6 +42,16 @@ pub struct Config {
     /// of `--skills-dir`, `$BERSERKER_SKILLS_DIR` (colon-separated), and
     /// `[skills].dirs`, deduped. Empty ⇒ the `skill` tool is not registered.
     pub skills_dirs: Vec<PathBuf>,
+    /// Extra writable roots beyond the workspace for `write_file`/`edit_file`
+    /// (`--allow-write`, repeatable; `[engagement].allow_write`; `$BERSERKER_ALLOW_WRITE`,
+    /// colon-separated). Additive union, deduped. A write inside any of these runs
+    /// silently, like one inside the workspace root. Empty = workspace-only.
+    pub allow_write: Vec<PathBuf>,
+    /// Zero-nag "slayer" mode: write confinement is off — the agent may write anywhere
+    /// (file tools and `shell` alike), no prompt. The catastrophic-write floor, VPN
+    /// block, redaction, and injection defense are unaffected. Off by default; set via
+    /// `--slayer` / `$BERSERKER_SLAYER` / `[engagement].slayer`.
+    pub slayer: bool,
     /// agent-bbs coordination board endpoint (`host:port` or a full URL). `Some`
     /// ⇒ the autonomous `bbs_*` tools are registered (see [`crate::tools::bbs`]);
     /// `None` ⇒ no board access. Opt-in via `--agent-bbs` / `$BERSERKER_AGENT_BBS`
@@ -103,6 +113,11 @@ pub struct EngagementFile {
     pub handle: Option<String>,
     pub header: Option<String>,
     pub rate: Option<f64>,
+    /// Extra writable roots beyond the workspace (see [`Config::allow_write`]).
+    #[serde(default)]
+    pub allow_write: Vec<String>,
+    /// Zero-nag "slayer" mode (see [`Config::slayer`]); default off.
+    pub slayer: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -145,6 +160,10 @@ pub struct Overrides {
     pub rate: Option<f64>,
     /// `--skills-dir` (repeatable); unioned with env + file dirs during resolution.
     pub skills_dirs: Vec<PathBuf>,
+    /// `--allow-write <dir>` (repeatable); unioned with env + file during resolution.
+    pub allow_write: Vec<PathBuf>,
+    /// `--slayer`; zero-nag mode (see [`Config::slayer`]). OR-combined with env/file.
+    pub slayer: bool,
     /// `--agent-bbs <host:port>`; enables the `bbs_*` coordination tools.
     pub agent_bbs: Option<String>,
     /// `--bbs-user <name>`; the self-ID `user` field for agent-bbs posts.
@@ -249,6 +268,22 @@ impl Config {
             push_unique(&mut skills_dirs, PathBuf::from(p));
         }
 
+        // Extra writable roots: additive union like skills_dirs — CLI (`--allow-write`)
+        // + env (`$BERSERKER_ALLOW_WRITE`, colon-separated) + file
+        // (`[engagement].allow_write`), deduped, CLI first.
+        let mut allow_write: Vec<PathBuf> = Vec::new();
+        for p in cli.allow_write {
+            push_unique(&mut allow_write, p);
+        }
+        if let Some(env) = get_env("BERSERKER_ALLOW_WRITE") {
+            for part in env.split(':').filter(|s| !s.is_empty()) {
+                push_unique(&mut allow_write, PathBuf::from(part));
+            }
+        }
+        for p in file.engagement.allow_write {
+            push_unique(&mut allow_write, PathBuf::from(p));
+        }
+
         // agent-bbs endpoint: CLI > env > file. A blank value (e.g. an empty env
         // var) is treated as unset so the board tools stay off unless truly enabled.
         let agent_bbs = cli
@@ -300,6 +335,17 @@ impl Config {
             })
         };
 
+        // Slayer mode (zero-nag): on if any source requests it (CLI / env / file).
+        // OR semantics — a boolean "on" switch, not a precedence value.
+        let slayer = cli.slayer
+            || get_env("BERSERKER_SLAYER").is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            || file.engagement.slayer.unwrap_or(false);
+
         Ok(Config {
             profile,
             base_url,
@@ -312,6 +358,8 @@ impl Config {
             context_window,
             compact_at,
             skills_dirs,
+            allow_write,
+            slayer,
             agent_bbs,
             bbs_user,
             telegram,
@@ -667,6 +715,82 @@ mod tests {
     fn skills_dirs_default_empty() {
         let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
         assert!(cfg.skills_dirs.is_empty());
+    }
+
+    #[test]
+    fn allow_write_union_dedup_and_order() {
+        let file = FileConfig {
+            engagement: EngagementFile {
+                allow_write: vec!["/file/out".into(), "/shared".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(
+            file,
+            env_from(&[("BERSERKER_ALLOW_WRITE", "/env/a:/shared")]),
+            Overrides {
+                allow_write: vec![PathBuf::from("/cli/x"), PathBuf::from("/env/a")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // CLI first, then env, then file; `/env/a` (CLI+env) and `/shared` (env+file)
+        // each appear once, at their first occurrence.
+        assert_eq!(
+            cfg.allow_write,
+            vec![
+                PathBuf::from("/cli/x"),
+                PathBuf::from("/env/a"),
+                PathBuf::from("/shared"),
+                PathBuf::from("/file/out"),
+            ]
+        );
+    }
+
+    #[test]
+    fn allow_write_default_empty() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert!(cfg.allow_write.is_empty());
+    }
+
+    #[test]
+    fn slayer_off_by_default_on_from_any_source() {
+        // Off unless requested.
+        let off = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert!(!off.slayer);
+        // CLI flag turns it on.
+        let on = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                slayer: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(on.slayer);
+        // A truthy env var turns it on.
+        let on = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_SLAYER", "1")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(on.slayer);
+        // `[engagement].slayer = true` turns it on.
+        let file = FileConfig {
+            engagement: EngagementFile {
+                slayer: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            Config::resolve(file, |_| None, Overrides::default())
+                .unwrap()
+                .slayer
+        );
     }
 
     #[test]

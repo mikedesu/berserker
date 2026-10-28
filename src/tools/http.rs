@@ -10,7 +10,8 @@
 //! than silently chased.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,7 +23,7 @@ pub struct HttpFetchTool {
     client: reqwest::Client,
     header_name: String,
     handle: Option<String>,
-    min_interval: Duration,
+    dial: RateDial,
     last_hit: Mutex<HashMap<String, Instant>>,
 }
 
@@ -33,6 +34,38 @@ fn interval_for(rate: f64) -> Duration {
         Duration::from_secs_f64(1.0 / rate)
     } else {
         Duration::ZERO
+    }
+}
+
+/// A shared, mutable per-host pacing dial, stored as nanoseconds between requests
+/// (`0` = unlimited). Cloneable and lock-free: `http_fetch` reads it on every
+/// request, and under `--slayer` the `set_rate` tool writes it, so the agent can
+/// retune its own pacing mid-run without a hard ceiling.
+#[derive(Clone)]
+pub struct RateDial(Arc<AtomicU64>);
+
+impl RateDial {
+    /// `rate` is requests/second per host (`<= 0` = unlimited).
+    pub fn new(rate: f64) -> Self {
+        RateDial(Arc::new(AtomicU64::new(
+            interval_for(rate).as_nanos() as u64
+        )))
+    }
+    /// The current minimum spacing between requests to one host.
+    pub fn interval(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+    /// Retune the pacing to `rate` requests/second per host (`<= 0` = unlimited).
+    pub fn set_rate(&self, rate: f64) {
+        self.0
+            .store(interval_for(rate).as_nanos() as u64, Ordering::Relaxed);
+    }
+    /// The current rate in requests/second (`0` = unlimited), for display.
+    pub fn rate(&self) -> f64 {
+        match self.0.load(Ordering::Relaxed) {
+            0 => 0.0,
+            nanos => Duration::from_nanos(nanos).as_secs_f64().recip(),
+        }
     }
 }
 
@@ -48,8 +81,8 @@ struct HttpArgs {
 }
 
 impl HttpFetchTool {
-    /// `rate` is requests/second per host (0 = unlimited).
-    pub fn new(header_name: String, handle: Option<String>, rate: f64) -> Self {
+    /// The `dial` carries the per-host pacing (shared so `set_rate` can retune it).
+    pub fn new(header_name: String, handle: Option<String>, dial: RateDial) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -58,7 +91,7 @@ impl HttpFetchTool {
             client,
             header_name,
             handle,
-            min_interval: interval_for(rate),
+            dial,
             last_hit: Mutex::new(HashMap::new()),
         }
     }
@@ -67,7 +100,8 @@ impl HttpFetchTool {
     /// reserving this request's slot so concurrent calls queue correctly. A zero
     /// interval (`--rate 0`) disables pacing entirely.
     async fn rate_limit(&self, host: &str) {
-        if self.min_interval.is_zero() {
+        let min_interval = self.dial.interval();
+        if min_interval.is_zero() {
             return;
         }
         let wait = {
@@ -75,10 +109,7 @@ impl HttpFetchTool {
             let now = Instant::now();
             let wait = map
                 .get(host)
-                .map(|prev| {
-                    self.min_interval
-                        .saturating_sub(now.saturating_duration_since(*prev))
-                })
+                .map(|prev| min_interval.saturating_sub(now.saturating_duration_since(*prev)))
                 .unwrap_or_default();
             map.insert(host.to_string(), now + wait);
             wait
@@ -183,6 +214,67 @@ impl Tool for HttpFetchTool {
     }
 }
 
+/// `set_rate` — the slayer-only rate dial (see [`RateDial`]). Lets the agent retune
+/// its own per-host `http_fetch` pacing mid-run: slow down on WAF heat, speed up when
+/// a target is healthy. No hard ceiling — judgment-based. Registered only under
+/// `--slayer`; without it the pacing is fixed at `--rate`.
+pub struct SetRateTool {
+    dial: RateDial,
+}
+
+impl SetRateTool {
+    pub fn new(dial: RateDial) -> Self {
+        SetRateTool { dial }
+    }
+}
+
+#[derive(Deserialize)]
+struct SetRateArgs {
+    rate: f64,
+}
+
+#[async_trait]
+impl Tool for SetRateTool {
+    fn name(&self) -> &str {
+        "set_rate"
+    }
+    fn description(&self) -> &str {
+        "Retune your own HTTP request pacing (requests/second per host) for the rest \
+         of the run. Lower it at the first sign of WAF heat or rate-limiting (429s, \
+         challenges, slowdowns); raise it when the target is clearly healthy and you \
+         need throughput. 0 = unlimited (no pacing). No hard cap — use judgment and \
+         respect the operator's stated wishes; the default is ~6/s."
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "rate": {"type": "number", "description": "Requests/second per host (>= 0; 0 = unlimited)."}
+            },
+            "required": ["rate"],
+            "additionalProperties": false
+        })
+    }
+    async fn execute(&self, args: serde_json::Value, _ctx: &ToolCtx) -> Result<String, ToolError> {
+        let args: SetRateArgs =
+            serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
+        if !args.rate.is_finite() || args.rate < 0.0 {
+            return Err(ToolError::BadArgs(
+                "rate must be a finite number >= 0 (0 = unlimited)".into(),
+            ));
+        }
+        self.dial.set_rate(args.rate);
+        Ok(if args.rate == 0.0 {
+            "HTTP pacing set to unlimited (no per-host delay).".to_string()
+        } else {
+            format!(
+                "HTTP pacing set to {} request(s)/second per host.",
+                args.rate
+            )
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlimited_rate_never_waits() {
-        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, 0.0);
+        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, RateDial::new(0.0));
         let start = Instant::now();
         tool.rate_limit("a.example").await;
         tool.rate_limit("a.example").await;
@@ -221,7 +313,7 @@ mod tests {
     async fn bad_url_is_bad_args() {
         // No handle configured is fine now (self-ID is not mandatory); a bad URL
         // still errors before any network.
-        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, 6.0);
+        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, RateDial::new(6.0));
         let err = tool
             .execute(serde_json::json!({"url": "not a url"}), &ctx())
             .await
@@ -235,12 +327,55 @@ mod tests {
             client: reqwest::Client::new(),
             header_name: "X-Bug-Bounty".into(),
             handle: Some("h".into()),
-            min_interval: Duration::from_millis(40),
+            dial: RateDial::new(25.0), // 1/25s = 40ms spacing
             last_hit: Mutex::new(HashMap::new()),
         };
         let start = Instant::now();
         tool.rate_limit("a.example").await; // first: no wait
         tool.rate_limit("a.example").await; // second: waits ~40ms
         assert!(start.elapsed() >= Duration::from_millis(35));
+    }
+
+    #[test]
+    fn rate_dial_reflects_set_rate() {
+        let dial = RateDial::new(6.0);
+        assert_eq!(dial.interval(), Duration::from_secs_f64(1.0 / 6.0));
+        dial.set_rate(2.0);
+        assert_eq!(dial.interval(), Duration::from_millis(500));
+        dial.set_rate(0.0); // unlimited
+        assert!(dial.interval().is_zero());
+        assert_eq!(dial.rate(), 0.0);
+    }
+
+    #[test]
+    fn rate_dial_is_shared_across_clones() {
+        // A clone sees writes made through the original (shared Arc), so the
+        // `set_rate` tool and `http_fetch` stay in sync.
+        let a = RateDial::new(6.0);
+        let b = a.clone();
+        a.set_rate(1.0);
+        assert_eq!(b.interval(), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn set_rate_tool_updates_the_dial_and_validates() {
+        let dial = RateDial::new(6.0);
+        let tool = SetRateTool::new(dial.clone());
+        // Valid rate ⇒ pacing updated.
+        tool.execute(serde_json::json!({"rate": 2.0}), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(dial.interval(), Duration::from_millis(500));
+        // 0 ⇒ unlimited.
+        tool.execute(serde_json::json!({"rate": 0}), &ctx())
+            .await
+            .unwrap();
+        assert!(dial.interval().is_zero());
+        // Negative ⇒ BadArgs (dial left unchanged).
+        let err = tool
+            .execute(serde_json::json!({"rate": -1.0}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::BadArgs(_)));
     }
 }

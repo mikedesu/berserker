@@ -1441,6 +1441,123 @@ own: findings schema in 5e, PARK UX in 5c, SKILL.md format in 5d):**
 - Start ⟶ **5a (loop mode) first**, then layer the stop-engine (5b) on its budget +
   orchestrator scaffolding.
 
+**Slice 5i — `--slayer-mode` + tool-agnostic write confinement.** ✅ **DESIGN SETTLED +
+BUILT (uncommitted, 2026-10-27; 339 lib + 10 bin tests, clippy `-D` + fmt clean). Commit
+only when the operator asks; live verification is operator-run.** The design went through
+two operator revisions (see history at the end); the **final, settled** shape — where
+"write" means **any** write, the file tools *and* `shell`:
+
+- **One decision path.** All writes — `write_file`/`edit_file` *and* parsed `shell`
+  write targets (`cp`/`mv`/`install` dest, `tee`/`dd of=` targets, `>`/`>>` redirects) —
+  flow through one `EngagementPolicy::decide_write`, so "write" means the same thing no
+  matter how it happens.
+- **Default mode (no flag):** a write must land in the **project dir**, a declared
+  **`--allow-write` folder**, or the **system temp dir** (`/tmp` / `$TMPDIR`, auto-allowed
+  so benign scratch doesn't nag). Anywhere else ⇒ `Ask` (interactive) / deny→pivot (the
+  unattended TUI's denying approver). `--allow-write <dir>` (repeatable) /
+  `[engagement].allow_write` / `$BERSERKER_ALLOW_WRITE`, additive union, declared up front
+  (the agent never widens its own reach mid-run).
+- **`--slayer`:** write confinement is **off** — the agent writes anywhere, no prompt, by
+  any tool (≈ `--dangerously-skip-permissions`, for writes). Only the catastrophic floor
+  still applies.
+- **Catastrophic floor (always on, both modes, both paths):** `authorize::catastrophic_write`
+  refuses `/boot /proc /sys /etc /bin /sbin /lib* /usr/bin|sbin|lib*` and real device nodes
+  under `/dev`, but **spares the `/dev` pseudo-devices** (`/dev/null`, `/dev/stdout`, …) so
+  `cmd > /dev/null` is fine. Checked first; nothing (not even `--slayer`) overrides it. Shell
+  redirect/`cp`/`tee` targets run through it too, closing the old "shell writes ungated" gap.
+- **Rate self-control (slayer-only):** `RateDial` (shared `Arc<AtomicU64>`) in `http_fetch`
+  plus a `set_rate` tool the agent calls to retune its own per-host pacing mid-run (finite
+  rate ≥ 0; 0 = unlimited; no hard cap). Only under `--slayer`; bbs/telegram localhost
+  clients keep the fixed `--rate`.
+- **`remember` on by default** (slayer or not); `--no-remember` opts out.
+- **VPN/region stays blocked** (the existing outward gate; not loosened by slayer — it can
+  sever the agent's own LLM link). Redaction + injection defense untouched.
+- **Honest caveat:** shell-write detection is **best-effort/coarse** (whitespace token parse;
+  `shell_write_targets` covers cp/mv/install/tee/dd/redirects, *not* `git`/`curl -o`/`sed -i`
+  or obfuscation via `sh -c`/`eval`/base64). An airtight jail needs OS sandboxing (separate,
+  bigger effort). Sound for a non-adversarial agent; not a vault — operator-blessed 2026-10-27.
+- **Not switches (no tool exists):** submitting reports / third-party DMs are future features,
+  not slayer behaviors; `gh`/creds are environment-controlled, never gated by berserker.
+
+Shipped surfaces: `authorize.rs` (`catastrophic_write` + `/dev` carve-out · `decide_write` +
+`in_writable_area` + `temp_roots` · `allow_roots`/`slayer` builders · `shell_write_targets`
++ redirect helpers · shell arm runs each write target through `decide_write`), `config.rs`
+(`allow_write` union + `slayer`), `cli.rs` (`--slayer` / `--allow-write` / `--no-remember`),
+`main.rs` (Overrides + build_agent wiring + slayer notice + `RateDial`/`SetRateTool`),
+`tools/http.rs` (`RateDial` + `SetRateTool`), `tools/remember.rs` (doc). ~20 new tests.
+
+Sub-slices (all built; each ended green — `cargo test` + `clippy -D` + `fmt`):
+- [x] **5i-1 — Floors.** `catastrophic_write()` on write/edit (later made tool-agnostic +
+      `/dev`-pseudo-device-aware); `remember` flipped **default-on** + `--no-remember`.
+- [x] **5i-2 — Writable area.** `--allow-write` / `[engagement].allow_write` /
+      `$BERSERKER_ALLOW_WRITE` (additive union, deduped) → `EngagementPolicy.allow_roots`;
+      system temp dir auto-allowed.
+- [x] **5i-3 — `--slayer` + tool-agnostic confinement** *(reworked 2026-10-27 after the
+      operator's "write = ANY write" correction).* The global flag now means **write
+      confinement off** (write anywhere; floor only) — *not* the earlier deny-and-note.
+      Default-mode confinement extended to **shell** writes via `shell_write_targets` +
+      the shared `decide_write`, closing the `cp`/`>`/`tee` gap.
+- [x] **5i-4 — Rate self-control.** `RateDial` (shared `Arc<AtomicU64>`) in `http_fetch` +
+      the slayer-only `set_rate` tool (finite rate ≥ 0; 0 = unlimited; no hard cap);
+      bbs/telegram localhost clients keep the fixed `--rate`.
+
+**Decisions (operator, 2026-10-26 → 27):** final = **default-confined / `--slayer`-unconfined**;
+**"write = ANY write" incl. shell** (the operator corrected an early write_file-only framing);
+the **catastrophic floor is the only always-on write guard** (a seatbelt, not a permission);
+`/tmp` + `/dev/null` auto-allowed; shell-write detection **best-effort** (airtight = OS sandbox,
+deferred); `remember` default-on; VPN stays blocked; rate self-control slayer-only. **Live
+verification is operator-run** (offline unit tests are the build-time bar).
+
+**History (resolved):** the first sketch was "slayer = write-anywhere-no-prompt / Layer-1 off".
+Revised once the operator found write-confinement only governed the file tools while `shell cp`
+wrote anywhere (the documented gap) — so "write" had to mean ANY write. The interim
+"slayer = deny-and-note outside the area" behavior was then replaced by plain
+write-anywhere-minus-floor, with default mode confining shell writes too.
+
+**Slice 5j — Landlock shell sandbox (kernel-enforced write confinement).** *(Plan
+LOCKED with the operator 2026-10-28; supersedes the 5i shell-write parser as the
+**primary** enforcement — the parser stays as a fast-path + fallback. Commit only when
+the operator asks; 5j-2 needs live validation on the operator's box.)* **Why:** the 5i
+coarse shell-write parser leaks against an adaptive agent — on the first live test it
+routed a write to `/home` around the `cp` gate (chained command / `~`). Real confinement
+must be kernel-enforced: the agent may run any command, but a write outside the allowed
+set fails at the `open()`/`write()` syscall — nothing to route around. Operator's kernel
+confirmed 2026-10-28: 6.1 amd64, `landlock` active in `/sys/kernel/security/lsm`,
+`CONFIG_SECURITY_LANDLOCK=y` (ABI v2).
+
+- [x] **5j-1 — probe + ruleset builder (offline-verifiable).** `landlock` v0.4.7 added.
+      New `src/sandbox.rs`: `landlock_available()` (reads `/sys/kernel/security/lsm`),
+      `default_temp_roots()`, `resolve_allow_roots()`, and `WriteSandbox` (writable set
+      assembly + `build()` → Landlock ruleset, best-effort ABI, reads unrestricted). The
+      `berserker sandbox` diagnostic prints availability + the writable set (operator-verified
+      offline: landlock AVAILABLE, set = workspace + /tmp + dev/tty). 344 lib + 10 bin green.
+      **(uncommitted)**
+- [x] **5j-2 — enforce on the `shell` subprocess.** `ShellTool { sandbox: Option<WriteSandbox> }`
+      applies the ruleset to the shell child via tokio `Command::pre_exec` (builds the ruleset
+      in the parent; the child's pre_exec runs only the alloc-free `restrict_self` — fork-safe).
+      `sandbox::Restrictor` is fail-closed (NotEnforced/err ⇒ spawn fails, never runs unconfined).
+      `build_agent` sets the sandbox in default mode when Landlock is available, `None` under
+      `--slayer` or (with a warning) when unavailable. **Enforcement proven by a real test
+      (`sandbox_blocks_out_of_area_writes`): a confined child writes inside its workspace but is
+      kernel-blocked outside it.** 345 lib + 10 bin green. Full live `berserker run` still
+      operator-run. **(uncommitted)**
+- [x] **5j-3 — reconcile 5i + slayer + docs.** The 5i parser now runs as the pre-exec
+      fast-path + Landlock-unavailable fallback (defense in depth). Landed the paused parser
+      fix: `shell_write_targets` splits on `;`/`&&`/`|` (catches the compound `cp` the operator
+      hit live) and the shell arm expands `~`/`$HOME` before the area check. `[sandbox]` warn
+      when Landlock is unavailable; the `berserker sandbox` diagnostic documents the model.
+      `--slayer` = no Landlock + catastrophic seatbelt only. 347 lib + 10 bin green. **(uncommitted)**
+
+**Decisions (operator, 2026-10-28):** landlock is the primary shell write-confinement;
+writable set = project + `--allow-write` + `/tmp`/`$TMPDIR` + required `/dev`/tty (legit
+out-of-area writes like `~/.gitconfig` fail until `--allow-write`d); reads unrestricted;
+`--slayer` = fully unconfined shell + catastrophic seatbelt only; the 5i parser is kept as
+fast-path + fallback, not deleted. Linux-only; graceful warn + fallback when unsupported.
+**Telegram inbound (separate, open):** the 5g-iii poller replays stale relay-queued messages
+into an idle session and is default-on/invisible (operator hit this live 2026-10-27, stopped
+the relay). TODO: make inbound opt-in and/or drain-and-discard backlog at session start +
+surface it loudly. Not started.
+
 ## Phase 6 — Branding, polish, packaging
 
 **Goal:** it looks and feels like evildojo, and installs clean.
