@@ -112,12 +112,6 @@ const FILE_PATTERN: &str = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+";
 // obfuscation separators (whitespace, dot, underscore, hyphen).
 const MANGLE_SEP: &str = r"[\s._-]*";
 
-/// Equal number of [`REDACT_GLYPH`] per char in `matched`, so masking never
-/// changes a string's width.
-fn fill(matched: &str) -> String {
-    REDACT_GLYPH.repeat(matched.chars().count())
-}
-
 /// The kind of entity a detector pass matched — carried so the pseudonym style
 /// can label by type (`HOST-1`, `IP-2`, …).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -199,11 +193,13 @@ trait Replace {
     fn replace(&mut self, kind: Kind, matched: &str) -> String;
 }
 
-/// Equal-length [`REDACT_GLYPH`] masking — stateless, layout-preserving.
-struct MaskReplace;
-impl Replace for MaskReplace {
+/// Equal-length masking with the redactor's glyph — layout-preserving.
+struct MaskReplace<'a> {
+    glyph: &'a str,
+}
+impl Replace for MaskReplace<'_> {
     fn replace(&mut self, _kind: Kind, matched: &str) -> String {
-        fill(matched)
+        self.glyph.repeat(matched.chars().count())
     }
 }
 
@@ -321,13 +317,25 @@ pub struct Redactor {
     seeds: Option<Regex>,
     extra: Option<Regex>,
     operator: Mutex<OperatorTerms>,
+    /// The mask glyph repeated per char (default [`REDACT_GLYPH`] = `x`; themeable via
+    /// `[theme].redacted_glyph`). One char; set by [`Redactor::with_glyph`].
+    glyph: String,
 }
 
 impl Redactor {
-    /// Mask every detected token in `s` with equal-length [`REDACT_GLYPH`],
+    /// Mask every detected token in `s` with an equal-length run of the mask glyph,
     /// preserving the string's char length.
     pub fn mask(&self, s: &str) -> String {
-        self.apply(s, &mut MaskReplace)
+        self.apply(s, &mut MaskReplace { glyph: &self.glyph })
+    }
+
+    /// Set the mask glyph (the 4d `x` seam; `[theme].redacted_glyph`). Only the first
+    /// char is kept (masking assumes one glyph per char); an empty string is ignored.
+    pub fn with_glyph(mut self, glyph: &str) -> Self {
+        if let Some(c) = glyph.chars().next() {
+            self.glyph = c.to_string();
+        }
+        self
     }
 
     /// Register the operator's own submitted input so each of its lines is masked
@@ -595,6 +603,7 @@ pub fn build(seeds: &BTreeSet<String>, extra_words: &[String]) -> Redactor {
         seeds: build_seed_regex(seeds),
         extra: build_extra_regex(extra_words),
         operator: Mutex::new(OperatorTerms::default()),
+        glyph: REDACT_GLYPH.to_string(),
     }
 }
 
@@ -877,6 +886,18 @@ mod tests {
         // Real hostnames (non-code TLDs) still mask.
         assert_fully_masked(&r, "api.acme.com");
         assert_fully_masked(&r, "evil.net");
+    }
+
+    #[test]
+    fn with_glyph_overrides_the_mask_char() {
+        // Themeable mask glyph (`[theme].redacted_glyph`; the 4d seam).
+        let r = redactor_for(&[]).with_glyph("#");
+        assert_eq!(r.mask("acme.com"), "#".repeat(8));
+        // Only the first char is kept; a multi-byte char works; empty keeps the default.
+        let r2 = redactor_for(&[]).with_glyph("█ignored");
+        assert_eq!(r2.mask("ab.cd"), "█".repeat(5));
+        let r3 = redactor_for(&[]).with_glyph("");
+        assert_eq!(r3.mask("ab.cd"), REDACT_GLYPH.repeat(5));
     }
 
     #[test]

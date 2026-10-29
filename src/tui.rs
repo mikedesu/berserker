@@ -235,6 +235,9 @@ pub struct App {
     /// `--redacted`) hides them from the display — reasoning is the leakiest surface for a
     /// livestream — while the model + session store keep full fidelity.
     show_thinking: bool,
+    /// Running-spinner frame index, advanced by a timer while a turn is in flight
+    /// (see `run_turn`); indexes the active theme's `spinner` frames.
+    spinner_frame: usize,
     /// The redaction chokepoint. When on, every rendered agent-sourced line routes
     /// through it (whole-line, markdown bypassed) and the title gains the badge;
     /// off ⇒ pure pass-through. Shared (`Arc`) so it is the one sink for the TUI.
@@ -299,6 +302,7 @@ impl Default for App {
             error: None,
             markdown: true,
             show_thinking: true,
+            spinner_frame: 0,
             channel: Arc::new(RedactionChannel::disabled()),
             usage: Usage::default(),
             model: String::new(),
@@ -317,6 +321,16 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Advance the Running spinner one frame (driven by a timer while a turn runs).
+    fn tick_spinner(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+    }
+
+    /// The current spinner frame glyph, from the active theme.
+    fn spinner(&self) -> &'static str {
+        crate::style::active().spinner_frame(self.spinner_frame)
     }
 
     /// Handle an idle Ctrl-C. The first press arms a confirmation (the footer then
@@ -753,7 +767,7 @@ fn conversation_text(app: &App) -> Text<'static> {
         match block.kind {
             ConvKind::User => {
                 lines.push(Line::styled(
-                    "you ›",
+                    format!("you {}", crate::style::active().prompt_glyph),
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
@@ -840,18 +854,19 @@ fn footer_line(app: &App) -> Line<'static> {
     // A pending quit confirmation (first idle Ctrl-C) takes over the hint and is
     // highlighted, so the operator sees that one more Ctrl-C exits.
     let armed = !app.auto && matches!(app.mode, Mode::Idle) && app.quit_armed;
-    let hint = if armed {
-        " press Ctrl-C again to quit · any other key cancels "
+    // The spinner animates in every "running" state (a turn, or an auto loop/hunt iteration).
+    let spin = app.spinner();
+    let hint: String = if armed {
+        " press Ctrl-C again to quit · any other key cancels ".to_string()
     } else if app.auto {
-        if app.hunt {
-            " hunt · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
-        } else {
-            " auto-loop · Ctrl-C stop · Tab pane · PgUp/PgDn scroll "
-        }
+        let kind = if app.hunt { "hunt" } else { "auto-loop" };
+        format!(" {spin} {kind} · Ctrl-C stop · Tab pane · PgUp/PgDn scroll ")
     } else {
         match app.mode {
-            Mode::Idle => " Enter send · Ctrl-C ×2 quit · Tab pane · PgUp/PgDn scroll ",
-            Mode::Running => " working… · Ctrl-C cancel · Tab pane · PgUp/PgDn scroll ",
+            Mode::Idle => " Enter send · Ctrl-C ×2 quit · Tab pane · PgUp/PgDn scroll ".to_string(),
+            Mode::Running => {
+                format!(" {spin} working · Ctrl-C cancel · Tab pane · PgUp/PgDn scroll ")
+            }
         }
     };
     let hint_style = if armed {
@@ -898,6 +913,13 @@ fn footer_line(app: &App) -> Line<'static> {
         spans.push(Span::styled(
             format!("· ~${cost:.6} "),
             Style::default().fg(Color::Yellow),
+        ));
+    }
+    // Optional berserk-flavored status line (off unless `[theme].status_line` is set).
+    if let Some(flavor) = &crate::style::active().status_line {
+        spans.push(Span::styled(
+            format!("· {flavor} "),
+            Style::default().fg(Color::DarkGray),
         ));
     }
     Line::from(spans)
@@ -992,7 +1014,8 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         let label = if app.hunt { "hunt" } else { "auto-loop" };
         let body = match app.mode {
             Mode::Running => format!(
-                "⏳ working… · Ctrl-C stops the {}",
+                "{} working · Ctrl-C stops the {}",
+                app.spinner(),
                 if app.hunt { "hunt" } else { "loop" }
             ),
             Mode::Idle => app.status.clone().unwrap_or_else(|| label.to_string()),
@@ -1027,7 +1050,7 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
             Mode::Running => {
                 frame.render_widget(Paragraph::new(pane_header("running", false)), in_head);
                 frame.render_widget(
-                    Paragraph::new("⏳ working… (Ctrl-C cancels)")
+                    Paragraph::new(format!("{} working (Ctrl-C cancels)", app.spinner()))
                         .style(Style::default().fg(Color::DarkGray)),
                     in_body,
                 );
@@ -1877,8 +1900,16 @@ async fn run_turn<P: Provider>(
     let fut = agent.run(messages, sink);
     tokio::pin!(fut);
 
+    // Advance the Running spinner on a timer so it animates even when no agent event
+    // arrives between steps. The first tick fires immediately (harmless — just a redraw).
+    let mut spin = tokio::time::interval(Duration::from_millis(120));
+
     loop {
         tokio::select! {
+            _ = spin.tick() => {
+                app.tick_spinner();
+                guard.draw(app)?;
+            }
             res = &mut fut => {
                 while let Ok(ev) = rx.try_recv() { app.apply(ev); }
                 let end = match res {
@@ -2486,6 +2517,18 @@ mod tests {
         assert!(
             !s.contains("working"),
             "a no-seed start must not look like a running turn: {s}"
+        );
+    }
+
+    #[test]
+    fn running_footer_shows_a_spinner_frame() {
+        let mut app = App::new();
+        app.mode = Mode::Running;
+        let s = frame_string(&app, 80, 24);
+        // The default spinner's first frame is a blade glyph (evildojo theme in tests).
+        assert!(
+            s.contains('◢'),
+            "spinner frame missing from running footer: {s}"
         );
     }
 

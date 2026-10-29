@@ -1654,17 +1654,24 @@ recolors CLI + TUI).** ✅ **DONE (uncommitted; 362 lib + 11 bin tests, `clippy 
       glyphs distinct; `ThemeColor` → SGR and → ratatui Color; a real-`theme.toml` parse
       pins the documented schema; evildojo matches the legacy hardcoded values.
 
-**Slice 6b — Flourishes (runnable: it feels like evildojo).**
-- [ ] Startup **ASCII banner** (from the theme), a themed **prompt glyph**, and a
-      katana/shuriken **spinner** for the Running state (the TUI spinner deferred in
-      Phase 4/7 lands here, theme-driven); optional, toggleable cursed-blade / dojo
-      status line (off by default — never noise).
-- [ ] **Carried over from 6a:** render the theme `banner` at startup; wire
-      `theme.redacted_glyph` into the live `Redactor` (via `make_channel`) so the mask
-      glyph is themeable, not the const `x`; extend theming to the TUI's decorative chrome
-      (borders / footer dim / markdown emphasis / palette popup), currently hardcoded.
-- [ ] Tests: banner renders from the theme; spinner frames cycle; the status line is
-      opt-in (absent by default); the redacted glyph honors the theme.
+**Slice 6b — Flourishes (runnable: it feels like evildojo).** ✅ **DONE (uncommitted,
+2026-10-29; 372 lib + 13 bin green). Operator chose to build the spinner before 6c.**
+- [x] Startup **ASCII banner** from the theme (`main`: shown for interactive/agentic entry
+      points on a TTY, suppressed for utility subcommands / piped stderr / `--quiet`;
+      `banner_wanted`); a themed **prompt glyph** (`theme.prompt_glyph`, default `›`, used
+      in the `you ›` label); a **spinner** for the Running state — `theme.spinner` frames
+      (default sharp blade cycle `◢◣◤◥`, swappable, e.g. `["🗡","⚔"]`), advanced by a 120 ms
+      `tokio::time::interval` arm in `run_turn`, rendered in the footer + input pane for both
+      a turn and auto loop/hunt iterations; an **opt-in dojo status line**
+      (`theme.status_line`, `None` = off by default, shown dim in the footer when set).
+- [x] **Carried over from 6a:** render the theme `banner` at startup (above); wire
+      `theme.redacted_glyph` into the live `Redactor` — `Redactor::with_glyph` + `make_channel`
+      (which now runs after `style::init`), so the mask glyph is themeable, not the const `x`.
+      *(Deferred to Phase 7: theming the TUI's decorative chrome — borders / markdown emphasis /
+      palette popup — still hardcoded; low-value vs the ship line.)*
+- [x] Tests: banner gate (`banner_wanted` interactive-not-utility); spinner defaults + file
+      override + wrap + a Running footer shows a frame; status line opt-in (off by default);
+      `with_glyph` overrides the mask char (first-char-only, empty keeps default).
 
 **Slice 6c — Packaging (runnable: `make install` on a fresh machine).**
 - [ ] `make install` → `~/.local/bin/berserker` + the `bsk` symlink; a tuned release

@@ -110,6 +110,14 @@ pub struct Theme {
     roles: [RoleStyle; Role::COUNT],
     pub redacted_glyph: String,
     pub banner: String,
+    /// Running-spinner frames, cycled while a turn is in flight. Never empty after
+    /// resolve. Shape-first (color-independent); swappable via `[theme].spinner`.
+    pub spinner: Vec<String>,
+    /// The input prompt glyph.
+    pub prompt_glyph: String,
+    /// Optional berserk-flavored status line (operator-supplied text). `None` = off (the
+    /// default — never noise); set `[theme].status_line` to show it.
+    pub status_line: Option<String>,
 }
 
 impl Theme {
@@ -141,6 +149,18 @@ impl Theme {
             roles,
             redacted_glyph: crate::redact::REDACT_GLYPH.to_string(),
             banner: EVILDOJO_BANNER.to_string(),
+            spinner: DEFAULT_SPINNER.iter().map(|s| s.to_string()).collect(),
+            prompt_glyph: DEFAULT_PROMPT_GLYPH.to_string(),
+            status_line: None,
+        }
+    }
+
+    /// The current spinner frame (wraps on `i`). Empty spinner ⇒ `""` (no spinner).
+    pub fn spinner_frame(&self, i: usize) -> &str {
+        if self.spinner.is_empty() {
+            ""
+        } else {
+            &self.spinner[i % self.spinner.len()]
         }
     }
 
@@ -166,8 +186,8 @@ impl Theme {
         Theme {
             name: "colorblind".into(),
             roles,
-            redacted_glyph: crate::redact::REDACT_GLYPH.to_string(),
-            banner: EVILDOJO_BANNER.to_string(),
+            // Non-color fields (banner, spinner, glyphs) are shared with evildojo.
+            ..Self::evildojo()
         }
     }
 
@@ -205,6 +225,21 @@ impl Theme {
         }
         if let Some(b) = file.banner {
             theme.banner = b;
+        }
+        if let Some(sp) = file.spinner
+            && !sp.is_empty()
+        {
+            theme.spinner = sp;
+        }
+        if let Some(pg) = file.prompt_glyph
+            && !pg.is_empty()
+        {
+            theme.prompt_glyph = pg;
+        }
+        if let Some(sl) = file.status_line
+            && !sl.trim().is_empty()
+        {
+            theme.status_line = Some(sl);
         }
         for (name, rs) in file.roles {
             let Some(role) = role_from_str(&name) else {
@@ -279,6 +314,12 @@ pub struct ThemeFile {
     pub redacted_glyph: Option<String>,
     /// The startup ASCII banner.
     pub banner: Option<String>,
+    /// Running-spinner frames (replaces the default set).
+    pub spinner: Option<Vec<String>>,
+    /// The input prompt glyph.
+    pub prompt_glyph: Option<String>,
+    /// Berserk-flavored status line text (shown when set; off otherwise).
+    pub status_line: Option<String>,
     /// Per-role overrides, keyed by role name (`ok`, `error`, `tool_call`, …).
     #[serde(default)]
     pub roles: std::collections::HashMap<String, RoleStyleFile>,
@@ -378,6 +419,14 @@ fn color_to_sgr(c: Color) -> Option<String> {
 
 /// The default evildojo startup banner (plain ASCII so it renders in any terminal and
 /// copies cleanly). Overridable via `[theme].banner`.
+/// Default Running-spinner frames — sharp, blade-like, cycling corner fills read as a
+/// spinning shuriken. Monospace-safe + shape-first. Swappable via `[theme].spinner`
+/// (e.g. `spinner = ["🗡", "⚔"]` or a braille set).
+const DEFAULT_SPINNER: &[&str] = &["◢", "◣", "◤", "◥"];
+
+/// Default input prompt glyph.
+const DEFAULT_PROMPT_GLYPH: &str = "›";
+
 const EVILDOJO_BANNER: &str = r#"
  ┌┐ ┌─┐┬─┐┌─┐┌─┐┬─┐┬┌─┌─┐┬─┐
  ├┴┐├┤ ├┬┘└─┐├┤ ├┬┘├┴┐├┤ ├┬┘
@@ -497,6 +546,32 @@ mod tests {
     fn unknown_palette_falls_back_to_evildojo() {
         let t = Theme::resolve(None, Some("neon-dragon"));
         assert_eq!(t.name, "evildojo");
+    }
+
+    #[test]
+    fn spinner_prompt_and_status_line_defaults_and_overrides() {
+        let t = Theme::evildojo();
+        assert!(!t.spinner.is_empty());
+        assert_eq!(t.spinner_frame(0), t.spinner[0].as_str());
+        assert_eq!(t.spinner_frame(t.spinner.len()), t.spinner[0].as_str()); // wraps
+        assert_eq!(t.prompt_glyph, "›");
+        assert!(t.status_line.is_none(), "status line off by default");
+
+        // colorblind inherits the non-color fields (spinner, prompt glyph) from evildojo.
+        assert_eq!(Theme::colorblind().prompt_glyph, "›");
+        assert!(!Theme::colorblind().spinner.is_empty());
+
+        // File overrides.
+        let file = ThemeFile {
+            spinner: Some(vec!["a".into(), "b".into()]),
+            prompt_glyph: Some("»".into()),
+            status_line: Some("⚔ consumed".into()),
+            ..Default::default()
+        };
+        let t = Theme::resolve(Some(file), None);
+        assert_eq!(t.spinner, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(t.prompt_glyph, "»");
+        assert_eq!(t.status_line.as_deref(), Some("⚔ consumed"));
     }
 
     #[test]

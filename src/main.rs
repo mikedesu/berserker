@@ -90,9 +90,19 @@ async fn main() -> Result<()> {
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
+
+    // Install the active theme (Phase 6a) before anything renders or the redactor is built:
+    // a built-in palette (`--theme`) overlaid with `<config>/theme.toml` role overrides,
+    // fail-safe to the evildojo default. Drives the CLI sink, the TUI, and the mask glyph.
+    style::init(berserker::theme::Theme::load(
+        memory::config_dir().as_deref(),
+        cli.theme.as_deref(),
+    ));
+
     // Redacted livestream mode: the single chokepoint every display sink routes
     // through. Off = passes text through unchanged; on = masks/pseudonymizes
-    // (the model + session store always keep full fidelity).
+    // (the model + session store always keep full fidelity). The mask glyph comes from
+    // the active theme (`redacted_glyph`), so `style::init` must run first.
     let channel = make_channel(
         cli.redacted,
         cli.redact_style.as_deref(),
@@ -109,13 +119,15 @@ async fn main() -> Result<()> {
         no_tools: cli.no_tools,
     };
 
-    // Install the active theme (Phase 6a) before any rendering: a built-in palette
-    // (`--theme`) overlaid with `<config>/theme.toml` role overrides. Fail-safe to the
-    // evildojo default; drives both the CLI sink and the TUI from one source.
-    style::init(berserker::theme::Theme::load(
-        memory::config_dir().as_deref(),
-        cli.theme.as_deref(),
-    ));
+    // Startup banner (Phase 6b, from the active theme): shown for the interactive /
+    // agentic entry points on a real terminal, suppressed for utility subcommands, piped
+    // stderr, and `--quiet`. In the TUI it flashes pre-alt-screen and is restored on exit;
+    // the branded title bar carries the brand during the session.
+    if banner_wanted(&cli.command) && !cli.quiet && std::io::stderr().is_terminal() {
+        for l in berserker::style::active().banner.lines() {
+            eprintln!("{}", style::paint(Role::Dim, l, stderr_color()));
+        }
+    }
 
     // Bare `berserker` (no subcommand) ⇒ an interactive session: the full-screen TUI on a
     // terminal, or the plain REPL when piped / `--no-tui`. (clap errored before; running
@@ -333,6 +345,22 @@ fn build_provider(cfg: &Config) -> Result<OpenAiCompatible> {
 /// (so the runtime toggle in a later slice can activate it); it starts **on**
 /// iff `--redacted`, and when off it passes every string through unchanged.
 /// Shared (via `Arc`) across every display sink.
+/// Whether the startup banner should show for this invocation: the interactive / agentic
+/// entry points (bare, `chat`, `repl`, `run`, `loop`, `hunt`, `resume`), not the quiet
+/// utility subcommands (`sessions`/`parked`/`findings`/`prompt`/`sandbox`).
+fn banner_wanted(cmd: &Option<Commands>) -> bool {
+    !matches!(
+        cmd,
+        Some(
+            Commands::Sessions
+                | Commands::Parked
+                | Commands::Sandbox
+                | Commands::Findings { .. }
+                | Commands::Prompt { .. }
+        )
+    )
+}
+
 fn make_channel(
     redacted: bool,
     style: Option<&str>,
@@ -361,7 +389,10 @@ fn make_channel(
             )
         );
     }
-    let redactor = redact::build_for(&cfg.scope, &words);
+    // The mask glyph is themeable (`[theme].redacted_glyph`; the 4d `x` seam) — the active
+    // theme is installed before this is called.
+    let redactor = redact::build_for(&cfg.scope, &words)
+        .with_glyph(&berserker::style::active().redacted_glyph);
     Ok(Arc::new(RedactionChannel::new(redactor, style, redacted)))
 }
 
@@ -2804,6 +2835,15 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2.0 KB");
         assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn banner_wanted_for_interactive_not_utility() {
+        assert!(banner_wanted(&None)); // bare `berserker`
+        assert!(banner_wanted(&Some(Commands::Repl)));
+        assert!(!banner_wanted(&Some(Commands::Sessions)));
+        assert!(!banner_wanted(&Some(Commands::Parked)));
+        assert!(!banner_wanted(&Some(Commands::Sandbox)));
     }
 
     #[test]
