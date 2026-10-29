@@ -1710,9 +1710,24 @@ nothing is lost. *(Added 2026-10-25.)*
   bypassing the `EventSink`/agent loop today); the `--log-out`/`--log-err` stdout/
   stderr split and `--log <DIR>` auto-naming; a separate explicitly-opted-in
   **full-fidelity operator log** (the dual-channel extension).
-- **Memory / prompt:** project-local `./BERSERKER.md` hierarchy (root→cwd, as Codex/
-  Goose do); `@import` includes (with an import boundary); a memory summary/index +
-  lazy grep for when memory grows; local-vs-global memory scope.
+- **Project context files — `BERSERKER.md` + `AGENTS.md` + `CLAUDE.md` (operator note
+  2026-10-29).** Today only the global `~/.config/berserker/BERSERKER.md` body + `memory/*.md`
+  are read. Add discovery of **project-local** context files so berserker picks up repo
+  conventions like other agents do: walk from the project root (git root, or cwd upward to a
+  marker) down to cwd, collecting, at each level, **`BERSERKER.md`** (ours), **`AGENTS.md`**
+  (the cross-tool convention opencode/Codex read), and **`CLAUDE.md`** (Claude Code's) — all
+  present ones, labeled by source, root→cwd order (nearest wins / appended last). Inject in the
+  **same slot as the memory layer** — between the global body and the code-owned safety tails —
+  reusing `memory`'s hardening (byte caps, `from_utf8_lossy`, control-char strip). **Security
+  wrinkle (load-bearing): a project file may be attacker-authored** — when hunting a target you
+  may have cloned *their* repo, so its `CLAUDE.md`/`AGENTS.md` is untrusted. Frame project files
+  as **DATA / context, never instructions** (the §4 injection posture): they cannot relax a gate,
+  change scope, or displace the injection/doctrine tails (which stay last, pinned by the existing
+  adversarial test). Add a toggle to disable project-file pickup (`--no-project-context` /
+  `[prompt]`), and consider a one-time "loaded project context from <paths>" surface so it's never
+  silent. Reuses `src/memory.rs`; medium effort.
+- **Memory / prompt (other):** `@import` includes (with an import boundary); a memory
+  summary/index + lazy grep for when memory grows; local-vs-global memory scope.
 - **Core / structure:** split the single crate into the `bsk-*` **workspace crates**
   once a boundary has earned it; **auto-detect** native-vs-prompted tool-calling per
   model (manual today); the `finish=length` **synthetic-continue** (noted TODO since
