@@ -1673,17 +1673,26 @@ recolors CLI + TUI).** ✅ **DONE (uncommitted; 362 lib + 11 bin tests, `clippy 
       override + wrap + a Running footer shows a frame; status line opt-in (off by default);
       `with_glyph` overrides the mask char (first-char-only, empty keeps default).
 
-**Slice 6c — Packaging (runnable: `make install` on a fresh machine).**
-- [ ] `make install` → `~/.local/bin/berserker` + the `bsk` symlink; a tuned release
-      profile; `--help` polish; a real **README** (install, the subcommands, config +
-      `theme.toml`, the safety doctrine in brief, the `--redacted` livestream story).
-- [ ] Raise test coverage on the two load-bearing safety surfaces — the **redactor**
-      and the **authorization/PARK gate** — toward the "most-tested" bar; `clippy -D
-      warnings` + `cargo fmt` clean; a final offline smoke of every subcommand.
+**Slice 6c — Packaging (runnable: `make install` on a fresh machine).** ✅ **DONE
+(uncommitted, 2026-10-29; 373 lib + 13 bin green).**
+- [x] `make install` → `$(PREFIX)/bin/berserker` + the `bsk` symlink (already in the
+      Makefile; `PREFIX ?= ~/.local`); a **tuned release profile** added to `Cargo.toml`
+      (`lto = true`, `codegen-units = 1`, `strip = true`; unwinding kept so the TUI's
+      terminal-restore panic hook + Drop guards still run); a real **README.md** (install,
+      quickstart, the subcommand table, config precedence + `config.toml`/`BERSERKER.md`/
+      `memory`/`theme.toml`, the safety doctrine in brief, the `--redacted` livestream
+      story, the operator channels, theming).
+- [x] Coverage on the load-bearing safety surfaces is strong (redactor ~37 tests incl.
+      the new path/file/glyph + a composed-line no-leak integration test; authorization/PARK
+      ~21 incl. catastrophic-write refuse/spare, temp/allow-root, slayer-floor, shell-write
+      gating, the VPN/region outward gate, http-never-gated); `clippy -D warnings` + `cargo
+      fmt` clean; **final offline smoke of every subcommand green** (`--version`/`--help`/
+      `sessions`/`parked`/`findings`/`prompt path`/`sandbox`/`--theme colorblind`/`--redacted`).
 
 **Done when:** a fresh machine goes `make install` → branded, working `berserker`;
 a `theme.toml` recolors both the CLI and the TUI; the colorblind palette is a
-one-line switch.
+one-line switch. ✅ **MET — Phase 6 COMPLETE (v1.0 ship line). The live screen-capture
+/ `make install` on a fresh box is operator-run.**
 
 ## Phase 7 — Post-v1 backlog (iterate after shipping)
 

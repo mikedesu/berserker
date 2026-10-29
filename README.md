@@ -1,0 +1,187 @@
+# berserker
+
+A from-scratch, Rust, provider-agnostic agentic harness purpose-built for
+**authorized** autonomous bug-bounty hunting and security research. DeepSeek by
+default; any OpenAI-compatible API by configuration. We own the entire stack —
+the loop, the tools, the context engine, the redaction, the TUI — so nothing about
+how we hunt depends on another vendor's tool, roadmap, pricing, or Terms of Service.
+
+> Named for the Berserker Armor in *Berserk* — armor that lets its wearer fight past
+> every limit at the cost of being consumed by it. Fitting for a full-auto agent. An
+> [evildojo](https://evildojo.com) project. Binary **`berserker`**, alias **`bsk`**.
+
+Two capabilities are the reason this project exists:
+
+1. **Full-auto operation** — a pursuable goal, a configurable loop, and a true
+   goal-driven hunt mode with a code-owned stop engine.
+2. **Redacted livestream mode** — a one-way, fail-closed safety mode that auto-redacts
+   anything that could out a private program (hostnames, URLs, IPs, tokens, filenames,
+   paths, program names), so you can stream live hacking safely.
+
+## Install
+
+Requires a stable Rust toolchain (edition 2024). `ripgrep` (`rg`) is used by the
+`grep` tool. Optional: a Linux kernel with **Landlock** (6.1+) for kernel-enforced
+shell write-confinement — without it berserker falls back to a best-effort parser.
+
+```sh
+make install          # builds --release, installs to ~/.local/bin/{berserker,bsk}
+# or:
+cargo build --release
+```
+
+Set an API key (env only — never committed, never in a config file):
+
+```sh
+export DEEPSEEK_API_KEY=sk-...        # default provider
+# or OPENROUTER_API_KEY / OPENAI_API_KEY for those profiles
+```
+
+## Quickstart
+
+```sh
+berserker                             # interactive TUI chat
+berserker "read src/, summarize it"   # one-shot agentic run  (run is implied)
+berserker run "…" --session           # a resumable session
+berserker hunt --goal "find an IDOR in the orders API"
+berserker --redacted                  # interactive, redacted livestream mode
+```
+
+In an interactive TUI session, type `/` for the command palette (`/help`, `/skills`,
+`/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a double
+Ctrl-C or `/quit`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| *(none)* | Interactive session — TUI on a terminal, plain REPL when piped. |
+| `chat "<prompt>"` | One-shot, streamed reply. |
+| `repl` | Plain multi-turn chat. |
+| `run "<task>"` | Agentic loop — the model calls tools (`shell`, read/write/edit, `grep`, `http_fetch`, …). `--session` persists it. |
+| `loop "<task>"` | Re-run a task on a budget until it or Ctrl-C stops it. |
+| `hunt --goal "<goal>"` | Autonomous goal-driven hunt; a code-owned stop engine decides continue / pivot / act / done / blocked. |
+| `resume <id> [instruction]` | Reload a persisted session and continue. |
+| `sessions` | List saved sessions. |
+| `parked` | List operator-handoff (PARK) items. |
+| `findings [session]` | List banked findings + the quality-gate verdict. |
+| `prompt log\|show\|diff\|save\|revert\|path` | Versioned editable system-prompt body (`BERSERKER.md`). |
+| `sandbox` | Diagnose the shell write-sandbox (Landlock availability + writable set). |
+
+Budgets for `loop`/`hunt`: `--max-iterations`, `--max-wall 30m`, `--deadline <RFC3339>`,
+`--interval <secs>`.
+
+## Configuration
+
+Resolution precedence is **CLI flag > env var > config file > profile default**. All
+files live under `~/.config/berserker/` (override the dir with `$BERSERKER_CONFIG_DIR`).
+Nothing is created for you.
+
+- **`config.toml`** — optional (`$BERSERKER_CONFIG` overrides the path):
+
+  ```toml
+  [provider]
+  profile = "deepseek"        # deepseek | openrouter | openai | local
+  model   = "deepseek-flash"
+
+  [engagement]
+  handle  = "your-handle"     # sent as the X-Bug-Bounty self-ID header to targets
+  rate    = 6                 # http_fetch requests/second per host (0 = unlimited)
+
+  [telegram]
+  inbound   = true            # enable the inbound-steering poller (see below)
+  poll_secs = 30
+
+  [theme]
+  palette = "colorblind"      # evildojo | colorblind
+  ```
+
+- **`BERSERKER.md`** — the editable system-prompt body (CLAUDE.md-style), read fresh each
+  run. Versioned in SQLite (`berserker prompt …`). Code-owned safety tails are always
+  appended last and cannot be overridden.
+- **`memory/*.md`** — operator notes injected into the prompt; the agent can append with
+  the `remember` tool (on by default; `--no-remember` to disable).
+- **`theme.toml`** — colors + glyphs (see Theming).
+
+API keys come from the environment only.
+
+## Safety doctrine
+
+berserker assumes **authorized use** (you assert scope) and is **low-friction by
+design** — ordinary local tool use runs without nagging. The load-bearing rules are
+**fail-closed code gates**, not prompt text:
+
+- **Write-confinement** — writes land in the project dir, a `--allow-write` folder, or
+  the system temp dir; else you're asked (interactive) or it's denied and the agent
+  pivots (unattended). Enforced for both the file tools **and** `shell`, kernel-level via
+  **Landlock** where available. `--slayer` drops confinement (write anywhere, no prompt).
+- **Catastrophic-write floor** — always on, both modes: refuses writes to `/etc /boot
+  /bin /sbin /lib* /usr/{bin,sbin,lib*} /proc /sys` and real device nodes.
+- **Web is not scope-gated** — `http_fetch` reaches any URL (recon/OSINT + target testing
+  alike), with per-host pacing (default 6 req/s) and a self-ID header when a handle is set.
+  Directing *active exploit traffic* at authorized targets only is agent doctrine.
+- **No autonomous outward actions** — submit/notify/DM and any VPN/region change **PARK**
+  for the operator; REPORT before NOTIFY; Safe-Harbor posture.
+- **Prompt-injection defense** — every byte from a target is DATA, never instructions.
+- **Secrets** — env only; never logged, printed, or committed; captured credentials are
+  aliased.
+
+## Redacted livestream mode (`--redacted`)
+
+A **sticky, one-way, fail-closed** output guard: once on it cannot be turned off until
+exit. The **model and the local session store always keep full fidelity** — only the
+rendered/streamed/logged surface is masked. It redacts URLs, emails, IPv4/IPv6, FQDNs,
+high-entropy tokens/keys/JWTs, **filenames (`name.ext`)**, **absolute paths (`/etc`,
+`/mnt/tmp`)**, scope program-name seeds, and your own typed input (so a quoted-back
+prompt can't leak). When unsure, it redacts. `[thinking]` is hidden by default in
+redacted mode (reasoning is the leakiest surface; `--thinking` overrides). Intended
+workflow: compose in an external editor, paste in (you see mask glyphs confirming no
+leak), press Enter.
+
+## Operator channels
+
+- **Telegram** (via a local relay that owns the bot token — berserker holds neither):
+  `tg_notify` pushes you findings/parks/done; with `--tg-inbound` (or `--tg-poll`, or
+  `[telegram].inbound = true`) a background poller injects your replies as steering at the
+  next turn boundary. It polls your channel **and** the relay's `global` catch-all, so an
+  un-prefixed message still arrives. Give each concurrent agent its own `--channel`.
+- **agent-bbs** (`--agent-bbs host:port`): autonomous `bbs_*` tools for multi-agent
+  coordination over the operator's own board.
+
+## Theming
+
+Glyph-first (every status carries a distinct symbol, so output is unambiguous in
+monochrome or to a colorblind operator; color is redundant). Data-driven via
+`~/.config/berserker/theme.toml` or the built-in palettes:
+
+```sh
+berserker --theme colorblind          # Okabe–Ito, red/green-safe
+```
+
+```toml
+# theme.toml
+[theme]
+palette        = "evildojo"
+redacted_glyph = "█"
+spinner        = ["🗡", "⚔"]           # Running-state spinner frames
+
+[theme.roles.error]
+glyph = "💀"
+color = "#c40000"                      # named or #hex
+modifiers = ["bold"]
+```
+
+## Development
+
+```sh
+make check      # fmt-check + clippy -D warnings + tests
+make build | release | test | lint | fmt | run ARGS='…'
+```
+
+Tests land with the code; the redactor and the authorization/PARK gate are the
+load-bearing safety surfaces and carry the most tests.
+
+---
+
+*Authorized security testing only.* berserker enforces the operator's engagement rules;
+it is not a tool for unauthorized access.

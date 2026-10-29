@@ -889,6 +889,27 @@ mod tests {
     }
 
     #[test]
+    fn composed_line_leaks_nothing_sensitive() {
+        // All passes compose on one line: URL, host, absolute path (+ its filename),
+        // a high-entropy token, an IPv4, a bare filename, and the scope seed.
+        let r = redactor_for(&["acme.com"]);
+        let s = "GET https://api.acme.com/v1 from /mnt/secrets/key.pem token \
+                 sk_live_ABCDEFGHIJKLMNOP0123456789 ip 10.1.2.3 file report.pdf";
+        let m = r.mask(s);
+        for leak in [
+            "acme",
+            "api.acme",
+            "/mnt/secrets",
+            "key.pem",
+            "sk_live_ABCDEFGHIJKLMNOP",
+            "10.1.2.3",
+            "report.pdf",
+        ] {
+            assert!(!m.contains(leak), "leaked {leak:?} in: {m}");
+        }
+    }
+
+    #[test]
     fn with_glyph_overrides_the_mask_char() {
         // Themeable mask glyph (`[theme].redacted_glyph`; the 4d seam).
         let r = redactor_for(&[]).with_glyph("#");
