@@ -49,7 +49,7 @@ use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
 use berserker::tools::skill::SkillTool;
 use berserker::tools::telegram::{
-    Notifier, NotifyEvent, PollerGuard, TgClient, TgHistoryTool, TgNotifyTool,
+    GLOBAL_CHANNEL, Notifier, NotifyEvent, PollerGuard, TgClient, TgHistoryTool, TgNotifyTool,
     spawn_telegram_poller,
 };
 use berserker::tools::{ToolCtx, ToolRegistry};
@@ -869,23 +869,38 @@ async fn spawn_inbound_poller(
     if !tc.inbound {
         return (None, None, None);
     }
-    // Drain + discard any queued backlog before the live poll begins (they stay in the
-    // relay `/history`). Best-effort: a transient failure just means the first poll will
-    // see them — log and carry on rather than block inbound.
-    let discarded = c.discard_stale().await.unwrap_or_else(|e| {
-        tracing::info!(error = %e, "telegram discard-stale failed; continuing");
-        0
-    });
-    let (rx, guard) = spawn_telegram_poller(c.clone(), Duration::from_secs(tc.poll_secs));
+    // Poll the agent's own channel AND the relay's catch-all `global` (operator request
+    // 2026-10-28): un-prefixed Telegram messages land on `global`, so the operator need
+    // not remember the `berserker:` prefix. Deduped (if the channel already IS global).
+    let channels = inbound_channels(c.channel());
+    // Drain + discard each channel's queued backlog before the live poll begins (they stay
+    // in the relay `/history`). Best-effort per channel.
+    let discarded = c.discard_stale(&channels).await;
+    let (rx, guard) = spawn_telegram_poller(
+        c.clone(),
+        channels.clone(),
+        Duration::from_secs(tc.poll_secs),
+    );
     let mut note = format!(
-        "[telegram] inbound steering ON · channel '{}' · poll {}s",
-        c.channel(),
+        "[telegram] inbound steering ON · channels {} · poll {}s",
+        channels.join(", "),
         tc.poll_secs
     );
     if discarded > 0 {
         note.push_str(&format!(" · discarded {discarded} stale queued message(s)"));
     }
     (Some(rx), Some(guard), Some(note))
+}
+
+/// The channels the inbound poller drains: the agent's own channel plus the relay's
+/// catch-all [`GLOBAL_CHANNEL`] (so un-prefixed Telegram messages still reach the agent).
+/// Deduped, own channel first. Pure/testable.
+fn inbound_channels(own: &str) -> Vec<String> {
+    let mut chans = vec![own.to_string()];
+    if own != GLOBAL_CHANNEL {
+        chans.push(GLOBAL_CHANNEL.to_string());
+    }
+    chans
 }
 
 /// Fold any operator messages the background Telegram poller (5g-iii) queued into
@@ -2789,6 +2804,14 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2.0 KB");
         assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn inbound_channels_adds_global_and_dedups() {
+        assert_eq!(inbound_channels("berserker"), ["berserker", "global"]);
+        assert_eq!(inbound_channels("hunt-acme"), ["hunt-acme", "global"]);
+        // Already the catch-all ⇒ no duplicate.
+        assert_eq!(inbound_channels("global"), ["global"]);
     }
 
     #[tokio::test]

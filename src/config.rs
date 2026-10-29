@@ -76,7 +76,7 @@ pub struct TelegramConfig {
     pub url: String,
     /// The channel berserker posts/reads on (default `berserker`).
     pub channel: String,
-    /// Seconds between background inbound polls of the relay (default 60).
+    /// Seconds between background inbound polls of the relay (default 30).
     pub poll_secs: u64,
     /// Opt-in: run the background inbound-steering poller. Off by default (outbound
     /// `tg_notify` + `tg_history` are unaffected). Enabled by `--tg-inbound`, by
@@ -147,7 +147,7 @@ pub struct TelegramFile {
     pub channel: Option<String>,
     /// Set `false` to disable the Telegram integration (default on).
     pub enabled: Option<bool>,
-    /// Seconds between background inbound polls (default 60).
+    /// Seconds between background inbound polls (default 30).
     pub poll_secs: Option<u64>,
     /// Set `true` to opt in to the background inbound-steering poller (default off).
     pub inbound: Option<bool>,
@@ -182,7 +182,7 @@ pub struct Overrides {
     pub no_telegram: bool,
     /// `--tg-inbound`; opt in to the background inbound-steering poller (off by default).
     pub tg_inbound: bool,
-    /// `--tg-poll <secs>`; background inbound poll interval (default 60). Setting it
+    /// `--tg-poll <secs>`; background inbound poll interval (default 30). Setting it
     /// implies `--tg-inbound`.
     pub tg_poll: Option<u64>,
 }
@@ -336,7 +336,7 @@ impl Config {
                 .or_else(|| get_env("BERSERKER_TG_POLL").and_then(|s| s.parse().ok()))
                 .or(file.telegram.poll_secs)
                 .filter(|&s| s > 0)
-                .unwrap_or(60);
+                .unwrap_or(30);
             // Inbound steering is OPT-IN (off by default). Enabled only by `--tg-inbound`,
             // by `--tg-poll` (CLI poll implies inbound), or by `[telegram].inbound = true`.
             // Deliberately NOT enabled by env: `$BERSERKER_TG_POLL` sets the interval only,
@@ -873,7 +873,7 @@ mod tests {
         let tg = cfg.telegram.expect("telegram active by default");
         assert_eq!(tg.channel, "berserker");
         assert_eq!(tg.url, "http://127.0.0.1:5000");
-        assert_eq!(tg.poll_secs, 60);
+        assert_eq!(tg.poll_secs, 30);
         // Inbound steering is opt-in: off unless explicitly requested.
         assert!(!tg.inbound, "inbound must be off by default");
     }
@@ -893,7 +893,7 @@ mod tests {
         .telegram
         .unwrap();
         assert!(tg.inbound);
-        assert_eq!(tg.poll_secs, 60);
+        assert_eq!(tg.poll_secs, 30);
 
         // --tg-poll implies --tg-inbound (and sets the interval).
         let tg = Config::resolve(

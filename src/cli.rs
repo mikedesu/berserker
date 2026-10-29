@@ -114,7 +114,7 @@ pub struct Cli {
     #[arg(long = "tg-inbound", global = true)]
     pub tg_inbound: bool,
 
-    /// Seconds between background inbound polls of the Telegram relay (default 60).
+    /// Seconds between background inbound polls of the Telegram relay (default 30).
     /// Setting this implies `--tg-inbound`.
     #[arg(long = "tg-poll", global = true, value_name = "SECS")]
     pub tg_poll: Option<u64>,

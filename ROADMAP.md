@@ -1436,11 +1436,21 @@ while berserker was **down** got replayed into the current run as live steering.
       scope. *(Open question for the operator: whether the relay can route an operator message to
       a chosen channel; if it only feeds one default channel, per-agent inbound isn't addressable
       regardless.)*
+- [x] **Follow-up (operator, 2026-10-29): poll the agent's channel AND the catch-all
+      `global`.** The relay routes un-prefixed operator messages to `global`, so the poller
+      now drains `{own_channel, global}` (deduped; `inbound_channels` in `main.rs`;
+      `GLOBAL_CHANNEL` const) — the operator need not remember the `berserker:` prefix.
+      `poll_inbound`/`drain` became per-channel `poll_channel`/`drain_channel`;
+      `spawn_telegram_poller` + `discard_stale` take the channel set. The startup line now
+      reads `channels berserker, global`. **Caveat:** draining `global` is still single-consumer
+      (a 2nd agent on `global` would race) — the cursor model (parked) is the real multi-consumer
+      fix. Also bumped the **default `poll_secs` 60 → 30**.
 - [x] Tests: config resolve (opt-in off by default; on via `--tg-inbound` / `--tg-poll`-implies
-      / `[telegram].inbound`; env poll sets interval but does **not** enable); `spawn_inbound_poller`
-      off-paths (no client, and client-present-but-inbound-off) return `(None, None, None)` with
-      **no network touched**. The enabled path (`discard_stale` + live poll) is operator-run (the
-      suite has no mock relay, matching 5f/5g-i/iii).
+      / `[telegram].inbound`; env poll sets interval but does **not** enable; default 30);
+      `inbound_channels` adds `global` + dedups; `spawn_inbound_poller` off-paths (no client, and
+      client-present-but-inbound-off) return `(None, None, None)` with **no network touched**. The
+      enabled path (`discard_stale` + live poll) is operator-run (the suite has no mock relay,
+      matching 5f/5g-i/iii).
 - **Done when:** a default `berserker hunt`/`loop`/`run` does **not** poll or inject Telegram
       unless `--tg-inbound`/`--tg-poll` is given; when enabled, the pre-run backlog is discarded,
       a startup line names the channel, and only in-run replies steer. ✅ MET (code-complete +

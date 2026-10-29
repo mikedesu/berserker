@@ -39,6 +39,10 @@ use super::{Tool, ToolCtx, ToolError};
 pub const DEFAULT_RELAY_URL: &str = "http://127.0.0.1:5000";
 /// The channel berserker posts on when none is configured.
 pub const DEFAULT_CHANNEL: &str = "berserker";
+/// The relay's catch-all channel. The relay routes un-prefixed operator messages (no
+/// `channel:` prefix) here, so the inbound poller drains it alongside the agent's own
+/// channel by default — the operator need not remember the `berserker:` prefix.
+pub const GLOBAL_CHANNEL: &str = "global";
 
 /// Minimum spacing between requests for a given rate (requests/second).
 /// `rate <= 0` disables pacing.
@@ -318,14 +322,14 @@ impl TgClient {
         }
     }
 
-    /// `POST /messages/drain?channel=` — consume this agent's queued inbound messages
+    /// `POST /messages/drain?channel=<ch>` — consume a channel's queued inbound messages
     /// (they stay in the archive). Returns the drained body on success.
-    async fn drain(&self) -> Result<String, ToolError> {
+    async fn drain_channel(&self, ch: &str) -> Result<String, ToolError> {
         self.pace().await;
         let resp = self
             .http
             .post(self.url("/messages/drain"))
-            .query(&[("channel", self.channel.as_str())])
+            .query(&[("channel", ch)])
             .send()
             .await
             .map_err(|e| ToolError::Exec(format!("telegram relay POST /messages/drain: {e}")))?;
@@ -344,28 +348,38 @@ impl TgClient {
         Ok(body)
     }
 
-    /// Poll for queued inbound operator messages: `GET /messages?channel=` → parse the
-    /// texts; if any, `POST /messages/drain` (consume them — they stay in `/history`).
-    /// Returns the texts (possibly empty). Drives the background [`spawn_telegram_poller`];
-    /// the agent does not pull inbound itself.
-    pub async fn poll_inbound(&self) -> Result<Vec<String>, ToolError> {
+    /// Poll one channel for queued inbound operator messages: `GET /messages?channel=<ch>`
+    /// → parse the texts; if any, drain them (consumed — they stay in `/history`). Returns
+    /// the texts (possibly empty). Drives the background [`spawn_telegram_poller`], which
+    /// polls the agent's channel **and** the catch-all [`GLOBAL_CHANNEL`].
+    pub async fn poll_channel(&self, ch: &str) -> Result<Vec<String>, ToolError> {
         let body = self
-            .get("/messages", &[("channel", self.channel.clone())])
+            .get("/messages", &[("channel", ch.to_string())])
             .await?;
         let texts = parse_inbound(&body);
         if !texts.is_empty() {
-            let _ = self.drain().await?;
+            let _ = self.drain_channel(ch).await?;
         }
         Ok(texts)
     }
 
-    /// Drain and **discard** any currently-queued inbound messages for this channel,
-    /// returning how many were discarded. Called once at inbound-poller startup (opt-in,
-    /// Slice 5g-iv) so a backlog from a previous session — or from while berserker was
-    /// down — is **not** replayed as live steering; only messages sent during this run are
-    /// injected. Discarded messages remain in the relay `/history`.
-    pub async fn discard_stale(&self) -> Result<usize, ToolError> {
-        self.poll_inbound().await.map(|texts| texts.len())
+    /// Drain and **discard** the queued backlog on each of `channels`, returning the total
+    /// discarded. Called once at inbound-poller startup (opt-in, Slice 5g-iv) so a backlog
+    /// from a previous session — or from while berserker was down — is **not** replayed as
+    /// live steering; only messages sent during this run are injected. Discarded messages
+    /// remain in the relay `/history`. Best-effort per channel: a channel that errors is
+    /// skipped (counted as 0), never aborting the others.
+    pub async fn discard_stale(&self, channels: &[String]) -> usize {
+        let mut n = 0;
+        for ch in channels {
+            match self.poll_channel(ch).await {
+                Ok(texts) => n += texts.len(),
+                Err(e) => {
+                    tracing::info!(channel = ch, error = %e, "telegram discard-stale failed; continuing")
+                }
+            }
+        }
+        n
     }
 }
 
@@ -574,14 +588,17 @@ impl Drop for PollerGuard {
     }
 }
 
-/// Spawn a background task that polls the relay for inbound operator messages every
-/// `interval` and forwards their texts over the returned channel — **separate from the
-/// agent loop** (the operator-steering half of 5g; the agent is *pushed to*, not polling).
-/// Drain-on-poll: consumed messages still live in the relay `/history`. Best-effort — an
-/// error warns once, then the task keeps polling quietly. The returned [`PollerGuard`]
-/// aborts the task on drop; a closed receiver also ends it.
+/// Spawn a background task that polls the relay for inbound operator messages on each of
+/// `channels` every `interval` and forwards their texts over the returned channel —
+/// **separate from the agent loop** (the operator-steering half of 5g; the agent is
+/// *pushed to*, not polling). `channels` is typically the agent's own channel plus the
+/// catch-all [`GLOBAL_CHANNEL`], so an un-prefixed message still arrives. Drain-on-poll:
+/// consumed messages still live in the relay `/history`. Best-effort — an error warns once,
+/// then the task keeps polling quietly. The returned [`PollerGuard`] aborts the task on
+/// drop; a closed receiver also ends it.
 pub fn spawn_telegram_poller(
     client: std::sync::Arc<TgClient>,
+    channels: Vec<String>,
     interval: Duration,
 ) -> (mpsc::UnboundedReceiver<String>, PollerGuard) {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -589,21 +606,23 @@ pub fn spawn_telegram_poller(
         let mut warned = false;
         loop {
             tokio::time::sleep(interval).await;
-            match client.poll_inbound().await {
-                Ok(texts) => {
-                    for t in texts {
-                        // Receiver dropped ⇒ the run ended; stop polling.
-                        if tx.send(t).is_err() {
-                            return;
+            for ch in &channels {
+                match client.poll_channel(ch).await {
+                    Ok(texts) => {
+                        for t in texts {
+                            // Receiver dropped ⇒ the run ended; stop polling.
+                            if tx.send(t).is_err() {
+                                return;
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    if !warned {
-                        warned = true;
-                        eprintln!(
-                            "[telegram] inbound poll failed (further failures silenced): {e}"
-                        );
+                    Err(e) => {
+                        if !warned {
+                            warned = true;
+                            eprintln!(
+                                "[telegram] inbound poll failed (further failures silenced): {e}"
+                            );
+                        }
                     }
                 }
             }
