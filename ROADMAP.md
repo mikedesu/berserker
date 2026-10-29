@@ -1741,6 +1741,39 @@ nothing is lost. *(Added 2026-10-25.)*
   subsystem (persistence + a scheduler loop + run spawning + overlap/missed-tick policy) —
   Phase 7 capability, not a quick slice. Pairs with full-auto research + the 5g operator
   channel (schedule → hunt → Telegram notify).
+- **`/compact` — manual, on-demand compaction (operator note 2026-10-29; a big one).**
+  Compaction already exists but is **automatic only**: inside `Agent::run`, when
+  `budget.is_due(used)` (`used ≥ min(ceiling, compact_at)`) it folds the settled prefix into a
+  digest via `COMPACTION_INSTRUCTION`, persists it to the `digests` table, and re-anchors the
+  budget (tier-1 mechanical trim is the fallback; `[compacted]` is surfaced). **Missing: a
+  manual trigger** so the operator can fold *now*, below threshold — free up context before a
+  big step, or recover from a context-pressure stall — à la Claude Code / Codex / opencode (all
+  three ship a manual `/compact`). **NOT a tool call today** — the fold is harness-internal, so
+  (as the operator hit with Claude) you cannot prompt the model to compact. **Design (operator
+  2026-10-29): three surfaces over one `Agent::compact_now`, so compaction is also *promptable*
+  and *remote*:**
+  - Extract the inline fold in `Agent::run` into `Agent::compact_now(&mut messages) -> report`
+    (force a fold regardless of `is_due`, persist the digest, re-anchor, report tokens
+    before→after). The loop honors a **compact-requested flag** at its existing compaction
+    checkpoint (in addition to `is_due`).
+  - **`/compact` slash command** — operator-direct in the TUI (runs `compact_now` at the turn
+    boundary; surfaces `[compacted] N→M tok`).
+  - **`compact` tool** — model-callable. Tools can't mutate the conversation (`ToolCtx` + a
+    string result, no `&mut messages`), which is *why this is clean*: the tool **sets the
+    compact-requested flag** (shared `Arc<AtomicBool>`, like `RateDial`) and returns "scheduled";
+    the harness folds at the next turn boundary — never mid-turn. This makes compaction
+    promptable, incl. **remotely over Telegram** (an inbound "compact our chat" injects as a turn
+    → the model calls the tool → fold at boundary → `tg_notify` the result).
+  - **`context_usage` tool** — read-only; the model can't see its own context % today (the
+    `[context]` line goes to the display, not the model), so this returns `used / window (pct)`
+    (via a shared `Arc<AtomicU64>` last-used the loop updates). Lets the agent answer "how much
+    context have we used?" on request — e.g. over Telegram, the operator's stated flow:
+    *how much context?* → `context_usage` → reply 73% → *compact it* → `compact` → ~20%.
+  Medium-plus effort — reuses the fold machinery + digest store; the work is the
+  refactor-to-callable + the shared flags + two tools + the slash/TUI wiring + surfacing. The
+  fold needs a live LLM call (the summary). Candidate to **pull forward** — high-value for long
+  interactive/hunt sessions. (The auto-compaction `compact_at` threshold is already
+  `--compact-at` / `[provider].compact_at`.)
 - **Telegram channel model (cursor reads):** move relay reads from destructive drain to
   **cursor/`after_id`** reads so a `global` message can reach *all* agents (broadcast)
   and one agent can read/write *multiple* channels — obsoletes the drain + 5g-iv
