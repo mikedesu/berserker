@@ -353,6 +353,26 @@ pub fn hunt_system_note(goal: &str, read_only: bool) -> String {
     s
 }
 
+/// A user-turn framing for an interactive `/goal` hunt (TUI): the goal plus the hunt
+/// posture, injected as a message so an interactively-built session pursues the goal
+/// correctly **without** rebuilding the agent to add [`hunt_system_note`] / the park tool.
+/// The code-owned `StopEngine` still governs continue / pivot / act / done / blocked; this
+/// just orients the model (completion needs banked evidence; act over narrate; the
+/// outward-action doctrine). It is a normal user turn, not a code-owned system tail.
+pub fn goal_seed(goal: &str) -> String {
+    format!(
+        "GOAL — pursue this autonomously until you can PROVE it with banked, \
+         evidence-backed findings (you cannot complete it by assertion):\n\n    {}\n\n\
+         Each turn, take a CONCRETE action toward the goal (recon, fetch, read, test) \
+         rather than only planning; go deeper on a promising lead before dropping it; and \
+         record each confirmed result as a finding with its evidence. A code-owned stop \
+         engine runs above you and will ask for a short self-assessment after each turn.\n\n\
+         {}",
+        goal.trim(),
+        park_doctrine()
+    )
+}
+
 /// The ephemeral user turn appended (and immediately removed, never persisted) to
 /// request a structured self-assessment after each hunt iteration. The reply is
 /// parsed by [`parse_assessment`]; anything unparseable is treated fail-safe as
@@ -1063,6 +1083,22 @@ mod tests {
         assert!(w.contains("Telegram"), "names the source: {w}");
         assert!(w.contains("tg_notify"), "tells it how to reply: {w}");
         assert!(w.contains("get btc price"), "original body preserved: {w}");
+    }
+
+    #[test]
+    fn goal_seed_carries_goal_and_doctrine() {
+        let s = goal_seed("  find an IDOR in the orders API  ");
+        assert!(
+            s.contains("find an IDOR in the orders API"),
+            "goal missing: {s}"
+        );
+        assert!(s.contains("GOAL"), "goal framing missing: {s}");
+        assert!(
+            s.to_lowercase().contains("evidence"),
+            "evidence posture missing"
+        );
+        // The outward-action doctrine (park_doctrine) rides along.
+        assert!(s.to_uppercase().contains("NOTIFY"), "doctrine missing: {s}");
     }
 
     #[test]

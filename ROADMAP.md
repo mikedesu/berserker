@@ -1705,6 +1705,26 @@ nothing is lost. *(Added 2026-10-25.)*
 - **Capability:** parallel / **multi-agent** hunts; a **web dashboard**; richer
   evidence / report export; extend the 5g notifier/approver seam (more events,
   two-way steering from the operator channel).
+- **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
+  bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
+  **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned
+  `StopEngine` + dedicated assessment call + settlement, Slice 5b/5b-ii) — no relaunch.
+  `slash.rs`: `/goal` builtin + `SlashOutcome::StartGoal(String)` (bare `/goal` → a usage
+  Note). `tui.rs`: `PaletteRun::StartGoal`; the idle handler makes `auto` mutable and, on
+  StartGoal, sets `AutoConfig{budget: Budget::default() (unbounded — Ctrl-C/Esc stops; 10k
+  hard cap backstops), interval: None, hunt: true}`, flips `auto_active`/`app.auto`/`app.hunt`,
+  resets `tracker`/`engine`/`prev_banked`/`hunt_settle_hit`, seeds the goal as a user turn, and
+  runs; the existing hunt branch drives it, and loop-end resets `app.hunt=false` → back to
+  interactive. `autonomy::goal_seed(goal)` carries the goal + the outward-action doctrine as the
+  injected turn (**no agent rebuild** — so the `park` tool isn't present in a `/goal` hunt, which
+  is fine with the operator at the TUI). +3 tests. Live hunt is operator-run.
+- **`/schedule` + a cron-style scheduler (opencode parity; operator note 2026-10-29).** Run
+  a hunt/loop on a recurring schedule — a `berserker schedule` subcommand + a `/schedule`
+  slash command, backed by a `schedules` SQLite table and a timer/daemon that spawns runs
+  (shape analogous to Claude Code's CronCreate / CronList / CronDelete). A real new
+  subsystem (persistence + a scheduler loop + run spawning + overlap/missed-tick policy) —
+  Phase 7 capability, not a quick slice. Pairs with full-auto research + the 5g operator
+  channel (schedule → hunt → Telegram notify).
 - **Telegram channel model (cursor reads):** move relay reads from destructive drain to
   **cursor/`after_id`** reads so a `global` message can reach *all* agents (broadcast)
   and one agent can read/write *multiple* channels — obsoletes the drain + 5g-iv

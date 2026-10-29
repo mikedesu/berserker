@@ -33,6 +33,10 @@ pub struct SlashCommand {
 /// The always-present built-in commands (name, one-line summary).
 pub const BUILTINS: &[(&str, &str)] = &[
     ("help", "list the available slash commands"),
+    (
+        "goal",
+        "pursue a goal: run a goal-driven hunt in this session",
+    ),
     ("clear", "clear the input box"),
     ("skills", "list the loaded hunt-skills"),
     ("quit", "exit berserker"),
@@ -107,6 +111,9 @@ pub enum SlashOutcome {
     Quit,
     /// Submit this text to the model as a user turn (a skill's steering prompt).
     Steer(String),
+    /// Start a goal-driven hunt in the current session (`/goal <text>`). The string is
+    /// the goal. The TUI flips into hunt mode (the code-owned stop engine).
+    StartGoal(String),
     /// Not a recognized command — send the raw input to the model verbatim.
     SendLiteral,
 }
@@ -146,6 +153,17 @@ pub fn run_command(cmd: &SlashCommand, args: &str, cmds: &[SlashCommand]) -> Sla
             "quit" => SlashOutcome::Quit,
             "help" => SlashOutcome::Note(help_text(cmds)),
             "skills" => SlashOutcome::Note(skills_text(cmds)),
+            "goal" => {
+                let goal = args.trim();
+                if goal.is_empty() {
+                    SlashOutcome::Note(
+                        "usage: /goal <what to pursue> — e.g. /goal find an IDOR in the orders API"
+                            .to_string(),
+                    )
+                } else {
+                    SlashOutcome::StartGoal(goal.to_string())
+                }
+            }
             other => SlashOutcome::Note(format!("unknown built-in '/{other}'")),
         },
     }
@@ -291,6 +309,20 @@ mod tests {
             dispatch("/xss-hunt", &cmds),
             SlashOutcome::Steer("Use the \"xss-hunt\" skill now.".to_string())
         );
+    }
+
+    #[test]
+    fn dispatch_goal_starts_or_shows_usage() {
+        let cmds = registry();
+        assert_eq!(
+            dispatch("/goal find an IDOR in the orders API", &cmds),
+            SlashOutcome::StartGoal("find an IDOR in the orders API".to_string())
+        );
+        // Bare /goal → a usage note, not a hunt with an empty goal.
+        match dispatch("/goal", &cmds) {
+            SlashOutcome::Note(n) => assert!(n.contains("usage"), "{n}"),
+            other => panic!("expected usage Note, got {other:?}"),
+        }
     }
 
     #[test]

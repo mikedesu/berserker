@@ -625,6 +625,10 @@ impl App {
                 let _ = self.take_input(); // drop the command line; send the steer prompt
                 PaletteRun::Submit(text)
             }
+            SlashOutcome::StartGoal(goal) => {
+                let _ = self.take_input(); // drop the `/goal …` command line
+                PaletteRun::StartGoal(goal)
+            }
             SlashOutcome::SendLiteral => PaletteRun::Submit(self.take_input()),
         }
     }
@@ -635,6 +639,9 @@ enum PaletteRun {
     Quit,
     /// Send this text to the model as a user turn.
     Submit(String),
+    /// Start a goal-driven hunt in this session (`/goal <text>`): the run loop flips into
+    /// hunt mode and seeds the goal.
+    StartGoal(String),
     /// Already applied in place (a note printed / the input cleared).
     Handled,
 }
@@ -1329,7 +1336,7 @@ pub async fn run<P: Provider>(
         channel,
         model,
         log,
-        auto,
+        mut auto,
         skills,
         notifier,
         mut tg_inbound,
@@ -1705,6 +1712,9 @@ pub async fn run<P: Provider>(
                     Role::Prompt,
                     format!("{kind} ended ({reason}) — type to continue, Ctrl-C/Esc to quit"),
                 );
+                // Back to a plain interactive session (so a `/goal` hunt that ends, or a
+                // launched hunt dropping to interactive, shows the normal title/footer).
+                app.hunt = false;
             }
 
             app.mode = Mode::Idle;
@@ -1763,6 +1773,34 @@ pub async fn run<P: Provider>(
                             PaletteRun::Quit => break 'outer,
                             PaletteRun::Submit(text) if !text.trim().is_empty() => {
                                 submit_turn(&mut app, &recorder, messages, text);
+                                pending_turn = true;
+                            }
+                            PaletteRun::StartGoal(goal) => {
+                                // Flip this interactive session into a goal-driven hunt,
+                                // reusing the 5b StopEngine loop below. Unbounded budget —
+                                // Ctrl-C/Esc stops it; the 10k hard cap backstops a runaway.
+                                let budget = Budget::default();
+                                auto = Some(AutoConfig {
+                                    budget,
+                                    interval: None,
+                                    hunt: true,
+                                });
+                                auto_active = true;
+                                app.auto = true;
+                                app.hunt = true;
+                                tracker = Tracker::new(budget);
+                                engine = StopEngine::new();
+                                prev_banked = 0;
+                                hunt_settle_hit = None;
+                                app.status = Some("hunt — iteration 1 running".to_string());
+                                // Seed the goal + doctrine as a normal user turn (no agent
+                                // rebuild); the stop engine governs the rest.
+                                submit_turn(
+                                    &mut app,
+                                    &recorder,
+                                    messages,
+                                    crate::autonomy::goal_seed(&goal),
+                                );
                                 pending_turn = true;
                             }
                             PaletteRun::Submit(_) | PaletteRun::Handled => {}
@@ -2883,6 +2921,19 @@ mod tests {
             }
             _ => panic!("expected a steering submit"),
         }
+    }
+
+    #[test]
+    fn palette_run_starts_a_goal() {
+        match with_commands("/goal find an IDOR in the API").palette_run() {
+            PaletteRun::StartGoal(g) => assert_eq!(g, "find an IDOR in the API"),
+            _ => panic!("expected StartGoal"),
+        }
+        // Bare /goal shows usage (handled in place), does not start an empty-goal hunt.
+        assert!(matches!(
+            with_commands("/goal").palette_run(),
+            PaletteRun::Handled
+        ));
     }
 
     #[test]
