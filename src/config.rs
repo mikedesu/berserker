@@ -78,6 +78,10 @@ pub struct TelegramConfig {
     pub channel: String,
     /// Seconds between background inbound polls of the relay (default 60).
     pub poll_secs: u64,
+    /// Opt-in: run the background inbound-steering poller. Off by default (outbound
+    /// `tg_notify` + `tg_history` are unaffected). Enabled by `--tg-inbound`, by
+    /// `--tg-poll` (which implies it), or by `[telegram].inbound = true`.
+    pub inbound: bool,
 }
 
 /// The on-disk `config.toml` shape. Everything optional so a partial (or
@@ -145,6 +149,8 @@ pub struct TelegramFile {
     pub enabled: Option<bool>,
     /// Seconds between background inbound polls (default 60).
     pub poll_secs: Option<u64>,
+    /// Set `true` to opt in to the background inbound-steering poller (default off).
+    pub inbound: Option<bool>,
 }
 
 /// CLI overrides passed into resolution.
@@ -174,7 +180,10 @@ pub struct Overrides {
     pub tg_url: Option<String>,
     /// `--no-telegram`; disable the Telegram integration entirely.
     pub no_telegram: bool,
-    /// `--tg-poll <secs>`; background inbound poll interval (default 60).
+    /// `--tg-inbound`; opt in to the background inbound-steering poller (off by default).
+    pub tg_inbound: bool,
+    /// `--tg-poll <secs>`; background inbound poll interval (default 60). Setting it
+    /// implies `--tg-inbound`.
     pub tg_poll: Option<u64>,
 }
 
@@ -328,10 +337,17 @@ impl Config {
                 .or(file.telegram.poll_secs)
                 .filter(|&s| s > 0)
                 .unwrap_or(60);
+            // Inbound steering is OPT-IN (off by default). Enabled only by `--tg-inbound`,
+            // by `--tg-poll` (CLI poll implies inbound), or by `[telegram].inbound = true`.
+            // Deliberately NOT enabled by env: `$BERSERKER_TG_POLL` sets the interval only,
+            // never flips inbound on.
+            let inbound =
+                cli.tg_inbound || cli.tg_poll.is_some() || file.telegram.inbound == Some(true);
             Some(TelegramConfig {
                 url,
                 channel,
                 poll_secs,
+                inbound,
             })
         };
 
@@ -858,6 +874,71 @@ mod tests {
         assert_eq!(tg.channel, "berserker");
         assert_eq!(tg.url, "http://127.0.0.1:5000");
         assert_eq!(tg.poll_secs, 60);
+        // Inbound steering is opt-in: off unless explicitly requested.
+        assert!(!tg.inbound, "inbound must be off by default");
+    }
+
+    #[test]
+    fn telegram_inbound_opt_in_sources() {
+        // --tg-inbound enables it.
+        let tg = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                tg_inbound: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert!(tg.inbound);
+        assert_eq!(tg.poll_secs, 60);
+
+        // --tg-poll implies --tg-inbound (and sets the interval).
+        let tg = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                tg_poll: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert!(tg.inbound, "--tg-poll must imply inbound");
+        assert_eq!(tg.poll_secs, 10);
+
+        // [telegram].inbound = true enables it from the file.
+        let file = FileConfig {
+            telegram: TelegramFile {
+                inbound: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tg = Config::resolve(file, |_| None, Overrides::default())
+            .unwrap()
+            .telegram
+            .unwrap();
+        assert!(tg.inbound);
+    }
+
+    #[test]
+    fn telegram_poll_env_does_not_enable_inbound() {
+        // $BERSERKER_TG_POLL sets the interval but must NOT flip inbound on (no env
+        // enable, by construction — only CLI/file enable).
+        let tg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_TG_POLL", "5")]),
+            Overrides::default(),
+        )
+        .unwrap()
+        .telegram
+        .unwrap();
+        assert_eq!(tg.poll_secs, 5);
+        assert!(!tg.inbound, "env poll interval must not enable inbound");
     }
 
     #[test]
@@ -895,6 +976,7 @@ mod tests {
                 channel: Some("filechan".into()),
                 enabled: None,
                 poll_secs: None,
+                inbound: None,
             },
             ..Default::default()
         };

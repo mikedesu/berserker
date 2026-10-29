@@ -96,6 +96,18 @@ const CODE_EXTENSIONS: &[&str] = &[
 // masked is decided by [`looks_secret`] in the replacement closure.
 const SECRET_PATTERN: &str = r"[A-Za-z0-9+/_=-]{20,}";
 
+// Absolute directory path (`/etc`, `/mnt/tmp`, `/usr/local/bin`). Group 1 is the char
+// before the leading slash (start-of-string or a non-word char), re-emitted so the path's
+// slash must begin at a boundary — `and/or`, `TCP/IP`, `read/write` (a slash after a word
+// char) are left alone. Group 2 is the path itself (one or more `/segment`), masked whole.
+const PATH_PATTERN: &str = r"(^|[^\w])(/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)";
+
+// Filename-shaped token: a name plus one or more dotted parts (`main.rs`, `report.pdf`,
+// `app.min.js`). A broad shape; [`looks_like_filename`] in the closure rejects prose
+// abbreviations (`e.g`, `i.e`) and version numbers (`1.2.3`). Under `--redacted` this masks
+// filenames the host pass deliberately spares (livestream safety; operator request).
+const FILE_PATTERN: &str = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+";
+
 // Mangle tolerance between characters of a custom word: zero-or-more of the common
 // obfuscation separators (whitespace, dot, underscore, hyphen).
 const MANGLE_SEP: &str = r"[\s._-]*";
@@ -119,6 +131,10 @@ enum Kind {
     Host,
     Secret,
     Program,
+    /// An absolute directory path (`/etc`, `/mnt/tmp`).
+    Path,
+    /// A filename-shaped token (`main.rs`, `report.pdf`).
+    File,
     /// A verbatim run of the operator's own submitted input (see [`OperatorTerms`]).
     Operator,
 }
@@ -136,6 +152,8 @@ impl Kind {
             Kind::Host => "HOST",
             Kind::Secret => "SECRET",
             Kind::Program => "NAME",
+            Kind::Path => "PATH",
+            Kind::File => "FILE",
             Kind::Operator => "INPUT",
         }
     }
@@ -156,6 +174,22 @@ fn is_code_file(host_match: &str) -> bool {
         Some(ext) => CODE_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)),
         None => false,
     }
+}
+
+/// Whether a [`FILE_PATTERN`] match really looks like a filename, as opposed to a prose
+/// abbreviation (`e.g`, `i.e`) or a version number (`1.2.3`). The final extension must be
+/// 1–10 chars and contain a letter; and a `X.Y` where both the base and the extension are a
+/// single char is rejected (so `e.g`/`i.e`/`U.S` survive while `a.py`/`main.rs` do not).
+fn looks_like_filename(m: &str) -> bool {
+    let Some((base, ext)) = m.rsplit_once('.') else {
+        return false;
+    };
+    let ext_len = ext.chars().count();
+    if !(1..=10).contains(&ext_len) || !ext.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let base_short = base.chars().filter(|c| *c != '.').count() <= 1;
+    !(base_short && ext_len <= 1)
 }
 
 /// How a detected span is rewritten. [`Redactor::apply`] walks the detector
@@ -280,7 +314,9 @@ struct OperatorTerms {
 pub struct Redactor {
     passes: Vec<(Kind, Regex)>,
     ipv6: Regex,
+    path: Regex,
     host: Regex,
+    file: Regex,
     secret: Regex,
     seeds: Option<Regex>,
     extra: Option<Regex>,
@@ -336,6 +372,15 @@ impl Redactor {
                 .replace_all(&out, |c: &Captures| rep.replace(kind, &c[0]))
                 .into_owned();
         }
+        // Absolute directory paths (`/etc`, `/mnt/tmp`): mask the whole path, preserving
+        // the char before its leading slash (so a slash after a word char — `and/or`,
+        // `TCP/IP` — is left alone). Runs after URLs so a URL's own path is not re-grabbed.
+        out = self
+            .path
+            .replace_all(&out, |c: &Captures| {
+                format!("{}{}", &c[1], rep.replace(Kind::Path, &c[2]))
+            })
+            .into_owned();
         // IPv6: reject identifier context (captured neighbors) and non-addresses;
         // preserve the neighbor chars, redact only the validated address.
         out = self
@@ -360,6 +405,20 @@ impl Redactor {
                     m.to_string()
                 } else {
                     rep.replace(Kind::Host, m)
+                }
+            })
+            .into_owned();
+        // Filenames (`<name>.<ext>`): mask anything filename-shaped — including the
+        // code/config files the host pass deliberately spared (livestream safety; operator
+        // request). `looks_like_filename` lets prose abbreviations + version numbers through.
+        out = self
+            .file
+            .replace_all(&out, |c: &Captures| {
+                let m = &c[0];
+                if looks_like_filename(m) {
+                    rep.replace(Kind::File, m)
+                } else {
+                    m.to_string()
                 }
             })
             .into_owned();
@@ -529,7 +588,9 @@ pub fn build(seeds: &BTreeSet<String>, extra_words: &[String]) -> Redactor {
     Redactor {
         passes,
         ipv6: Regex::new(IPV6_PATTERN).expect("static IPv6 pattern is valid"),
+        path: Regex::new(PATH_PATTERN).expect("static path pattern is valid"),
         host: Regex::new(HOST_PATTERN).expect("static host pattern is valid"),
+        file: Regex::new(FILE_PATTERN).expect("static file pattern is valid"),
         secret: Regex::new(SECRET_PATTERN).expect("static secret pattern is valid"),
         seeds: build_seed_regex(seeds),
         extra: build_extra_regex(extra_words),
@@ -794,20 +855,66 @@ mod tests {
     }
 
     #[test]
-    fn host_detector_spares_code_file_extensions() {
+    fn code_and_config_filenames_are_masked() {
+        // Operator request (2026-10-28): under redaction every filename-shaped token is
+        // masked (livestream safety), including the code/config files the host pass spares.
+        // The host spare now only keeps them off the HOST label; the FILE pass masks them.
         let r = redactor_for(&[]);
-        for src in [
-            "edit main.rs now",
-            "see Cargo.toml and Cargo.lock",
-            "the README.md file",
-            "src/config.rs:126",
-            "load settings.json",
+        for (src, leak) in [
+            ("edit main.rs now", "main.rs"),
+            ("see Cargo.toml here", "Cargo.toml"),
+            ("the README.md file", "README.md"),
+            ("load settings.json", "settings.json"),
         ] {
-            assert_eq!(r.mask(src), src, "code file masked: {src:?}");
+            let m = r.mask(src);
+            assert!(!m.contains(leak), "filename leaked: {src:?} -> {m:?}");
+            assert_eq!(
+                m.chars().count(),
+                src.chars().count(),
+                "width changed: {m:?}"
+            );
         }
         // Real hostnames (non-code TLDs) still mask.
         assert_fully_masked(&r, "api.acme.com");
         assert_fully_masked(&r, "evil.net");
+    }
+
+    #[test]
+    fn masks_absolute_directory_paths() {
+        let r = redactor_for(&[]);
+        for p in ["/etc", "/mnt/tmp", "/usr/local/bin", "/var/log/syslog"] {
+            assert_fully_masked(&r, p);
+        }
+        // Surrounding text + the char before the path are preserved.
+        let m = r.mask("cd /mnt/tmp done");
+        assert!(
+            !m.contains("/mnt") && !m.contains("tmp"),
+            "path leaked: {m}"
+        );
+        assert!(m.starts_with("cd ") && m.ends_with(" done"), "{m}");
+        assert_eq!(m.chars().count(), "cd /mnt/tmp done".chars().count());
+    }
+
+    #[test]
+    fn path_detector_leaves_word_slashes_alone() {
+        // A slash after a word char is not a path boundary.
+        let r = redactor_for(&[]);
+        for s in ["and/or", "TCP/IP", "read/write access", "either/or"] {
+            assert_eq!(r.mask(s), s, "false path mask: {s:?}");
+        }
+    }
+
+    #[test]
+    fn masks_filenames_but_spares_prose_and_versions() {
+        let r = redactor_for(&[]);
+        for f in ["main.rs", "report.pdf", "app.min.js", "data.v2", "a.py"] {
+            let m = r.mask(&format!("x {f} y"));
+            assert!(!m.contains(f), "filename leaked: {f} -> {m}");
+        }
+        // Prose abbreviations + version numbers are not filename-shaped enough → survive.
+        for s in ["e.g", "i.e", "U.S", "1.2.3", "v1.2", "3.14"] {
+            assert_eq!(r.mask(s), s, "false filename mask: {s:?}");
+        }
     }
 
     #[test]

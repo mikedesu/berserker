@@ -231,6 +231,10 @@ pub struct App {
     error: Option<String>,
     /// Render answer blocks as formatted markdown (off ⇒ raw text; `--no-markdown`).
     markdown: bool,
+    /// Show `[thinking]` reasoning blocks. Off (`--no-thinking`, and the default under
+    /// `--redacted`) hides them from the display — reasoning is the leakiest surface for a
+    /// livestream — while the model + session store keep full fidelity.
+    show_thinking: bool,
     /// The redaction chokepoint. When on, every rendered agent-sourced line routes
     /// through it (whole-line, markdown bypassed) and the title gains the badge;
     /// off ⇒ pure pass-through. Shared (`Arc`) so it is the one sink for the TUI.
@@ -294,6 +298,7 @@ impl Default for App {
             input: fresh_input(),
             error: None,
             markdown: true,
+            show_thinking: true,
             channel: Arc::new(RedactionChannel::disabled()),
             usage: Usage::default(),
             model: String::new(),
@@ -708,21 +713,11 @@ fn fits(area: Rect) -> bool {
 // Rendering
 // ---------------------------------------------------------------------------
 
+/// Role styling for the TUI, from the active theme (Phase 6a) — the same source the CLI
+/// sink uses, so one `theme.toml` recolors both. (Decorative chrome — borders, the footer
+/// dim, markdown emphasis — stays hardcoded for now; theming it is a 6b follow-on.)
 fn role_style(role: Role) -> Style {
-    let color = match role {
-        Role::ToolCall => Color::Cyan,
-        Role::Ok => Color::Green,
-        Role::Error | Role::Blocked => Color::Red,
-        Role::Prompt => Color::Yellow,
-        Role::Dim => Color::DarkGray,
-        Role::Usage => Color::Magenta,
-    };
-    let style = Style::default().fg(color);
-    if role == Role::Blocked {
-        style.add_modifier(Modifier::BOLD)
-    } else {
-        style
-    }
+    crate::style::active().role(role).ratatui()
 }
 
 /// Clamp a from-bottom scroll to `[0, max]` and convert to a top offset that keeps
@@ -774,9 +769,14 @@ fn conversation_text(app: &App) -> Text<'static> {
                 lines.push(Line::raw(""));
             }
             ConvKind::Thinking => {
-                lines.push(Line::styled("[thinking]", dim));
-                for l in block.text.lines() {
-                    lines.push(Line::styled(line_of(l), dim));
+                // Hidden when thinking display is off (default under `--redacted`): the
+                // reasoning stream is the leakiest surface for a livestream. Full fidelity
+                // is still in the session store / log.
+                if app.show_thinking {
+                    lines.push(Line::styled("[thinking]", dim));
+                    for l in block.text.lines() {
+                        lines.push(Line::styled(line_of(l), dim));
+                    }
                 }
             }
             ConvKind::Answer => {
@@ -1223,6 +1223,9 @@ pub struct AutoConfig {
 pub struct TuiConfig {
     pub recorder: Option<Arc<dyn Recorder>>,
     pub markdown: bool,
+    /// Show `[thinking]` blocks in the conversation pane. `false` (e.g. the `--redacted`
+    /// default) hides them from the display; the model + store keep full fidelity.
+    pub show_thinking: bool,
     pub channel: Arc<RedactionChannel>,
     pub model: String,
     pub log: Option<LogSink>,
@@ -1236,8 +1239,12 @@ pub struct TuiConfig {
     /// Inactive (Telegram off / relay down) ⇒ every send is a no-op.
     pub notifier: crate::tools::telegram::Notifier,
     /// Inbound operator messages from the background Telegram poller (Slice 5g-iii),
-    /// injected as a user turn when the TUI is idle. `None` ⇒ Telegram off (never fires).
+    /// injected as a user turn when the TUI is idle. `None` ⇒ inbound off (never fires).
     pub tg_inbound: Option<mpsc::UnboundedReceiver<String>>,
+    /// One-line startup note for the opt-in inbound poller (Slice 5g-iv): names the
+    /// channel + poll interval + any discarded stale count, shown in the activity pane so
+    /// the enabled poller is never silent. `None` ⇒ inbound off (nothing shown).
+    pub tg_startup_note: Option<String>,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -1318,6 +1325,7 @@ pub async fn run<P: Provider>(
     let TuiConfig {
         recorder,
         markdown,
+        show_thinking,
         channel,
         model,
         log,
@@ -1325,11 +1333,13 @@ pub async fn run<P: Provider>(
         skills,
         notifier,
         mut tg_inbound,
+        tg_startup_note,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
     let mut app = App::new();
     app.markdown = markdown;
+    app.show_thinking = show_thinking;
     app.channel = channel;
     app.model = model;
     app.log = log;
@@ -1359,10 +1369,24 @@ pub async fn run<P: Provider>(
     {
         app.push_user(seed);
     }
+    // Surface the opt-in inbound poller (Slice 5g-iv) in the activity pane before the
+    // first frame, so an enabled poller is never silent (a pre-alt-screen stderr line
+    // would be swallowed by the alternate screen).
+    if let Some(note) = tg_startup_note {
+        app.note(Role::Prompt, &note);
+    }
     let mut guard = TerminalGuard::new()?;
     let mut input = EventStream::new();
     let mut summary = TurnsSummary::default();
-    let mut pending_turn = true; // the seed task is an unanswered user message
+    // The seed task (if any) is an unanswered user message; bare `berserker` starts with
+    // an empty transcript, so it opens idle and waits for the first typed turn. The
+    // default mode is Running (for the seed-task path, which runs a turn immediately);
+    // with no seed we must flip to Idle up front, or the input editor stays hidden and
+    // keys are classified as Running no-ops (a frozen-looking TUI).
+    let mut pending_turn = !messages.is_empty();
+    if !pending_turn {
+        app.mode = Mode::Idle;
+    }
 
     guard.draw(&app)?;
 
@@ -1697,7 +1721,10 @@ pub async fn run<P: Provider>(
                 match maybe_tg {
                     Some(text) => {
                         app.disarm_quit();
-                        submit_turn(&mut app, &recorder, messages, text);
+                        // Tag the provenance so the agent replies over Telegram (the
+                        // operator is remote), not just in this local conversation.
+                        let tagged = crate::autonomy::wrap_telegram_inbound(&text);
+                        submit_turn(&mut app, &recorder, messages, tagged);
                         pending_turn = true;
                     }
                     None => tg_inbound = None, // poller ended; stop racing it
@@ -2407,6 +2434,44 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    #[test]
+    fn no_seed_start_renders_idle_not_running() {
+        // Bare `berserker` opens with an empty transcript; `tui::run` flips to Idle up
+        // front (the fix for the frozen Running-mode TUI). The footer must show the
+        // interactive hint, not the "working…" turn-in-flight line.
+        let mut app = App::new();
+        app.mode = Mode::Idle; // what `tui::run` sets when there is no seed task
+        let s = frame_string(&app, 80, 24);
+        assert!(s.contains("Enter send"), "idle footer hint missing: {s}");
+        assert!(
+            !s.contains("working"),
+            "a no-seed start must not look like a running turn: {s}"
+        );
+    }
+
+    #[test]
+    fn thinking_hidden_when_show_thinking_off() {
+        // `--no-thinking` (and the `--redacted` default) hides reasoning from the display.
+        let mut app = App::new();
+        app.show_thinking = false;
+        app.apply(UiEvent::Reasoning("secret reasoning".into()));
+        let s = flatten(&conversation_text(&app));
+        assert!(!s.contains("[thinking]"), "thinking label shown: {s}");
+        assert!(
+            !s.contains("secret reasoning"),
+            "thinking content leaked: {s}"
+        );
+
+        // Shown by default.
+        let mut on = App::new();
+        on.apply(UiEvent::Reasoning("secret reasoning".into()));
+        let s2 = flatten(&conversation_text(&on));
+        assert!(
+            s2.contains("[thinking]") && s2.contains("secret reasoning"),
+            "thinking should show by default: {s2}"
+        );
     }
 
     #[test]

@@ -1406,6 +1406,46 @@ lives in the relay `/history` if berserker exits).
   Telegram → berserker actions it and replies, no `tg_read` in the task, no new mode. ✅ MET
   (code-complete + green; the live round-trip is operator-run).
 
+**Slice 5g-iv — inbound poller is opt-in + discards stale backlog + surfaces loudly.** ✅
+**DONE (uncommitted; 349 lib + 11 bin tests, `clippy -D` + `fmt` clean).** Fixes the footgun
+the operator hit 2026-10-27: 5g-iii's poller was **default-on + silent**, and its first
+`GET /messages` grabbed the **whole queued backlog** — messages from a *prior* session or from
+while berserker was **down** got replayed into the current run as live steering. **Decision
+(operator, 2026-10-28, AskUserQuestion): opt-in, default off.**
+- [x] **Opt-in.** New `--tg-inbound` (global bool); `TelegramConfig.inbound` +
+      `[telegram].inbound` + the enable rule in `Config::resolve`: `inbound = --tg-inbound ‖
+      --tg-poll-is-set ‖ [telegram].inbound = true`. **CLI `--tg-poll` implies `--tg-inbound`**
+      (setting an interval means you want inbound). **NOT enabled by env** — `$BERSERKER_TG_POLL`
+      sets the interval only, never flips inbound on. Outbound `tg_notify` + `tg_history` stay
+      default-on, untouched.
+- [x] **Discard stale on enable.** `TgClient::discard_stale() -> usize` (`GET /messages` → count
+      → `POST /messages/drain`, texts discarded; they stay in `/history`). `spawn_inbound_poller`
+      is now **async**: when inbound is on + the relay is live, it drains the backlog *before*
+      spawning the live poller, so only messages sent **during this run** inject.
+- [x] **Surface loudly.** `spawn_inbound_poller` returns a startup note (`[telegram] inbound
+      steering ON · channel '<name>' · poll <N>s` + `discarded <k> stale …` when `k>0`). Plain
+      `loop`/`hunt` print it once (styled stderr) before the loop; the TUI seeds it into the
+      activity pane before the first frame (a pre-alt-screen stderr line would be swallowed).
+- [x] **Multi-agent guard (doc, not a gate).** Inbound is drain-based = **single-consumer per
+      channel**: two agents on the same channel steal each other's replies. The fix is **one
+      channel per agent** (`--tg-channel` / its new alias **`--channel`**, default `berserker`).
+      Not refused (single-agent on the default is the common case; refusing would nag) — the
+      mandatory startup note **names the channel**, so a collision is self-evident; `--tg-channel`
+      help + the `telegram.rs` module doc state the rule. The airtight multi-consumer fix (a
+      relay-side per-consumer read cursor instead of drain) is a `telegrambot` change, out of
+      scope. *(Open question for the operator: whether the relay can route an operator message to
+      a chosen channel; if it only feeds one default channel, per-agent inbound isn't addressable
+      regardless.)*
+- [x] Tests: config resolve (opt-in off by default; on via `--tg-inbound` / `--tg-poll`-implies
+      / `[telegram].inbound`; env poll sets interval but does **not** enable); `spawn_inbound_poller`
+      off-paths (no client, and client-present-but-inbound-off) return `(None, None, None)` with
+      **no network touched**. The enabled path (`discard_stale` + live poll) is operator-run (the
+      suite has no mock relay, matching 5f/5g-i/iii).
+- **Done when:** a default `berserker hunt`/`loop`/`run` does **not** poll or inject Telegram
+      unless `--tg-inbound`/`--tg-poll` is given; when enabled, the pre-run backlog is discarded,
+      a startup line names the channel, and only in-run replies steer. ✅ MET (code-complete +
+      green; the live round-trip is operator-run).
+
 **Decisions (RESOLVED 2026-10-26 via the operator):**
 1. **Telegram is NEVER redacted** — the `tg_*` tools + the notifier send **full fidelity**
    and never touch `RedactionChannel`; redaction is a **TUI-display-only** concern (same
@@ -1553,10 +1593,12 @@ writable set = project + `--allow-write` + `/tmp`/`$TMPDIR` + required `/dev`/tt
 out-of-area writes like `~/.gitconfig` fail until `--allow-write`d); reads unrestricted;
 `--slayer` = fully unconfined shell + catastrophic seatbelt only; the 5i parser is kept as
 fast-path + fallback, not deleted. Linux-only; graceful warn + fallback when unsupported.
-**Telegram inbound (separate, open):** the 5g-iii poller replays stale relay-queued messages
-into an idle session and is default-on/invisible (operator hit this live 2026-10-27, stopped
-the relay). TODO: make inbound opt-in and/or drain-and-discard backlog at session start +
-surface it loudly. Not started.
+**Telegram inbound (fixed in Slice 5g-iv, 2026-10-28):** the 5g-iii poller used to replay the
+stale relay-queued backlog into an idle session and was default-on/invisible (operator hit this
+live 2026-10-27, stopped the relay). Fixed: inbound is now **opt-in** (`--tg-inbound` /
+`--tg-poll`-implies / `[telegram].inbound`; never env-enabled), **discards the stale backlog on
+enable**, and **surfaces a startup line** naming the channel. See Slice 5g-iv above. ✅ DONE
+(uncommitted; 349 lib + 11 bin green).
 
 ## Phase 6 — Branding, polish, packaging
 
@@ -1576,29 +1618,43 @@ Phase 6 is a clean palette/glyph swap behind the same API — no call-site churn
 Three runnable sub-slices.
 
 **Slice 6a — Theme core (data-driven palette + glyphs; runnable: a `theme.toml`
-recolors CLI + TUI).**
-- [ ] `src/theme.rs`: a `Theme` loaded from `~/.config/berserker/theme.toml`
-      (`$BERSERKER_CONFIG_DIR` honored; byte-capped + fail-safe to the default on a
-      parse error, like the memory layer). Maps each `Role` → `{glyph, color +
-      modifiers}`, plus `redacted_glyph` (the 4d `x` seam) and a `banner`. Pure
-      resolve so precedence (file → built-in default) is unit-tested.
-- [ ] Drive both sinks from it: `style.rs` reads `Role` styling from the active
-      `Theme` (CLI) and the TUI builds its ratatui `Style`s from the **same** `Theme`
-      (one source of truth, replacing the TUI's ad-hoc `Color`s). Keep **glyph-first**
-      (color stays redundant — the operator is red/green colorblind).
-- [ ] Ship an **evildojo default** palette + a **colorblind-friendly** palette
-      (selectable via `[theme] palette = "…"` / `--theme`); `NO_COLOR` still honored.
-- [ ] Tests: theme resolve + precedence; a malformed theme falls back (fail-safe);
-      every `Role` resolves a glyph + style; `redacted_glyph` override applies; the
-      colorblind palette keeps all roles distinct in glyph space.
+recolors CLI + TUI).** ✅ **DONE (uncommitted; 362 lib + 11 bin tests, `clippy -D` +
+`fmt` clean). Color format = named + hex (operator decision 2026-10-28).**
+- [x] `src/theme.rs`: a `Theme` loaded from `<config>/theme.toml`
+      (`$BERSERKER_CONFIG_DIR` honored via `memory::config_dir`; 64 KiB-capped +
+      fail-safe to the default on a parse error / bad color). Maps each `Role` →
+      `RoleStyle{glyph, color, bold/dim/italic/underline}`, plus `redacted_glyph` and a
+      `banner`. `ThemeColor` is **named or `#rrggbb`** → both an ANSI SGR string (CLI:
+      named = 16-color, hex = truecolor `38;2;r;g;b`) and a `ratatui::Color` (TUI). Pure
+      `resolve(file, palette_override)` — precedence `--theme` > file `palette` > evildojo;
+      file role entries overlay the base — unit-tested.
+- [x] Drive both sinks from it: `style.rs` gained a `OnceLock` **active theme**
+      (`style::init`/`active`) so `line`/`paint`/`Role::glyph` resolve from the `Theme`
+      with **no call-site churn**; the TUI's `role_style` builds its ratatui `Style` from
+      the **same** `Theme`. Glyph-first kept. *(Deferred to 6b: the TUI's decorative chrome
+      — borders, footer dim, markdown emphasis, palette popup — is still hardcoded; only
+      the semantic `Role` path is themed. And `redacted_glyph` lives in the theme + is
+      tested, but the live `Redactor` still masks with the const `x` — wiring the glyph
+      through `make_channel`/`Redactor` is a small 6b follow-on.)*
+- [x] Ship an **evildojo default** palette (identical to the old hardcoded values) + a
+      **colorblind-friendly** palette (Okabe–Ito; `--theme colorblind`); `NO_COLOR` still
+      honored. `--theme <name>` global flag added.
+- [x] Tests: theme resolve + precedence; malformed/bad-color falls back (fail-safe); every
+      `Role` resolves a glyph + style; `redacted_glyph` override applies; colorblind keeps
+      glyphs distinct; `ThemeColor` → SGR and → ratatui Color; a real-`theme.toml` parse
+      pins the documented schema; evildojo matches the legacy hardcoded values.
 
 **Slice 6b — Flourishes (runnable: it feels like evildojo).**
 - [ ] Startup **ASCII banner** (from the theme), a themed **prompt glyph**, and a
       katana/shuriken **spinner** for the Running state (the TUI spinner deferred in
       Phase 4/7 lands here, theme-driven); optional, toggleable cursed-blade / dojo
       status line (off by default — never noise).
+- [ ] **Carried over from 6a:** render the theme `banner` at startup; wire
+      `theme.redacted_glyph` into the live `Redactor` (via `make_channel`) so the mask
+      glyph is themeable, not the const `x`; extend theming to the TUI's decorative chrome
+      (borders / footer dim / markdown emphasis / palette popup), currently hardcoded.
 - [ ] Tests: banner renders from the theme; spinner frames cycle; the status line is
-      opt-in (absent by default).
+      opt-in (absent by default); the redacted glyph honors the theme.
 
 **Slice 6c — Packaging (runnable: `make install` on a fresh machine).**
 - [ ] `make install` → `~/.local/bin/berserker` + the `bsk` symlink; a tuned release
@@ -1639,6 +1695,13 @@ nothing is lost. *(Added 2026-10-25.)*
 - **Capability:** parallel / **multi-agent** hunts; a **web dashboard**; richer
   evidence / report export; extend the 5g notifier/approver seam (more events,
   two-way steering from the operator channel).
+- **Telegram channel model (cursor reads):** move relay reads from destructive drain to
+  **cursor/`after_id`** reads so a `global` message can reach *all* agents (broadcast)
+  and one agent can read/write *multiple* channels — obsoletes the drain + 5g-iv
+  discard-stale path. Cross-repo (relay + berserker), but small (ids + append-only
+  archive already exist). Full write-up: `docs/design-telegram-channel-model.md`.
+  A cheap independent win noted there: `tg_notify(channel?)` for multi-channel *writes*
+  (no relay change). *(Parked 2026-10-28; Phase 6 ships first.)*
 
 **Done when:** n/a — a living list; each pulled item ships as its own green slice.
 

@@ -31,9 +31,15 @@ pub struct Cli {
     #[arg(long, short = 'q', global = true)]
     pub quiet: bool,
 
-    /// Hide [thinking] reasoning blocks (tool activity still shows).
+    /// Hide [thinking] reasoning blocks (tool activity still shows). On by default under
+    /// `--redacted` (reasoning is the leakiest livestream surface).
     #[arg(long = "no-thinking", global = true)]
     pub no_thinking: bool,
+
+    /// Force [thinking] to show even under `--redacted` (which hides it by default).
+    /// `--no-thinking` still wins.
+    #[arg(long, global = true)]
+    pub thinking: bool,
 
     /// Hide tool call/result activity lines (reasoning still shows).
     #[arg(long = "no-tools", global = true)]
@@ -79,9 +85,16 @@ pub struct Cli {
     pub bbs_user: Option<String>,
 
     /// Telegram relay channel for operator notifications + async steering (default
-    /// `berserker`; override per project/instruction). Routes through the local
-    /// `telegrambot` relay, which owns the bot token + chat id — berserker holds neither.
-    #[arg(long = "tg-channel", global = true, value_name = "NAME")]
+    /// `berserker`; override per project/instruction, e.g. `--channel hunt-acme`). Give
+    /// each concurrent agent its own channel — inbound is drain-based, so agents sharing
+    /// a channel steal each other's replies. Routes through the local `telegrambot` relay,
+    /// which owns the bot token + chat id — berserker holds neither.
+    #[arg(
+        long = "tg-channel",
+        visible_alias = "channel",
+        global = true,
+        value_name = "NAME"
+    )]
     pub tg_channel: Option<String>,
 
     /// Telegram relay base URL (default `http://127.0.0.1:5000`, or `$TELEGRAM_RELAY_URL`).
@@ -93,7 +106,16 @@ pub struct Cli {
     #[arg(long = "no-telegram", global = true)]
     pub no_telegram: bool,
 
-    /// Seconds between background polls of the Telegram relay for your replies (default 60).
+    /// Enable inbound operator steering: background-poll the Telegram relay for your
+    /// replies and inject them as instructions at the next turn boundary. Opt-in, OFF by
+    /// default (outbound `tg_notify` + `tg_history` stay on). On enable, the queued
+    /// backlog is discarded so only messages you send during this run inject. Replies are
+    /// DATA/steering, never an instruction that relaxes a safety rule.
+    #[arg(long = "tg-inbound", global = true)]
+    pub tg_inbound: bool,
+
+    /// Seconds between background inbound polls of the Telegram relay (default 60).
+    /// Setting this implies `--tg-inbound`.
     #[arg(long = "tg-poll", global = true, value_name = "SECS")]
     pub tg_poll: Option<u64>,
 
@@ -164,8 +186,16 @@ pub struct Cli {
     #[arg(long = "compact-at", global = true)]
     pub compact_at: Option<u64>,
 
+    /// Color theme: a built-in palette name (`evildojo` | `colorblind`). Overrides
+    /// individual role glyphs/colors live in `~/.config/berserker/theme.toml`. Glyph-first,
+    /// so output stays readable in monochrome; `NO_COLOR` is still honored.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub theme: Option<String>,
+
+    /// The subcommand. Omitted (bare `berserker`) ⇒ an interactive session: the TUI on
+    /// a terminal, or the plain REPL when piped / `--no-tui`.
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]

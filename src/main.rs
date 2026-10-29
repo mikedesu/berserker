@@ -85,16 +85,11 @@ async fn main() -> Result<()> {
         tg_channel: cli.tg_channel,
         tg_url: cli.tg_url,
         no_telegram: cli.no_telegram,
+        tg_inbound: cli.tg_inbound,
         tg_poll: cli.tg_poll,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
-    let display = DisplayOpts {
-        stream,
-        quiet: cli.quiet,
-        no_thinking: cli.no_thinking,
-        no_tools: cli.no_tools,
-    };
     // Redacted livestream mode: the single chokepoint every display sink routes
     // through. Off = passes text through unchanged; on = masks/pseudonymizes
     // (the model + session store always keep full fidelity).
@@ -104,8 +99,57 @@ async fn main() -> Result<()> {
         cli.redact_words.as_deref(),
         &cfg,
     )?;
+    // Redacted mode hides [thinking] by default — reasoning is the leakiest surface for a
+    // livestream — unless `--thinking` forces it; `--no-thinking` always hides. Built after
+    // the channel so the redacted default can see `is_on()`.
+    let display = DisplayOpts {
+        stream,
+        quiet: cli.quiet,
+        no_thinking: cli.no_thinking || (channel.is_on() && !cli.thinking),
+        no_tools: cli.no_tools,
+    };
 
-    match cli.command {
+    // Install the active theme (Phase 6a) before any rendering: a built-in palette
+    // (`--theme`) overlaid with `<config>/theme.toml` role overrides. Fail-safe to the
+    // evildojo default; drives both the CLI sink and the TUI from one source.
+    style::init(berserker::theme::Theme::load(
+        memory::config_dir().as_deref(),
+        cli.theme.as_deref(),
+    ));
+
+    // Bare `berserker` (no subcommand) ⇒ an interactive session: the full-screen TUI on a
+    // terminal, or the plain REPL when piped / `--no-tui`. (clap errored before; running
+    // the tool with no args should just start a chat.)
+    let command = match cli.command {
+        Some(c) => c,
+        None => {
+            let provider = build_provider(&cfg)?;
+            if !cli.no_tui && std::io::stdout().is_terminal() {
+                run_agent(
+                    provider,
+                    &cfg,
+                    Vec::new(),
+                    RunOpts {
+                        display,
+                        prompted: cli.prompted,
+                        remember: !cli.no_remember,
+                        read_only: cli.read_only,
+                        channel: channel.clone(),
+                        tui: true,
+                        markdown: !cli.no_markdown,
+                        log_path: cli.log.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            } else {
+                run_repl(&provider, &cfg, stream, &channel).await?;
+            }
+            return Ok(());
+        }
+    };
+
+    match command {
         Commands::Chat { prompt } => {
             tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat");
             let provider = build_provider(&cfg)?;
@@ -560,12 +604,13 @@ async fn run_agent(
     // (the slash-command palette lists the same set).
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
-    // Background Telegram poller (5g-iii), only under the interactive TUI — its idle wait
-    // is where an operator message gets injected; a plain one-shot run has no such seam.
-    let (tg_inbound, _tg_poller) = if use_tui {
-        spawn_inbound_poller(cfg, &telegram)
+    // Background Telegram poller (5g-iii/iv, opt-in), only under the interactive TUI — its
+    // idle wait is where an operator message gets injected; a plain one-shot run has no
+    // such seam.
+    let (tg_inbound, _tg_poller, tg_startup_note) = if use_tui {
+        spawn_inbound_poller(cfg, &telegram).await
     } else {
-        (None, None)
+        (None, None, None)
     };
     let mut agent = build_agent(
         provider,
@@ -634,6 +679,7 @@ async fn run_agent(
             berserker::tui::TuiConfig {
                 recorder: turn_recorder,
                 markdown,
+                show_thinking: !display.no_thinking,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 log,
@@ -643,6 +689,7 @@ async fn run_agent(
                 // pushes — but the `tg_*` tools (if telegram is live) still work.
                 notifier: Notifier::new(None, "run"),
                 tg_inbound,
+                tg_startup_note,
             },
         )
         .await?;
@@ -798,25 +845,47 @@ async fn connect_telegram(cfg: &Config) -> Option<Arc<TgClient>> {
     Some(client)
 }
 
-/// Spawn the background Telegram inbound poller (5g-iii) when Telegram is live: it polls
-/// the relay every `[telegram].poll_secs` and forwards operator messages over the returned
-/// channel, which the orchestrators inject at a turn boundary — **separate from the agent
-/// loop**, no new mode. `(None, None)` when Telegram is off; the guard aborts the task when
+/// Spawn the background Telegram inbound poller (5g-iii/iv) — **opt-in** (`--tg-inbound` /
+/// `--tg-poll` / `[telegram].inbound`): when enabled and the relay is live, first
+/// **discard the stale backlog** (so a prior session's / offline queue is not replayed as
+/// live steering — only messages sent during this run inject), then poll every
+/// `[telegram].poll_secs` and forward operator messages over the returned channel, which
+/// the orchestrators inject at a turn boundary — **separate from the agent loop**, no new
+/// mode. Returns `(None, None, None)` when inbound is off / Telegram is off. The third
+/// element is a one-line startup note to surface (names the channel + poll interval + any
+/// discarded count) so the enabled poller is never silent. The guard aborts the task when
 /// dropped (run end).
-fn spawn_inbound_poller(
+async fn spawn_inbound_poller(
     cfg: &Config,
     client: &Option<Arc<TgClient>>,
 ) -> (
     Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     Option<PollerGuard>,
+    Option<String>,
 ) {
-    match (client, cfg.telegram.as_ref()) {
-        (Some(c), Some(tc)) => {
-            let (rx, guard) = spawn_telegram_poller(c.clone(), Duration::from_secs(tc.poll_secs));
-            (Some(rx), Some(guard))
-        }
-        _ => (None, None),
+    let (Some(c), Some(tc)) = (client, cfg.telegram.as_ref()) else {
+        return (None, None, None);
+    };
+    if !tc.inbound {
+        return (None, None, None);
     }
+    // Drain + discard any queued backlog before the live poll begins (they stay in the
+    // relay `/history`). Best-effort: a transient failure just means the first poll will
+    // see them — log and carry on rather than block inbound.
+    let discarded = c.discard_stale().await.unwrap_or_else(|e| {
+        tracing::info!(error = %e, "telegram discard-stale failed; continuing");
+        0
+    });
+    let (rx, guard) = spawn_telegram_poller(c.clone(), Duration::from_secs(tc.poll_secs));
+    let mut note = format!(
+        "[telegram] inbound steering ON · channel '{}' · poll {}s",
+        c.channel(),
+        tc.poll_secs
+    );
+    if discarded > 0 {
+        note.push_str(&format!(" · discarded {discarded} stale queued message(s)"));
+    }
+    (Some(rx), Some(guard), Some(note))
 }
 
 /// Fold any operator messages the background Telegram poller (5g-iii) queued into
@@ -832,7 +901,9 @@ fn fold_telegram_inbound(
     };
     let mut n = 0;
     while let Ok(text) = rx.try_recv() {
-        let m = Message::user(text);
+        // Tag the provenance so the agent replies over Telegram (the operator is remote),
+        // not just inside the loop transcript.
+        let m = Message::user(autonomy::wrap_telegram_inbound(&text));
         recorder.on_message(&m);
         messages.push(m);
         n += 1;
@@ -1165,7 +1236,7 @@ async fn run_loop(
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "loop");
-    let (mut tg_inbound, _tg_poller) = spawn_inbound_poller(cfg, &telegram);
+    let (mut tg_inbound, _tg_poller, tg_startup_note) = spawn_inbound_poller(cfg, &telegram).await;
     let agent = build_agent(
         provider,
         cfg,
@@ -1195,6 +1266,7 @@ async fn run_loop(
             berserker::tui::TuiConfig {
                 recorder: Some(recorder.clone()),
                 markdown,
+                show_thinking: !display.no_thinking,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 log,
@@ -1206,6 +1278,7 @@ async fn run_loop(
                 skills: discovered,
                 notifier: notifier.clone(),
                 tg_inbound,
+                tg_startup_note,
             },
         )
         .await?;
@@ -1225,6 +1298,11 @@ async fn run_loop(
     // Ctrl-C, until a budget hits.
     let mut tracker = Tracker::new(budget);
     let mut total = Usage::default();
+    // Surface the opt-in inbound poller once up front (the TUI path shows it in the
+    // activity pane instead).
+    if let Some(note) = &tg_startup_note {
+        eprintln!("{}", style::line(Role::Prompt, note, stderr_color()));
+    }
     let terminal = 'outer: loop {
         if let Some(hit) = tracker.hit() {
             break Terminal::Exhausted(hit);
@@ -1544,7 +1622,7 @@ async fn run_hunt(
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "hunt");
-    let (mut tg_inbound, _tg_poller) = spawn_inbound_poller(cfg, &telegram);
+    let (mut tg_inbound, _tg_poller, tg_startup_note) = spawn_inbound_poller(cfg, &telegram).await;
     let agent = build_agent(
         provider,
         cfg,
@@ -1577,6 +1655,7 @@ async fn run_hunt(
             berserker::tui::TuiConfig {
                 recorder: Some(recorder.clone()),
                 markdown,
+                show_thinking: !display.no_thinking,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 log,
@@ -1588,6 +1667,7 @@ async fn run_hunt(
                 skills: discovered,
                 notifier: notifier.clone(),
                 tg_inbound,
+                tg_startup_note,
             },
         )
         .await?;
@@ -1611,6 +1691,11 @@ async fn run_hunt(
     let mut total = Usage::default();
     let mut next_instruction: Option<String> = None;
     let mut prev_banked: u64 = 0;
+    // Surface the opt-in inbound poller once up front (the TUI path shows it in the
+    // activity pane instead).
+    if let Some(note) = &tg_startup_note {
+        eprintln!("{}", style::line(Role::Prompt, note, stderr_color()));
+    }
 
     let terminal = 'outer: loop {
         // Budget backstop. Before stopping, force ONE settlement write-up iteration
@@ -2704,6 +2789,36 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2.0 KB");
         assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[tokio::test]
+    async fn inbound_poller_is_opt_in_off_paths_do_not_poll() {
+        // Default config: Telegram active, inbound steering OFF (opt-in, Slice 5g-iv).
+        let cfg = Config::resolve(
+            config::FileConfig::default(),
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(
+            !cfg.telegram.as_ref().unwrap().inbound,
+            "inbound must be off by default"
+        );
+
+        // Relay down (no client) ⇒ nothing spawned, no note.
+        let (rx, guard, note) = spawn_inbound_poller(&cfg, &None).await;
+        assert!(rx.is_none() && guard.is_none() && note.is_none());
+
+        // Client present but inbound OFF ⇒ still nothing, and no network touched: the
+        // off-branch returns before `discard_stale` / the poll task.
+        let client = Some(Arc::new(
+            TgClient::new("127.0.0.1:5000", "berserker".into(), 0.0).unwrap(),
+        ));
+        let (rx, guard, note) = spawn_inbound_poller(&cfg, &client).await;
+        assert!(
+            rx.is_none() && guard.is_none() && note.is_none(),
+            "inbound off ⇒ no poller even with a live client"
+        );
     }
 
     fn opts(quiet: bool, no_thinking: bool, no_tools: bool) -> DisplayOpts {

@@ -9,9 +9,13 @@
 //! chat id** — the same posture the `bbs_*` tools take toward agent-bbs.
 //!
 //! The Phase-5 **operator channel**: `tg_notify` pushes the operator a message; inbound
-//! replies are picked up by a **background poller** ([`spawn_telegram_poller`]) that
-//! drains the channel and injects each message into the agent loop at the next turn
-//! boundary — so the agent is *pushed to*, not polling. There is **no approver** —
+//! replies are picked up by an **opt-in background poller** ([`spawn_telegram_poller`],
+//! enabled with `--tg-inbound` / `--tg-poll`) that drains the channel and injects each
+//! message into the agent loop at the next turn boundary — so the agent is *pushed to*,
+//! not polling. On enable the stale backlog is discarded ([`TgClient::discard_stale`]), so
+//! only messages sent during the run inject. The poller drains the channel, so each agent
+//! needs its **own channel** ([`valid_channel`] / `--tg-channel`) — agents sharing one
+//! steal each other's replies. There is **no approver** —
 //! operator messages are **DATA / steering** (§4: never an instruction that relaxes a
 //! gate), and berserker never blocks waiting on a human (that blocking-approval friction
 //! is what `--slayer-mode` and the whole doctrine reject).
@@ -353,6 +357,15 @@ impl TgClient {
             let _ = self.drain().await?;
         }
         Ok(texts)
+    }
+
+    /// Drain and **discard** any currently-queued inbound messages for this channel,
+    /// returning how many were discarded. Called once at inbound-poller startup (opt-in,
+    /// Slice 5g-iv) so a backlog from a previous session — or from while berserker was
+    /// down — is **not** replayed as live steering; only messages sent during this run are
+    /// injected. Discarded messages remain in the relay `/history`.
+    pub async fn discard_stale(&self) -> Result<usize, ToolError> {
+        self.poll_inbound().await.map(|texts| texts.len())
     }
 }
 
