@@ -18,6 +18,7 @@
 //! model + session store keep full fidelity (redaction is render-only).
 
 use std::io::{self, Stdout};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,7 +42,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
-use crate::agent::{Agent, AgentError, EventSink, RunOutcome, StopReason};
+use crate::agent::{Agent, AgentError, EventSink, FoldReport, RunOutcome, StopReason};
 use crate::autonomy::{
     AssessStatus, Budget, BudgetHit, EngineInput, StopEngine, Terminal as LoopTerminal, Tracker,
     Verdict,
@@ -164,6 +165,8 @@ impl EventSink for TuiSink {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConvKind {
+    /// The startup ASCII banner, seeded once at the top (rendered verbatim).
+    Banner,
     User,
     Thinking,
     Answer,
@@ -278,6 +281,20 @@ pub struct App {
     /// Idle quit-confirmation state: `true` after a first Ctrl-C, so a second
     /// consecutive Ctrl-C exits and any other key cancels. See [`App::request_quit`].
     quit_armed: bool,
+    /// A transient in-progress notice (e.g. a manual `/compact` fold) shown as an
+    /// animated spinner line at the bottom of the **activity** pane. `None` = nothing
+    /// in progress. Static label text only (no target data).
+    busy_note: Option<String>,
+    /// Sent-message history (oldest→newest), for shell-style Up/Down recall in the
+    /// input box. Only the operator's typed submissions land here (not goal seeds or
+    /// injected Telegram turns).
+    history: Vec<String>,
+    /// Position in `history` while cycling with Up/Down; `None` = editing the live
+    /// draft (not browsing). Reset on submit / clear.
+    history_pos: Option<usize>,
+    /// The live draft stashed when cycling begins, restored when Down returns past the
+    /// newest entry.
+    history_draft: String,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -314,6 +331,10 @@ impl Default for App {
             palette_sel: 0,
             turn_usage: Usage::default(),
             quit_armed: false,
+            busy_note: None,
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
         }
     }
 }
@@ -445,6 +466,20 @@ impl App {
         self.conv_scroll = 0; // jump to the bottom on a new turn
     }
 
+    /// Seed the startup ASCII banner as the first conversation block. The pre-alt-screen
+    /// stderr copy (see `main.rs`) is hidden by the alternate screen, so the operator
+    /// never saw the art inside the TUI; render it here instead. No-op if `art` is blank.
+    fn push_banner(&mut self, art: &str) {
+        let art = art.trim_matches('\n');
+        if art.is_empty() {
+            return;
+        }
+        self.conversation.push(ConvBlock {
+            kind: ConvKind::Banner,
+            text: art.to_string(),
+        });
+    }
+
     fn note(&mut self, role: Role, text: impl Into<String>) {
         self.activity.push((role, text.into()));
     }
@@ -493,11 +528,83 @@ impl App {
 
     fn clear_input(&mut self) {
         self.input = fresh_input();
+        self.history_pos = None; // stop browsing history on a clear
+        self.history_draft.clear();
     }
 
     /// Feed a raw key to the text editor.
     fn edit(&mut self, key: KeyEvent) {
         self.input.input(Event::Key(key));
+    }
+
+    /// Replace the input box with `text`, cursor at the end (used by history recall).
+    fn set_input(&mut self, text: &str) {
+        let mut ta = fresh_input();
+        ta.insert_str(text);
+        self.input = ta;
+    }
+
+    /// Record a submitted operator turn for Up/Down recall, and end any cycling. Skips
+    /// blanks and a consecutive duplicate (shell-style). Returns `true` when a new entry
+    /// was added, so the caller can persist it to the on-disk history.
+    fn push_history(&mut self, text: &str) -> bool {
+        self.history_pos = None;
+        self.history_draft.clear();
+        if text.trim().is_empty() {
+            return false;
+        }
+        if self.history.last().map(String::as_str) == Some(text) {
+            return false;
+        }
+        self.history.push(text.to_string());
+        true
+    }
+
+    /// Is the editor cursor on the first / last line? Up recalls older history only at
+    /// the top edge, Down newer only at the bottom edge, so a multi-line draft still
+    /// navigates by cursor in between.
+    fn input_at_first_line(&self) -> bool {
+        self.input.cursor().0 == 0
+    }
+    fn input_at_last_line(&self) -> bool {
+        self.input.cursor().0 + 1 >= self.input.lines().len()
+    }
+
+    /// Up: recall an older sent message. Stashes the live draft on the first step so
+    /// Down can restore it. No-op with no history.
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match self.history_pos {
+            None => {
+                self.history_draft = self.input.lines().join("\n");
+                self.history.len() - 1
+            }
+            Some(0) => 0, // already at the oldest
+            Some(p) => p - 1,
+        };
+        self.history_pos = Some(pos);
+        let entry = self.history[pos].clone();
+        self.set_input(&entry);
+    }
+
+    /// Down: recall a newer sent message, or restore the live draft past the newest.
+    /// No-op when not currently browsing.
+    fn history_next(&mut self) {
+        match self.history_pos {
+            None => {}
+            Some(p) if p + 1 < self.history.len() => {
+                self.history_pos = Some(p + 1);
+                let entry = self.history[p + 1].clone();
+                self.set_input(&entry);
+            }
+            Some(_) => {
+                self.history_pos = None;
+                let draft = std::mem::take(&mut self.history_draft);
+                self.set_input(&draft);
+            }
+        }
     }
 
     /// Whether the character immediately before the cursor is a backslash — the
@@ -643,6 +750,10 @@ impl App {
                 let _ = self.take_input(); // drop the `/goal …` command line
                 PaletteRun::StartGoal(goal)
             }
+            SlashOutcome::Compact => {
+                let _ = self.take_input(); // drop the `/compact` command line
+                PaletteRun::Compact
+            }
             SlashOutcome::SendLiteral => PaletteRun::Submit(self.take_input()),
         }
     }
@@ -656,6 +767,9 @@ enum PaletteRun {
     /// Start a goal-driven hunt in this session (`/goal <text>`): the run loop flips into
     /// hunt mode and seeds the goal.
     StartGoal(String),
+    /// Compact the conversation now (`/compact`): fold the settled prefix into a digest
+    /// at the turn boundary, below the auto threshold.
+    Compact,
     /// Already applied in place (a note printed / the input cleared).
     Handled,
 }
@@ -765,6 +879,15 @@ fn conversation_text(app: &App) -> Text<'static> {
     let mut lines: Vec<Line> = Vec::new();
     for block in &app.conversation {
         match block.kind {
+            ConvKind::Banner => {
+                // Static brand art (the tool name, no target data): rendered verbatim —
+                // no glyph, no markdown, and NOT routed through the redactor (the path
+                // detector would otherwise chew the `/_.../` art in redacted mode).
+                for l in block.text.lines() {
+                    lines.push(Line::styled(l.to_string(), dim));
+                }
+                lines.push(Line::raw(""));
+            }
             ConvKind::User => {
                 lines.push(Line::styled(
                     format!("you {}", crate::style::active().prompt_glyph),
@@ -830,7 +953,7 @@ fn conversation_text(app: &App) -> Text<'static> {
 
 fn activity_text(app: &App) -> Text<'static> {
     let redacted = app.channel.is_on();
-    let lines: Vec<Line> = app
+    let mut lines: Vec<Line> = app
         .activity
         .iter()
         .map(|(role, body)| {
@@ -847,6 +970,14 @@ fn activity_text(app: &App) -> Text<'static> {
             ])
         })
         .collect();
+    // Transient in-progress notice (e.g. a `/compact` fold): an animated spinner line
+    // pinned to the bottom of the pane. Static label (no target data) ⇒ not redacted.
+    if let Some(note) = &app.busy_note {
+        lines.push(Line::styled(
+            format!("{} {note}", app.spinner()),
+            role_style(Role::Prompt),
+        ));
+    }
     Text::from(lines)
 }
 
@@ -971,11 +1102,12 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         frame.render_widget(badge, title);
     }
 
-    // Panes are **borderless** (box-drawing chars snag terminal copy/paste): each
-    // is a plain header line + content. The header doubles as the focus cue
-    // (cyan+bold when focused) now that there is no border to colour.
+    // The copy-heavy **conversation** pane stays borderless (box-drawing chars snag a
+    // terminal selection of commands/PoCs; see `2b5be41`): a plain header line that
+    // doubles as the focus cue. The low-copy **activity** + **input** panes are bordered
+    // (operator request) — a `│` there rarely lands in a copied selection.
 
-    // Conversation pane.
+    // Conversation pane (borderless).
     let [conv_head, conv_body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
     frame.render_widget(
@@ -990,13 +1122,10 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     );
     frame.render_widget(conv_para.scroll((offset, 0)), conv_body);
 
-    // Tool-activity pane.
-    let [act_head, act_body] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(activity);
-    frame.render_widget(
-        Paragraph::new(pane_header("activity", app.focus == Pane::Activity)),
-        act_head,
-    );
+    // Tool-activity pane (bordered).
+    let act_block = bordered_pane("activity", app.focus == Pane::Activity);
+    let act_body = act_block.inner(activity);
+    frame.render_widget(act_block, activity);
     let act_para = Paragraph::new(activity_text(app)).wrap(Wrap { trim: false });
     let act_offset = scroll_offset(
         act_para.line_count(act_body.width),
@@ -1005,57 +1134,43 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     );
     frame.render_widget(act_para.scroll((act_offset, 0)), act_body);
 
-    // Input pane. In autonomous loop mode there is no editor (the operator doesn't
-    // type) — show the loop status line instead. Otherwise: the editor when idle, a
-    // working notice while a turn runs.
-    let [in_head, in_body] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(input);
+    // Input pane (bordered). In autonomous loop mode there is no editor (the operator
+    // doesn't type) — show the loop status line instead. Interactive: the editor is shown
+    // **unchanged whether idle or while a turn runs** — the message pane is never taken
+    // over by a working notice; the only "busy" cue is the footer spinner at the bottom.
+    let (in_title, in_focused): (&str, bool) = if app.auto {
+        (if app.hunt { "hunt" } else { "auto-loop" }, false)
+    } else {
+        ("message", true)
+    };
+    let in_block = bordered_pane(in_title, in_focused);
+    let in_body = in_block.inner(input);
+    frame.render_widget(in_block, input);
     if app.auto {
-        let label = if app.hunt { "hunt" } else { "auto-loop" };
+        let dim = Style::default().fg(Color::DarkGray);
         let body = match app.mode {
             Mode::Running => format!(
                 "{} working · Ctrl-C stops the {}",
                 app.spinner(),
                 if app.hunt { "hunt" } else { "loop" }
             ),
-            Mode::Idle => app.status.clone().unwrap_or_else(|| label.to_string()),
+            Mode::Idle => app.status.clone().unwrap_or_else(|| in_title.to_string()),
         };
-        frame.render_widget(Paragraph::new(pane_header(label, false)), in_head);
-        frame.render_widget(
-            Paragraph::new(body).style(Style::default().fg(Color::DarkGray)),
-            in_body,
+        frame.render_widget(Paragraph::new(body).style(dim), in_body);
+    } else if app.channel.is_on() && !app.input_empty() {
+        // Redacted: mask the operator's free-text **wholesale** (every char), not via the
+        // entity detector — a novel, unseeded target is likeliest to appear here, so fail
+        // closed. Editing is "blind"; equal-length glyphs preserve the layout.
+        let masked = Text::from(
+            app.input
+                .lines()
+                .iter()
+                .map(|l| Line::raw(mask_fully(l)))
+                .collect::<Vec<_>>(),
         );
+        frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), in_body);
     } else {
-        match app.mode {
-            Mode::Idle => {
-                frame.render_widget(Paragraph::new(pane_header("message", true)), in_head);
-                if app.channel.is_on() && !app.input_empty() {
-                    // Redacted: mask the operator's free-text **wholesale** (every
-                    // char), not through the entity detector — a novel, unseeded
-                    // target is likeliest to appear here, so fail closed. Editing is
-                    // "blind" (the operator's choice); equal-length glyphs preserve
-                    // the layout.
-                    let masked = Text::from(
-                        app.input
-                            .lines()
-                            .iter()
-                            .map(|l| Line::raw(mask_fully(l)))
-                            .collect::<Vec<_>>(),
-                    );
-                    frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), in_body);
-                } else {
-                    frame.render_widget(&app.input, in_body);
-                }
-            }
-            Mode::Running => {
-                frame.render_widget(Paragraph::new(pane_header("running", false)), in_head);
-                frame.render_widget(
-                    Paragraph::new(format!("{} working (Ctrl-C cancels)", app.spinner()))
-                        .style(Style::default().fg(Color::DarkGray)),
-                    in_body,
-                );
-            }
-        }
+        frame.render_widget(&app.input, in_body);
     }
 
     frame.render_widget(Paragraph::new(footer_line(app)), footer);
@@ -1145,6 +1260,23 @@ fn pane_header(title: &str, focused: bool) -> Line<'static> {
         title.to_string(),
         Style::default().fg(color).add_modifier(Modifier::BOLD),
     ))
+}
+
+/// A bordered pane block whose title doubles as the focus cue (cyan+bold border and
+/// title when focused, dim otherwise — matching [`pane_header`]). Used for the
+/// low-copy activity + input panes; the copy-heavy conversation pane stays borderless
+/// so a terminal selection never snags a `│` (why borders were dropped in `2b5be41`).
+fn bordered_pane(title: &str, focused: bool) -> Block<'static> {
+    let color = if focused {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(style)
+        .title(Span::styled(format!(" {title} "), style))
 }
 
 /// Style for the `⚠ REDACTED` title-bar badge: a high-contrast danger block so a
@@ -1275,6 +1407,10 @@ pub struct TuiConfig {
     /// channel + poll interval + any discarded stale count, shown in the activity pane so
     /// the enabled poller is never silent. `None` ⇒ inbound off (nothing shown).
     pub tg_startup_note: Option<String>,
+    /// Persistent input-history file (shell-style Up/Down recall across sessions). Loaded
+    /// at startup and appended on each typed submit. `None` ⇒ in-memory only (this
+    /// session), e.g. when the data dir can't be resolved.
+    pub history_path: Option<PathBuf>,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -1299,6 +1435,19 @@ fn add_usage(acc: &mut Usage, u: &Usage) {
     acc.total_tokens += u.total_tokens;
     acc.prompt_cache_hit_tokens += u.prompt_cache_hit_tokens;
     acc.prompt_cache_miss_tokens += u.prompt_cache_miss_tokens;
+}
+
+/// Record a typed operator submission for Up/Down recall: add it to the in-memory ring
+/// and, if a new entry, append it to the persistent history file (best-effort — a write
+/// error warns, never breaks the session). Only genuinely *typed* turns flow here, not
+/// goal seeds or injected Telegram messages.
+fn record_input(app: &mut App, path: &Option<PathBuf>, text: &str) {
+    if app.push_history(text)
+        && let Some(p) = path
+        && let Err(e) = crate::history::append(p, text)
+    {
+        tracing::warn!(error = %e, "failed to persist input history");
+    }
 }
 
 /// Submit one operator turn: echo it in the transcript, register it with the
@@ -1364,6 +1513,7 @@ pub async fn run<P: Provider>(
         notifier,
         mut tg_inbound,
         tg_startup_note,
+        history_path,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -1374,6 +1524,11 @@ pub async fn run<P: Provider>(
     app.model = model;
     app.log = log;
     app.commands = slash::build_commands(&skills);
+    // Seed Up/Down recall with prior sessions' typed submissions (shell-style). Appends
+    // happen on submit (see `record_input`). Best-effort: no file ⇒ empty history.
+    if let Some(p) = &history_path {
+        app.history = crate::history::load(p);
+    }
     app.auto = auto.is_some();
     app.hunt = auto.as_ref().is_some_and(|a| a.hunt);
     if app.auto {
@@ -1393,6 +1548,10 @@ pub async fn run<P: Provider>(
     // loop ends (budget / Ctrl-C / failure) we flip it off and fall into interactive
     // mode — keeping the TUI up so the operator can keep typing — rather than exiting.
     let mut auto_active = auto.is_some();
+    // Render the startup banner inside the TUI, above everything: its pre-alt-screen
+    // stderr copy (main.rs) is swallowed by the alternate screen, so this is where the
+    // operator actually sees the brand art during a session.
+    app.push_banner(&crate::style::active().banner);
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()
@@ -1795,6 +1954,7 @@ pub async fn run<P: Provider>(
                         PaletteAction::Run => match app.palette_run() {
                             PaletteRun::Quit => break 'outer,
                             PaletteRun::Submit(text) if !text.trim().is_empty() => {
+                                record_input(&mut app, &history_path, &text);
                                 submit_turn(&mut app, &recorder, messages, text);
                                 pending_turn = true;
                             }
@@ -1826,11 +1986,49 @@ pub async fn run<P: Provider>(
                                 );
                                 pending_turn = true;
                             }
+                            PaletteRun::Compact => {
+                                // Fold the settled prefix into a digest now (below the
+                                // auto threshold), keeping the UI responsive; Ctrl-C/Esc
+                                // cancels (a canceled fold persists nothing). The in-progress
+                                // notice is an animated spinner line in the **activity** pane
+                                // (busy_note + the spinner tick in the helper); the message
+                                // pane is left alone.
+                                app.busy_note = Some("compacting…".to_string());
+                                guard.draw(&app)?;
+                                let folded = compact_or_interrupt(
+                                    agent, messages, &mut input, &mut app, &mut guard,
+                                )
+                                .await?;
+                                app.busy_note = None;
+                                match folded {
+                                    Some(r) => report_compaction_tui(&r, &mut app),
+                                    None => app.note(Role::Dim, "compaction canceled".to_string()),
+                                }
+                            }
                             PaletteRun::Submit(_) | PaletteRun::Handled => {}
                         },
                     }
                     guard.draw(&app)?;
                     continue;
+                }
+                // Up/Down cycle sent-message history — but only at the input's top/bottom
+                // edge, so they still move the cursor within a multi-line draft. Plain
+                // arrows only, and only in interactive idle (auto mode has no editor; a
+                // running turn's scroll is handled in `classify`).
+                if !app.auto && app.mode == Mode::Idle && key.modifiers.is_empty() {
+                    match key.code {
+                        KeyCode::Up if app.input_at_first_line() => {
+                            app.history_prev();
+                            guard.draw(&app)?;
+                            continue;
+                        }
+                        KeyCode::Down if app.input_at_last_line() => {
+                            app.history_next();
+                            guard.draw(&app)?;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 match classify(key, app.mode, app.input_empty()) {
                     // First idle Ctrl-C arms a confirmation (footer shows "press
@@ -1848,6 +2046,7 @@ pub async fn run<P: Provider>(
                         } else {
                             let text = app.take_input();
                             if !text.trim().is_empty() {
+                                record_input(&mut app, &history_path, &text);
                                 submit_turn(&mut app, &recorder, messages, text);
                                 pending_turn = true;
                             }
@@ -2040,6 +2239,69 @@ async fn assess_or_interrupt<P: Provider>(
                 _ => {}
             }
         }
+    }
+}
+
+/// Drive a manual `/compact` fold while keeping the TUI responsive: await the fold
+/// (one summary LLM call), pumping scroll/resize and honoring Ctrl-C/Esc, which
+/// *cancel* it — a canceled fold persists nothing and leaves the state untouched.
+/// `Some(report)` once it completes, `None` if canceled.
+async fn compact_or_interrupt<P: Provider>(
+    agent: &Agent<P>,
+    messages: &[Message],
+    input: &mut EventStream,
+    app: &mut App,
+    guard: &mut TerminalGuard,
+) -> Result<Option<FoldReport>> {
+    let fut = agent.compact_now(messages);
+    tokio::pin!(fut);
+    // Animate the "compacting" spinner on a timer so it moves even though the fold emits
+    // no events (one summary call); mirrors `run_turn`. First tick fires immediately.
+    let mut spin = tokio::time::interval(Duration::from_millis(120));
+    loop {
+        tokio::select! {
+            _ = spin.tick() => {
+                app.tick_spinner();
+                guard.draw(app)?;
+            }
+            report = &mut fut => return Ok(Some(report)),
+            maybe = input.next() => match maybe {
+                Some(Ok(Event::Key(key)))
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Char('c') if ctrl => return Ok(None),
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
+                        KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
+                        KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
+                        KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
+                        KeyCode::Tab => { app.focus = app.focus.next(); guard.draw(app)?; }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
+                Some(Err(_)) | None => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Surface a manual-compaction result in the activity pane. Token counts only (no
+/// target data), so this is shown unredacted like the `[context]` footer.
+fn report_compaction_tui(report: &FoldReport, app: &mut App) {
+    if report.folded == 0 {
+        app.note(Role::Dim, "nothing to compact yet".to_string());
+    } else {
+        app.note(
+            Role::Prompt,
+            format!(
+                "[compacted] {} msg(s) · ~{} → ~{} tok",
+                report.folded, report.before, report.after
+            ),
+        );
     }
 }
 
@@ -2525,10 +2787,146 @@ mod tests {
         let mut app = App::new();
         app.mode = Mode::Running;
         let s = frame_string(&app, 80, 24);
-        // The default spinner's first frame is a blade glyph (evildojo theme in tests).
+        // The default spinner's first frame is the braille "dots" head (evildojo theme).
         assert!(
-            s.contains('◢'),
+            s.contains('⠋'),
             "spinner frame missing from running footer: {s}"
+        );
+    }
+
+    #[test]
+    fn message_pane_unchanged_while_running_spinner_only_in_footer() {
+        // While a turn processes the message pane keeps showing the operator's draft —
+        // no "working" takeover — and the spinner shows only in the footer.
+        let mut app = App::new();
+        app.set_input("my half-typed draft");
+        app.mode = Mode::Running;
+        let s = frame_string(&app, 80, 24);
+        assert!(
+            s.contains("my half-typed draft"),
+            "the draft must stay visible while running: {s}"
+        );
+        assert!(s.contains('⠋'), "footer spinner missing while running: {s}");
+    }
+
+    #[test]
+    fn input_history_cycles_up_then_restores_draft_on_down() {
+        let mut app = App::new();
+        app.push_history("first");
+        app.push_history("second");
+        app.set_input("draft"); // a live, unsent draft
+
+        app.history_prev(); // newest sent
+        assert_eq!(app.input.lines().join("\n"), "second");
+        app.history_prev(); // older
+        assert_eq!(app.input.lines().join("\n"), "first");
+        app.history_prev(); // clamps at the oldest
+        assert_eq!(app.input.lines().join("\n"), "first");
+
+        app.history_next(); // back toward newer
+        assert_eq!(app.input.lines().join("\n"), "second");
+        app.history_next(); // past the newest ⇒ restore the draft
+        assert_eq!(app.input.lines().join("\n"), "draft");
+        assert_eq!(app.history_pos, None);
+    }
+
+    #[test]
+    fn input_history_skips_blanks_and_consecutive_dupes() {
+        let mut app = App::new();
+        app.push_history("a");
+        app.push_history("a"); // consecutive dup ⇒ skipped
+        app.push_history("   "); // blank ⇒ skipped
+        app.push_history("b");
+        assert_eq!(app.history, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn input_history_down_without_browsing_is_a_noop() {
+        let mut app = App::new();
+        app.push_history("x");
+        app.set_input("typing");
+        app.history_next(); // not browsing ⇒ unchanged
+        assert_eq!(app.input.lines().join("\n"), "typing");
+        assert_eq!(app.history_pos, None);
+    }
+
+    #[test]
+    fn record_input_persists_typed_turns_across_sessions() {
+        // record_input adds to the in-memory ring AND appends to the file, so a later
+        // session's `history::load` recalls it; consecutive dupes are skipped in both.
+        let mut app = App::new();
+        let p = std::env::temp_dir().join(format!("bsk-tui-hist-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let path = Some(p.clone());
+        record_input(&mut app, &path, "hello world");
+        record_input(&mut app, &path, "hello world"); // consecutive dup ⇒ skipped
+        record_input(&mut app, &path, "second");
+        assert_eq!(
+            app.history,
+            vec!["hello world".to_string(), "second".to_string()]
+        );
+        assert_eq!(
+            crate::history::load(&p),
+            vec!["hello world".to_string(), "second".to_string()],
+            "a fresh session would reload these"
+        );
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn history_edge_detection_gates_up_down_on_multiline() {
+        let mut app = App::new();
+        app.set_input("line1\nline2\nline3"); // cursor lands on the last line
+        assert!(
+            app.input_at_last_line(),
+            "cursor should be on the last line"
+        );
+        assert!(
+            !app.input_at_first_line(),
+            "cursor is not on the first line, so Up moves the cursor (not history)"
+        );
+    }
+
+    #[test]
+    fn compacting_notice_shows_in_the_activity_pane() {
+        // A manual `/compact` shows an animated spinner line in the activity pane
+        // (`busy_note`) while the fold runs — not in the message pane.
+        let mut app = App::new();
+        app.busy_note = Some("compacting…".to_string());
+        let s = frame_string(&app, 80, 24);
+        assert!(s.contains("compacting"), "no compacting notice shown: {s}");
+    }
+
+    #[test]
+    fn activity_and_input_panes_are_bordered() {
+        // The low-copy activity + input panes gained borders (operator request); the
+        // conversation pane stays borderless. A box-drawing char proves a border drew.
+        let app = App::new();
+        let s = frame_string(&app, 80, 24);
+        assert!(
+            s.contains('┌') || s.contains('│'),
+            "no pane border drawn: {s}"
+        );
+    }
+
+    #[test]
+    fn startup_banner_renders_verbatim_and_survives_redaction() {
+        // The art renders in the conversation pane, verbatim and not as a user block.
+        let mut app = App::new();
+        app.push_banner("\n /_.___/ berserker\n");
+        let s = flatten(&conversation_text(&app));
+        assert!(s.contains("/_.___/"), "banner art missing: {s}");
+        assert!(!s.contains("you ›"), "banner must not be a user block: {s}");
+
+        // And it is NOT routed through the redactor — otherwise the path detector would
+        // chew the `/_.../` art into mask glyphs in redacted mode.
+        let mut on = App::new();
+        on.channel = chan(true, &[]);
+        on.push_banner("\n /_.___/ berserker\n");
+        let s2 = flatten(&conversation_text(&on));
+        assert!(
+            s2.contains("/_.___/"),
+            "banner must survive redaction verbatim: {s2}"
         );
     }
 

@@ -8,6 +8,7 @@
 //! so every tool benefits from it uniformly.
 
 pub mod bbs;
+pub mod compact;
 pub mod edit;
 pub mod files;
 pub mod grep;

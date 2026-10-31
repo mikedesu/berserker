@@ -24,7 +24,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
-use berserker::agent::{Agent, AgentError, EventSink, RunOutcome, StopReason, ToolProtocol};
+use berserker::agent::{
+    Agent, AgentError, CompactSignals, EventSink, RunOutcome, StopReason, ToolProtocol,
+};
 use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
 use berserker::autonomy::{self, Budget, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
@@ -40,6 +42,7 @@ use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, 
 use berserker::skills::{self, SkillMeta};
 use berserker::style::{self, Role};
 use berserker::tools::bbs::{BbsClient, BbsPostTool, BbsReadTool, BbsSearchTool, BbsVoteTool};
+use berserker::tools::compact::{CompactTool, ContextUsageTool};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
@@ -121,8 +124,9 @@ async fn main() -> Result<()> {
 
     // Startup banner (Phase 6b, from the active theme): shown for the interactive /
     // agentic entry points on a real terminal, suppressed for utility subcommands, piped
-    // stderr, and `--quiet`. In the TUI it flashes pre-alt-screen and is restored on exit;
-    // the branded title bar carries the brand during the session.
+    // stderr, and `--quiet`. In the TUI this stderr copy is pre-alt-screen (restored on
+    // exit); the art is also rendered inside the conversation pane (see `tui::run` →
+    // `push_banner`), which is where the operator actually sees it during a session.
     if banner_wanted(&cli.command) && !cli.quiet && std::io::stderr().is_terminal() {
         for l in berserker::style::active().banner.lines() {
             eprintln!("{}", style::paint(Role::Dim, l, stderr_color()));
@@ -721,6 +725,7 @@ async fn run_agent(
                 notifier: Notifier::new(None, "run"),
                 tg_inbound,
                 tg_startup_note,
+                history_path: input_history_path(),
             },
         )
         .await?;
@@ -1086,6 +1091,20 @@ fn build_agent(
         registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
     }
 
+    // Manual-compaction surfaces (Slice 7a-ii), registered in every agentic mode:
+    // `compact` schedules a fold at the next turn boundary (the loop honors the flag,
+    // forcing a fold even on an unknown window) and `context_usage` reports the loop's
+    // latest context estimate. Both share `CompactSignals` with the loop (threaded
+    // into the agent below via `with_compact_signals`).
+    let compact_signals = CompactSignals::default();
+    registry.register(Arc::new(CompactTool::new(
+        compact_signals.requested.clone(),
+    )));
+    registry.register(Arc::new(ContextUsageTool::new(
+        compact_signals.last_used.clone(),
+        cfg.context_window,
+    )));
+
     let ctx = ToolCtx {
         workdir: workdir.clone(),
         shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
@@ -1114,7 +1133,8 @@ fn build_agent(
     let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
         .with_approver(approver)
         .with_context_window(cfg.context_window)
-        .with_compact_at(cfg.compact_at);
+        .with_compact_at(cfg.compact_at)
+        .with_compact_signals(compact_signals);
     if prompted {
         agent = agent.with_protocol(ToolProtocol::Prompted);
     }
@@ -1325,6 +1345,7 @@ async fn run_loop(
                 notifier: notifier.clone(),
                 tg_inbound,
                 tg_startup_note,
+                history_path: input_history_path(),
             },
         )
         .await?;
@@ -1714,6 +1735,7 @@ async fn run_hunt(
                 notifier: notifier.clone(),
                 tg_inbound,
                 tg_startup_note,
+                history_path: input_history_path(),
             },
         )
         .await?;
@@ -2110,6 +2132,17 @@ fn sessions_db_path() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "evildojo", "berserker")
         .context("resolving the data directory")?;
     Ok(dirs.data_dir().join("sessions.db"))
+}
+
+/// The TUI's persistent input-history file, beside the session DB
+/// (`$BERSERKER_DATA_DIR` or the XDG data dir). `None` if the data dir can't be
+/// resolved — history then stays in-memory for the session (never fatal).
+fn input_history_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("BERSERKER_DATA_DIR") {
+        return Some(PathBuf::from(dir).join("input_history.jsonl"));
+    }
+    directories::ProjectDirs::from("", "evildojo", "berserker")
+        .map(|d| d.data_dir().join("input_history.jsonl"))
 }
 
 /// Print all saved sessions (most recently updated first) to stdout.

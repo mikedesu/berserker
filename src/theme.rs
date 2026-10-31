@@ -419,10 +419,11 @@ fn color_to_sgr(c: Color) -> Option<String> {
 
 /// The default evildojo startup banner (plain ASCII so it renders in any terminal and
 /// copies cleanly). Overridable via `[theme].banner`.
-/// Default Running-spinner frames — sharp, blade-like, cycling corner fills read as a
-/// spinning shuriken. Monospace-safe + shape-first. Swappable via `[theme].spinner`
-/// (e.g. `spinner = ["🗡", "⚔"]` or a braille set).
-const DEFAULT_SPINNER: &[&str] = &["◢", "◣", "◤", "◥"];
+/// Default Running-spinner frames — the classic braille "dots" spinner: a smooth
+/// 10-frame cycle, monospace-safe (each glyph is one cell). Swappable via
+/// `[theme].spinner` (e.g. `spinner = ["🗡", "⚔"]` or the old blade set
+/// `["◢", "◣", "◤", "◥"]`).
+const DEFAULT_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Default input prompt glyph.
 const DEFAULT_PROMPT_GLYPH: &str = "›";

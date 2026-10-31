@@ -37,6 +37,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "goal",
         "pursue a goal: run a goal-driven hunt in this session",
     ),
+    (
+        "compact",
+        "compact now: fold the conversation into a digest to free context",
+    ),
     ("clear", "clear the input box"),
     ("skills", "list the loaded hunt-skills"),
     ("quit", "exit berserker"),
@@ -114,6 +118,9 @@ pub enum SlashOutcome {
     /// Start a goal-driven hunt in the current session (`/goal <text>`). The string is
     /// the goal. The TUI flips into hunt mode (the code-owned stop engine).
     StartGoal(String),
+    /// Compact the conversation now (`/compact`): the TUI folds the settled prefix into
+    /// a digest at the turn boundary, below the auto threshold, to free context.
+    Compact,
     /// Not a recognized command — send the raw input to the model verbatim.
     SendLiteral,
 }
@@ -153,6 +160,7 @@ pub fn run_command(cmd: &SlashCommand, args: &str, cmds: &[SlashCommand]) -> Sla
             "quit" => SlashOutcome::Quit,
             "help" => SlashOutcome::Note(help_text(cmds)),
             "skills" => SlashOutcome::Note(skills_text(cmds)),
+            "compact" => SlashOutcome::Compact,
             "goal" => {
                 let goal = args.trim();
                 if goal.is_empty() {
@@ -282,6 +290,7 @@ mod tests {
         let cmds = registry();
         assert_eq!(dispatch("/clear", &cmds), SlashOutcome::ClearInput);
         assert_eq!(dispatch("/quit", &cmds), SlashOutcome::Quit);
+        assert_eq!(dispatch("/compact", &cmds), SlashOutcome::Compact);
         match dispatch("/help", &cmds) {
             SlashOutcome::Note(n) => {
                 assert!(n.contains("/help"));

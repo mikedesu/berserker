@@ -1789,6 +1789,40 @@ nothing is lost. *(Added 2026-10-25.)*
   fold needs a live LLM call (the summary). Candidate to **pull forward** — high-value for long
   interactive/hunt sessions. (The auto-compaction `compact_at` threshold is already
   `--compact-at` / `[provider].compact_at`.)
+
+  **Slice 7a — `/compact` ✅ DONE 2026-10-31 (operator-verified live). Threading decision
+  (A):** fold state becomes shared interior-mutable state on `Agent`
+  (`Arc<Mutex<FoldState{covers, digest, digest_tokens}>>`, the `RateDial` pattern) that both
+  `run` and `compact_now` read and write. Today `run` takes `&self` and rebuilds fold state
+  locally each call from `self.fold_covers`/`self.fold_digest` (set once at build), and the TUI
+  holds `&agent`, so an internal fold never threads to the next turn — turn 2 re-sends the raw
+  prefix and re-folds from scratch (the persisted digest is only reused on *resume*). Approach A
+  gives the manual trigger a place to put its anchor **and** fixes that re-fold-every-turn waste.
+  Two vertical slices, each green:
+
+  - **Slice 7a-i — core + `/compact` (operator-direct, immediate).**
+    - [x] `Agent`: `Arc<Mutex<FoldState>>` seeded by `with_fold`; `run` reads/writes it instead of
+          the `self.fold_*` locals (internal folds now thread across turns in one process).
+    - [x] Extract the inline fold (`agent.rs` ~457–483) into `compact_now(&self, &mut Vec<Message>,
+          &mut dyn EventSink) -> FoldReport` — force `try_fold` regardless of `is_due`, persist via
+          `recorder.on_digest`, update the shared state, emit `on_compaction`, return tokens
+          before→after + folded count (or a "nothing to fold" report).
+    - [x] `compact_requested: Arc<AtomicBool>`; the `run` compaction checkpoint force-folds when
+          set, **outside** the `is_active()` guard so it works even on an unknown window.
+    - [x] `/compact` built-in in `slash.rs` + `SlashOutcome::Compact`; TUI `PaletteRun::Compact`
+          runs `compact_now` at the turn boundary and surfaces `[compacted] N→M tok`.
+    - [x] Tests: `compact_now` fold + no-op; flag honored in `run`; fold threads turn→turn; slash
+          dispatch. Runnable: `/compact` in a live interactive/hunt TUI session.
+  - **Slice 7a-ii — `compact` tool + `context_usage` tool (promptable / remote).**
+    - [x] `compact` tool sets the `Arc<AtomicBool>` and returns "scheduled" (tools can't mutate the
+          conversation, so the loop folds at the next boundary; mirrors `SetRateTool`).
+    - [x] `context_usage` tool: reads a shared `Arc<AtomicU64>` last-used (updated in `run`'s
+          `on_context`) + the window → `used / window (pct)` (the model can't see the display-only
+          `[context]` line today).
+    - [x] Both registered in `build_agent` (all agentic modes). Tests: flag set/return, usage math,
+          flag honored. Runnable: prompt "compact" / "how much context", including over Telegram
+          (the operator's *how much? → compact it* flow).
+
 - **Telegram channel model (cursor reads):** move relay reads from destructive drain to
   **cursor/`after_id`** reads so a `global` message can reach *all* agents (broadcast)
   and one agent can read/write *multiple* channels — obsoletes the drain + 5g-iv

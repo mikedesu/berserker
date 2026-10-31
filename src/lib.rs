@@ -12,6 +12,7 @@ pub mod authorize;
 pub mod autonomy;
 pub mod config;
 pub mod context;
+pub mod history;
 pub mod logging;
 pub mod markdown;
 pub mod memory;
