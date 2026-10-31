@@ -90,6 +90,7 @@ async fn main() -> Result<()> {
         no_telegram: cli.no_telegram,
         tg_inbound: cli.tg_inbound,
         tg_poll: cli.tg_poll,
+        no_project_context: cli.no_project_context,
     };
     let cfg = config::load(overrides)?;
     let stream = !cli.no_stream;
@@ -647,7 +648,7 @@ async fn run_agent(
     } else {
         (None, None, None)
     };
-    let mut agent = build_agent(
+    let (mut agent, project_note) = build_agent(
         provider,
         cfg,
         AgentBuild {
@@ -726,6 +727,7 @@ async fn run_agent(
                 tg_inbound,
                 tg_startup_note,
                 history_path: input_history_path(),
+                project_context_note: project_note,
             },
         )
         .await?;
@@ -976,11 +978,14 @@ fn fold_telegram_inbound(
 /// (BERSERKER.md body + memory, read fresh, + an optional run-mode note). Shared by
 /// `run_agent` (interactive / TUI) and `run_loop` (unattended autonomy) so both get
 /// an identical build; the caller attaches the recorder and any fold state.
+/// Build the agent for a run. Returns the agent and an optional one-line
+/// project-context note (the loaded working-dir files) for the caller to surface in
+/// the TUI conversation pane; `None` when no project context was loaded.
 fn build_agent(
     provider: OpenAiCompatible,
     cfg: &Config,
     build: AgentBuild,
-) -> Result<Agent<OpenAiCompatible>> {
+) -> Result<(Agent<OpenAiCompatible>, Option<String>)> {
     let AgentBuild {
         prompted,
         remember,
@@ -1142,6 +1147,35 @@ fn build_agent(
     // Editable body (BERSERKER.md) + persistent memory (memory/*.md), read fresh
     // each run and injected between the body and the code-owned safety tails.
     let (body, mem) = load_prompt_layers();
+    // Project-context files (working-dir BERSERKER.md/AGENTS.md/CLAUDE.md), injected as
+    // untrusted DATA (prompt::PROJECT_CONTEXT_HEADER). cwd-only — no ancestor walk. Off
+    // when `--no-project-context` / `[prompt].project_context` / env disables it.
+    let project_layer = if cfg.project_context {
+        // Exclude the config-folder body so running berserker from its own config dir
+        // doesn't inject BERSERKER.md twice (once as the body, once as project context).
+        let exclude: Vec<PathBuf> = memory::body_path().into_iter().collect();
+        std::env::current_dir()
+            .and_then(|d| memory::load_project_context(&d, &exclude))
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to load project context");
+                None
+            })
+    } else {
+        None
+    };
+    let (project_context, project_note) = match project_layer {
+        Some(pc) => {
+            if pc.truncated {
+                eprintln!("[project-context] truncated to fit the prompt byte budget");
+            }
+            let note = format!("loaded project context: {}", pc.files.join(", "));
+            // Surface on stderr too (covers the plain path; a pre-alt-screen flash in the
+            // TUI, where the conversation-pane note is the visible copy).
+            eprintln!("[project-context] {note}");
+            (Some(pc.text), Some(note))
+        }
+        None => (None, None),
+    };
     // Compose the run-mode note(s): the loop/hunt note (if any) plus the telegram
     // operator-channel etiquette (when the `tg_*` tools are live). Both share the one
     // `with_loop_note` slot, which renders after memory and before the safety tails.
@@ -1158,9 +1192,10 @@ fn build_agent(
     agent = agent.with_system(
         berserker::prompt::SystemPrompt::new(body)
             .with_memory(mem)
+            .with_project_context(project_context)
             .with_loop_note(run_note),
     );
-    Ok(agent)
+    Ok((agent, project_note))
 }
 
 /// Everything `run_loop` needs beyond the provider + task. Bundled so the runner
@@ -1303,7 +1338,7 @@ async fn run_loop(
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "loop");
     let (mut tg_inbound, _tg_poller, tg_startup_note) = spawn_inbound_poller(cfg, &telegram).await;
-    let agent = build_agent(
+    let (agent, project_note) = build_agent(
         provider,
         cfg,
         AgentBuild {
@@ -1319,8 +1354,8 @@ async fn run_loop(
             skills: discovered.clone(),
             telegram,
         },
-    )?
-    .with_recorder(recorder.clone());
+    )?;
+    let agent = agent.with_recorder(recorder.clone());
     notifier
         .send(NotifyEvent::Start { what: task.clone() })
         .await;
@@ -1346,6 +1381,7 @@ async fn run_loop(
                 tg_inbound,
                 tg_startup_note,
                 history_path: input_history_path(),
+                project_context_note: project_note,
             },
         )
         .await?;
@@ -1690,7 +1726,7 @@ async fn run_hunt(
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "hunt");
     let (mut tg_inbound, _tg_poller, tg_startup_note) = spawn_inbound_poller(cfg, &telegram).await;
-    let agent = build_agent(
+    let (agent, project_note) = build_agent(
         provider,
         cfg,
         AgentBuild {
@@ -1706,8 +1742,8 @@ async fn run_hunt(
             skills: discovered.clone(),
             telegram,
         },
-    )?
-    .with_recorder(recorder.clone());
+    )?;
+    let agent = agent.with_recorder(recorder.clone());
     notifier
         .send(NotifyEvent::Start { what: goal.clone() })
         .await;
@@ -1736,6 +1772,7 @@ async fn run_hunt(
                 tg_inbound,
                 tg_startup_note,
                 history_path: input_history_path(),
+                project_context_note: project_note,
             },
         )
         .await?;

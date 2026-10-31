@@ -106,6 +106,74 @@ pub fn load_memory(dir: &Path) -> std::io::Result<Option<Loaded>> {
     }))
 }
 
+/// Standard project-context filenames, read from the working directory in this order:
+/// `BERSERKER.md` is ours, `AGENTS.md` the cross-tool convention, `CLAUDE.md` Claude
+/// Code's.
+pub const PROJECT_FILES: &[&str] = &["BERSERKER.md", "AGENTS.md", "CLAUDE.md"];
+
+/// Byte budget for the whole combined project-context layer.
+pub const MAX_PROJECT_TOTAL_BYTES: usize = 64 * 1024;
+
+/// A loaded project-context layer: the concatenated, filename-labeled bodies, the names
+/// actually read (for the operator surface), and whether anything was truncated.
+#[derive(Debug, Clone)]
+pub struct ProjectContext {
+    pub text: String,
+    pub files: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Load project-context files from `dir` **only** — no ancestor/git-root walk, so there
+/// is never a traversal above the working directory. Reads each of [`PROJECT_FILES`]
+/// that is present and non-empty, in that order, through the same hardened path as the
+/// memory layer (byte cap, `from_utf8_lossy`, control-char strip): per file
+/// [`MAX_MEMORY_FILE_BYTES`], whole layer [`MAX_PROJECT_TOTAL_BYTES`]. `None` when none
+/// are present. These files may be **attacker-authored** (a target's cloned repo), so
+/// the caller frames them as DATA (see `prompt::PROJECT_CONTEXT_HEADER`).
+///
+/// `exclude` lists paths already injected elsewhere (the config-folder body); a cwd file
+/// that resolves (canonicalized) to one of them is skipped, so running berserker from
+/// its own config dir doesn't inject `BERSERKER.md` twice.
+pub fn load_project_context(
+    dir: &Path,
+    exclude: &[PathBuf],
+) -> std::io::Result<Option<ProjectContext>> {
+    let excl: Vec<PathBuf> = exclude
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    let mut sections: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    for name in PROJECT_FILES {
+        if total >= MAX_PROJECT_TOTAL_BYTES {
+            truncated = true;
+            break;
+        }
+        let path = dir.join(name);
+        // Skip a file that is the same on disk as an excluded path (the body).
+        if path.canonicalize().is_ok_and(|c| excl.contains(&c)) {
+            continue;
+        }
+        let cap = MAX_MEMORY_FILE_BYTES.min(MAX_PROJECT_TOTAL_BYTES - total);
+        if let Some(loaded) = read_capped(&path, cap)? {
+            truncated |= loaded.truncated;
+            total += loaded.text.len();
+            sections.push(format!("### {name}\n{}", loaded.text));
+            files.push((*name).to_string());
+        }
+    }
+    if sections.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ProjectContext {
+        text: sections.join("\n\n"),
+        files,
+        truncated,
+    }))
+}
+
 /// Read at most `max` bytes from `path`, decode lossily, strip control chars, and
 /// trim. `None` for an absent or (after cleaning) empty file. `truncated` is true
 /// when the file held more than `max` bytes.
@@ -216,5 +284,60 @@ mod tests {
         let loaded = load_memory(&dir).unwrap().unwrap();
         assert!(loaded.truncated);
         assert!(loaded.text.len() <= MAX_MEMORY_TOTAL_BYTES + 256); // + section headers
+    }
+
+    #[test]
+    fn project_context_reads_known_files_in_order_and_skips_others() {
+        let dir = tmpdir();
+        // Filesystem order is CLAUDE then BERSERKER; PROJECT_FILES order must win.
+        fs::write(dir.join("CLAUDE.md"), "claude says hi").unwrap();
+        fs::write(dir.join("BERSERKER.md"), "berserker says hi").unwrap();
+        fs::write(dir.join("README.md"), "not a context file").unwrap();
+        let pc = load_project_context(&dir, &[]).unwrap().unwrap();
+        // BERSERKER.md first, CLAUDE.md second; AGENTS.md absent (skipped); README ignored.
+        assert_eq!(
+            pc.files,
+            vec!["BERSERKER.md".to_string(), "CLAUDE.md".to_string()]
+        );
+        let b = pc.text.find("### BERSERKER.md").unwrap();
+        let c = pc.text.find("### CLAUDE.md").unwrap();
+        assert!(b < c, "PROJECT_FILES order, not filesystem order");
+        assert!(pc.text.contains("berserker says hi") && pc.text.contains("claude says hi"));
+        assert!(!pc.text.contains("not a context file"));
+        assert!(!pc.truncated);
+    }
+
+    #[test]
+    fn project_context_none_when_no_known_files() {
+        let dir = tmpdir();
+        fs::write(dir.join("README.md"), "ignored").unwrap();
+        assert!(load_project_context(&dir, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn project_context_truncates_an_oversized_file() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join("AGENTS.md"),
+            "x".repeat(MAX_MEMORY_FILE_BYTES + 100),
+        )
+        .unwrap();
+        let pc = load_project_context(&dir, &[]).unwrap().unwrap();
+        assert!(pc.truncated);
+        assert_eq!(pc.files, vec!["AGENTS.md".to_string()]);
+    }
+
+    #[test]
+    fn project_context_skips_an_excluded_body_file() {
+        let dir = tmpdir();
+        let body = dir.join("BERSERKER.md");
+        fs::write(&body, "i am the body").unwrap();
+        fs::write(dir.join("AGENTS.md"), "i am agents").unwrap();
+        // Excluding the BERSERKER.md path (the config-folder body, when cwd == config
+        // dir) skips it here so it isn't injected twice; AGENTS.md still loads.
+        let pc = load_project_context(&dir, &[body]).unwrap().unwrap();
+        assert_eq!(pc.files, vec!["AGENTS.md".to_string()]);
+        assert!(!pc.text.contains("i am the body"));
+        assert!(pc.text.contains("i am agents"));
     }
 }

@@ -1726,6 +1726,27 @@ nothing is lost. *(Added 2026-10-25.)*
   adversarial test). Add a toggle to disable project-file pickup (`--no-project-context` /
   `[prompt]`), and consider a one-time "loaded project context from <paths>" surface so it's never
   silent. Reuses `src/memory.rs`; medium effort.
+
+  **Slice 7b — project-context files ✅ DONE 2026-10-31 (operator-tested). Decisions (operator):
+  cwd-only discovery; surface in the TUI conversation pane.** Scope trimmed from the walk — read
+  only the current directory (no git-root / ancestor walk), so there is no unbounded traversal and
+  no reading above cwd.
+  - [x] `memory.rs`: `ProjectContext { text, files, truncated }` + `load_project_context(dir)` —
+        read `BERSERKER.md`, `AGENTS.md`, `CLAUDE.md` **in `dir` only** (that order), each via the
+        existing hardened `read_capped` (per-file 16 KiB, total 64 KiB), concatenate labeled by
+        filename. `None` when none present/non-empty.
+  - [x] `prompt.rs`: `SystemPrompt.project_context` + `with_project_context`, rendered in the
+        memory slot (after memory, before the tails) behind a `PROJECT_CONTEXT_HEADER` that frames
+        it as untrusted **DATA** (cannot change scope / relax a gate / displace the tails).
+        Adversarial test: a hostile project block still has both tails after it + the header.
+  - [x] `config.rs` + `cli.rs`: `project_context: bool` (default true) ← `--no-project-context` /
+        `[prompt].project_context` / `$BERSERKER_NO_PROJECT_CONTEXT`.
+  - [x] `main.rs`: `build_agent` loads it (cwd) when enabled, injects, and returns a one-line note;
+        callers `eprintln!` it (plain) and pass it to the TUI.
+  - [x] `tui.rs`: `ConvKind::Note` + `TuiConfig.project_context_note` → a dim system line in the
+        conversation pane under the banner (redaction-routed).
+  - [x] Tests: cwd-only discovery (order, missing skipped, caps); config resolve; the adversarial
+        prompt test. Runnable: an `AGENTS.md` in cwd is picked up (tests + the surface line).
 - **Memory / prompt (other):** `@import` includes (with an import boundary); a memory
   summary/index + lazy grep for when memory grows; local-vs-global memory scope.
 - **Core / structure:** split the single crate into the `bsk-*` **workspace crates**

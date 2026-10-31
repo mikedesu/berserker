@@ -128,6 +128,13 @@ pub struct Cli {
     #[arg(long = "no-remember", global = true)]
     pub no_remember: bool,
 
+    /// Do not read working-directory context files (`BERSERKER.md`/`AGENTS.md`/
+    /// `CLAUDE.md`). Pickup is **on by default**; these files are injected as untrusted
+    /// DATA (a cloned target repo may author them). Also `[prompt].project_context` /
+    /// `$BERSERKER_NO_PROJECT_CONTEXT`.
+    #[arg(long = "no-project-context", global = true)]
+    pub no_project_context: bool,
+
     /// Drop the file-writing tools (write_file / edit_file, and `remember`) so the
     /// agent can only read, search, fetch, and run commands — for observation /
     /// monitoring loops. (Note: `shell` can still write via redirects like `>`.)

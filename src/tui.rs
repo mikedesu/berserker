@@ -167,6 +167,9 @@ impl EventSink for TuiSink {
 enum ConvKind {
     /// The startup ASCII banner, seeded once at the top (rendered verbatim).
     Banner,
+    /// A dim system line in the conversation pane (e.g. the project-context load
+    /// notice), redaction-routed at render time.
+    Note,
     User,
     Thinking,
     Answer,
@@ -477,6 +480,18 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Banner,
             text: art.to_string(),
+        });
+    }
+
+    /// Push a dim system line into the conversation pane (e.g. the project-context load
+    /// notice). No-op if blank.
+    fn push_note_conv(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.conversation.push(ConvBlock {
+            kind: ConvKind::Note,
+            text: text.to_string(),
         });
     }
 
@@ -885,6 +900,14 @@ fn conversation_text(app: &App) -> Text<'static> {
                 // detector would otherwise chew the `/_.../` art in redacted mode).
                 for l in block.text.lines() {
                     lines.push(Line::styled(l.to_string(), dim));
+                }
+                lines.push(Line::raw(""));
+            }
+            ConvKind::Note => {
+                // A dim system line (e.g. "loaded project context: …"). Redaction-routed
+                // (filenames/paths mask when the channel is on, fail-closed).
+                for l in block.text.lines() {
+                    lines.push(Line::styled(line_of(l), dim));
                 }
                 lines.push(Line::raw(""));
             }
@@ -1411,6 +1434,9 @@ pub struct TuiConfig {
     /// at startup and appended on each typed submit. `None` ⇒ in-memory only (this
     /// session), e.g. when the data dir can't be resolved.
     pub history_path: Option<PathBuf>,
+    /// One-line "loaded project context: …" notice (Slice 7b), shown as a dim system line
+    /// in the conversation pane under the banner. `None` ⇒ no project context loaded.
+    pub project_context_note: Option<String>,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -1514,6 +1540,7 @@ pub async fn run<P: Provider>(
         mut tg_inbound,
         tg_startup_note,
         history_path,
+        project_context_note,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -1552,6 +1579,11 @@ pub async fn run<P: Provider>(
     // stderr copy (main.rs) is swallowed by the alternate screen, so this is where the
     // operator actually sees the brand art during a session.
     app.push_banner(&crate::style::active().banner);
+    // Project-context load notice (Slice 7b), under the banner — a dim system line so the
+    // operator sees which working-dir files were picked up (pre-alt-screen eprintln aside).
+    if let Some(note) = &project_context_note {
+        app.push_note_conv(note);
+    }
     // Show the operator's seed task in the transcript.
     if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
         && !seed.is_empty()

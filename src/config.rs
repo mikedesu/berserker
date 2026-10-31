@@ -66,6 +66,10 @@ pub struct Config {
     /// registration is further gated at runtime by a relay `/health` probe); `None` ⇒
     /// disabled (`--no-telegram` or `[telegram].enabled = false`). Active by default.
     pub telegram: Option<TelegramConfig>,
+    /// Read project-context files (`BERSERKER.md`/`AGENTS.md`/`CLAUDE.md`) from the
+    /// working directory and inject them as DATA. On by default; disabled via
+    /// `--no-project-context` / `$BERSERKER_NO_PROJECT_CONTEXT` / `[prompt].project_context`.
+    pub project_context: bool,
 }
 
 /// Resolved Telegram-relay settings. The relay owns the bot token + chat id; berserker
@@ -98,6 +102,8 @@ pub struct FileConfig {
     pub agent_bbs: AgentBbsFile,
     #[serde(default)]
     pub telegram: TelegramFile,
+    #[serde(default)]
+    pub prompt: PromptFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -153,6 +159,13 @@ pub struct TelegramFile {
     pub inbound: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PromptFile {
+    /// Set `false` to disable project-context file pickup — reading
+    /// `BERSERKER.md`/`AGENTS.md`/`CLAUDE.md` from the working directory (default on).
+    pub project_context: Option<bool>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -185,6 +198,8 @@ pub struct Overrides {
     /// `--tg-poll <secs>`; background inbound poll interval (default 30). Setting it
     /// implies `--tg-inbound`.
     pub tg_poll: Option<u64>,
+    /// `--no-project-context`; disable reading working-dir context files.
+    pub no_project_context: bool,
 }
 
 impl Config {
@@ -362,6 +377,18 @@ impl Config {
             })
             || file.engagement.slayer.unwrap_or(false);
 
+        // Project-context files: on by default, disabled by ANY source (CLI
+        // `--no-project-context`, `$BERSERKER_NO_PROJECT_CONTEXT`, or
+        // `[prompt].project_context = false`).
+        let project_context = !cli.no_project_context
+            && !get_env("BERSERKER_NO_PROJECT_CONTEXT").is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            && file.prompt.project_context != Some(false);
+
         Ok(Config {
             profile,
             base_url,
@@ -379,6 +406,7 @@ impl Config {
             agent_bbs,
             bbs_user,
             telegram,
+            project_context,
         })
     }
 }
@@ -806,6 +834,55 @@ mod tests {
             Config::resolve(file, |_| None, Overrides::default())
                 .unwrap()
                 .slayer
+        );
+    }
+
+    #[test]
+    fn project_context_on_by_default_off_from_any_source() {
+        // On unless disabled.
+        let on = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert!(on.project_context);
+        // CLI `--no-project-context` turns it off.
+        let off = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                no_project_context: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!off.project_context);
+        // A truthy env var turns it off.
+        let off = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_NO_PROJECT_CONTEXT", "1")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(!off.project_context);
+        // `[prompt].project_context = false` turns it off; `true` keeps it on.
+        let file = FileConfig {
+            prompt: PromptFile {
+                project_context: Some(false),
+            },
+            ..Default::default()
+        };
+        assert!(
+            !Config::resolve(file, |_| None, Overrides::default())
+                .unwrap()
+                .project_context
+        );
+        let file = FileConfig {
+            prompt: PromptFile {
+                project_context: Some(true),
+            },
+            ..Default::default()
+        };
+        assert!(
+            Config::resolve(file, |_| None, Overrides::default())
+                .unwrap()
+                .project_context
         );
     }
 
