@@ -125,10 +125,15 @@ async fn main() -> Result<()> {
 
     // Startup banner (Phase 6b, from the active theme): shown for the interactive /
     // agentic entry points on a real terminal, suppressed for utility subcommands, piped
-    // stderr, and `--quiet`. In the TUI this stderr copy is pre-alt-screen (restored on
-    // exit); the art is also rendered inside the conversation pane (see `tui::run` →
-    // `push_banner`), which is where the operator actually sees it during a session.
-    if banner_wanted(&cli.command) && !cli.quiet && std::io::stderr().is_terminal() {
+    // stderr, and `--quiet`. Skipped when the full-screen TUI will run — it renders the
+    // banner in its conversation pane (`tui::run` → `push_banner`); a stderr copy here
+    // would be restored "behind" the TUI on exit (double banner). So this stderr copy is
+    // only for the plain paths (chat/repl, `--no-tui`, piped stdout).
+    if banner_wanted(&cli.command)
+        && !cli.quiet
+        && std::io::stderr().is_terminal()
+        && !tui_will_render(&cli.command, cli.no_tui)
+    {
         for l in berserker::style::active().banner.lines() {
             eprintln!("{}", style::paint(Role::Dim, l, stderr_color()));
         }
@@ -364,6 +369,25 @@ fn banner_wanted(cmd: &Option<Commands>) -> bool {
                 | Commands::Prompt { .. }
         )
     )
+}
+
+/// Whether this invocation will run the full-screen TUI, which renders the startup
+/// banner inside its own conversation pane. Used to suppress the pre-alt-screen stderr
+/// banner for those runs — otherwise it shows twice: once in-pane, and again on the
+/// main screen that `LeaveAlternateScreen` restores "behind" the TUI on exit. The TUI
+/// commands are the bare session + run/resume/loop/hunt (not chat/repl, which stream
+/// plainly and keep the stderr banner).
+fn tui_will_render(command: &Option<Commands>, no_tui: bool) -> bool {
+    let tui_capable = matches!(
+        command,
+        None | Some(
+            Commands::Run { .. }
+                | Commands::Resume { .. }
+                | Commands::Loop { .. }
+                | Commands::Hunt { .. }
+        )
+    );
+    tui_capable && !no_tui && std::io::stdout().is_terminal()
 }
 
 fn make_channel(
@@ -1168,10 +1192,9 @@ fn build_agent(
             if pc.truncated {
                 eprintln!("[project-context] truncated to fit the prompt byte budget");
             }
+            // The note is surfaced by the caller: the TUI shows it in the conversation
+            // pane (a stderr copy here would be restored "behind" the TUI on exit).
             let note = format!("loaded project context: {}", pc.files.join(", "));
-            // Surface on stderr too (covers the plain path; a pre-alt-screen flash in the
-            // TUI, where the conversation-pane note is the visible copy).
-            eprintln!("[project-context] {note}");
             (Some(pc.text), Some(note))
         }
         None => (None, None),
