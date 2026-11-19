@@ -2,15 +2,16 @@
 
 The Claude Agent SDK sidecar behind `berserker --mythos`. It is spawned by the
 Rust binary and speaks JSON lines on stdin/stdout — one object per line, no
-nesting beyond the object. Protocol version: **1** (Slice 7e-i, text only).
+nesting beyond the object. Protocol version: **1** (Slices 7e-i and 7e-ii).
 
 The sidecar owns the SDK conversation: the model, the system prompt, prompt
-caching, thinking-block replay, compaction, and the per-run cost cap. It also
-runs the SDK's inner tool loop, but in 7e-i **no tools are registered**; tool
-specs arrive in `init` and are rejected until Slice 7e-ii wires the round trip
-back to berserker's permission chokepoint. SDK built-in tools are always
-disabled (`tools=[]`), and user/project Claude Code settings are never loaded
-(`setting_sources=[]`, `strict_mcp_config=True`).
+caching, thinking-block replay, compaction, and the per-run cost cap. SDK
+built-in tools are always disabled (`tools=[]`), and user/project Claude Code
+settings and MCP servers are never loaded (`setting_sources=[]`,
+`strict_mcp_config=True`). Berserker's own tools are registered as SDK custom
+tools on an in-process MCP server named `berserker`; every handler forwards the
+call over the pipe to berserker, which runs it through its normal authorization
+and execution chokepoint. **No tool executes in this process.**
 
 ## Authentication
 
@@ -28,24 +29,37 @@ The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 ```json
 {"type":"init","model":"...","system_prompt":"...","tools":[],"workspace_id":"...","max_budget_usd":50.0,"effort":"high","credential_source":"stored"}
 {"type":"user","text":"..."}
-{"type":"tool_result","call_id":"...","content":"...","is_error":false}
+{"type":"tool_result","call_id":"mythos-...","content":"...","is_error":false}
 {"type":"interrupt"}
 {"type":"shutdown"}
 ```
 
-`init` may be sent once per sidecar process; a later `init` tears the SDK
-session down and starts a new one. `tool_result` is reserved for Slice 7e-ii and
-is answered with an `error` event for now.
+`init.tools` is the OpenAI-shaped tool list from berserker's registry. Each
+entry becomes an SDK custom tool; its model-facing name is
+`mcp__berserker__<name>`, while every frame on the pipe uses berserker's
+`<name>`. A later `init` tears the SDK session down and starts a new one.
+
+`tool_result` answers one `tool_call` frame by the sidecar-minted `call_id`. It
+is delivered immediately (not queued behind the blocked turn) and resolves the
+handler's future, which resumes the SDK turn.
 
 ## Events (sidecar -> berserker)
 
 ```json
 {"type":"text_delta","text":"..."}
 {"type":"thinking_delta","text":"..."}
-{"type":"tool_call","call_id":"...","name":"...","arguments":{}}
+{"type":"tool_call","call_id":"mythos-...","name":"shell","arguments":{}}
+{"type":"tools_pending","count":1}
 {"type":"turn_done","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":0},"cost_usd":0.0,"stop_reason":"stop","session_id":"...","error":null}
 {"type":"error","message":"...","fatal":false}
 ```
+
+A tool-using assistant message emits every `tool_call` frame, then
+`tools_pending(count)`. berserker executes those calls (authorize → run → bound)
+and answers with `tool_result` frames; the same SDK turn then continues and ends
+in another `tools_pending` or a `turn_done`. The sidecar mints the call id
+because the SDK's custom-tool handler receives only the arguments, never the
+Anthropic `tool_use` id.
 
 `stop_reason` is normalized to the OpenAI vocabulary berserker already parses:
 `stop`, `length`, `tool_calls`, `content_filter`, `interrupted`, or the raw SDK
@@ -57,6 +71,10 @@ sidecar cannot continue and exits nonzero after emitting it.
 Slice 7d spike correction), so berserker's context budgeting sees real input
 size. `cost_usd` is the SDK's `total_cost_usd` for the run.
 
+`MCP_TOOL_TIMEOUT` defaults to 30 minutes for the CLI's per-call wall clock, so a
+slow but legitimate berserker tool (a long shell command) is not cancelled
+before its result comes back. The operator's own value wins.
+
 ## Development
 
 ```sh
@@ -65,5 +83,5 @@ uv run --project bridge python -m unittest discover -s bridge/tests
 ```
 
 The Rust side spawns `uv run --project <bridge> --quiet python -m
-berserker_bridge`, or a fake sidecar in tests, so the protocol is exercised
-without network access.
+berserker_bridge`, or a fake sidecar in tests, so the protocol and the
+pause/resume tool round trip are exercised without network access.

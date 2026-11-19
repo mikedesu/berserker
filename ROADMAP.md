@@ -1768,13 +1768,17 @@ operator delegated the choice (2026-11-18), Claude chose the bridge, and the ope
 as the main plan, skipping further native probing. Slice 7d stays as reference
 and comes back only if some credential is shown to reach Mythos over raw HTTP.
 
-**★ STATUS 2026-11-18 (very late): Slice 7e-i is BUILT (uncommitted), offline tests green.** The
-Python sidecar lives in `bridge/` (`uv` project, `claude-agent-sdk`, JSON lines); the Rust end is
-`src/provider/bridge.rs` + `AnyProvider` dispatch + `Profile::Mythos` + the `--mythos`/`--deepseek`
-clap group, with `[provider] workspace_id` / `$ANTHROPIC_WORKSPACE_ID` / the Claude CLI config file as
-the selector. `chat`/`repl` work in principle; every agentic command is refused with a clear
-`Slice 7e-ii` message. Protocol and history handling are covered by a fake sidecar (no network); the
-live Mythos call is still **operator-run** and has not been made.
+**★ STATUS 2026-11-18 (very late): Slice 7e-i is BUILT and COMMITTED (`593cefb`), offline tests
+green; the operator's live text smoke passed.** The Python sidecar lives in `bridge/` (`uv` project,
+`claude-agent-sdk`, JSON lines); the Rust end is `src/provider/bridge.rs` + `AnyProvider` dispatch +
+`Profile::Mythos` + the `--mythos`/`--deepseek` clap group, with `[provider] workspace_id` /
+`$ANTHROPIC_WORKSPACE_ID` / the Claude CLI config file as the selector.
+
+**★ STATUS 2026-11-19: Slice 7e-ii is BUILT (uncommitted), offline tests green.** Berserker's tools
+now round-trip through the bridge: the sidecar registers them as SDK custom tools, mints the call id,
+pauses the SDK turn (`tools_pending`), and resumes on berserker's `tool_result`. Execution stays in
+Rust behind the unchanged permission chokepoint. `run` is allowed under `--mythos`; autonomy, resume,
+and the TUI remain gated to 7e-iv. The live tool round trip is still the operator's smoke.
 
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
@@ -2112,12 +2116,39 @@ first; only the calls used in `repl.py` are verified.
 
   **Slice 7e-ii — berserker tools through the bridge.** Runnable: `berserker --mythos run "list
   files then read README"` drives berserker's own tools.
-  - [ ] The sidecar turns each tool spec from `init` into an SDK custom tool whose handler emits
-        `tool_call` and awaits `tool_result`. Built-in SDK tools off; no user/project Claude Code
-        settings loaded (`setting_sources=[]`, as in `repl.py`).
-  - [ ] berserker executes through the same chokepoint as today (authorize, gates, PARK, output
-        bounding). Pin with a test: a denied call returns a denial result and never executes.
-  - [ ] Tests: tool round-trip, parallel calls, a tool error, an interrupt mid-call.
+  *(Detailed 2026-11-19 before code. Design facts from the installed SDK 0.2.184: an SDK custom-tool
+  handler receives only `args` — never the Anthropic `tool_use` id — and runs inside the same asyncio
+  loop. So the sidecar mints the call id and pauses the SDK turn, and berserker answers over the
+  pipe.)*
+  - [x] Protocol extension: add the sidecar→berserker event `tools_pending {count}` after all
+        `tool_call` frames for one assistant message; `tool_result {call_id, content, is_error}` becomes
+        live (it was defined but rejected in 7e-i). Model-facing tool names are
+        `mcp__berserker__<name>`; the frames carry berserker's canonical `<name>`.
+  - [x] Sidecar: turn each `init.tools[]` entry into an SDK custom tool (in-process MCP server
+        `berserker`) whose handler emits `tool_call` with a sidecar-minted id, registers a future,
+        then awaits `tool_result`; return `{content:[{type:text,text}], is_error}` to the SDK. Barrier:
+        when the `AssistantMessage` carries N tool blocks, wait (bounded) until N handlers have
+        emitted, then emit `tools_pending(N)`. Built-ins off, `setting_sources=[]`,
+        `strict_mcp_config=True`, every tool in `allowed_tools` so nothing prompts.
+  - [x] Rust: send tool specs in `init`; restart the sidecar if the advertised specs change. On
+        `tools_pending`, yield `Finish(ToolCalls)` and end the stream; on the next `chat_stream`, take
+        the caller's new `role="tool"` messages, send `tool_result` for each pending id, and continue
+        reading the same SDK turn. A rewritten history while paused is an error. Prefix comparison
+        ignores `reasoning_content` (chat/repl drop it; the agent keeps it — the SDK owns its own
+        thinking blocks either way).
+  - [x] berserker executes through the same chokepoint as today (authorize, gates, PARK, output
+        bounding) — nothing about this slice moves execution into Python. Pin with a bridge test that
+        a denial-shaped result reaches the model verbatim; the native-path denial is already pinned by
+        the agent tests.
+  - [x] Tests: tool round-trip, two parallel calls, a tool error result, verbatim result content,
+        a missing/unknown `tool_result`, and the pause→resume state machine. Fake sidecar only; no
+        network. Live Mythos call remains operator-run.
+  - [x] Gate change: `run` becomes allowed under `--mythos`; `loop`/`hunt`/`resume`/bare TUI and
+        `schedule run` stay blocked until 7e-iv. **Known limitation:** the SDK has no per-turn
+        tool-choice control, so the step-budget `ToolChoice::None` is prompt-enforced ("do not call
+        any more tools") rather than API-enforced; if the model calls one anyway, the wrap-up ignores
+        it and the sidecar is killed at process exit.
+        *(Built 2026-11-19: 445 lib + 15 bin green, 17 Python tests green; the live tool round trip is the operator's smoke and is still pending.)*
 
   **Slice 7e-iii — spend, refusals, effort (the operator decisions from Slice 7d).** Runnable:
   `berserker --mythos --max-cost 0.05 run "…"` stops at the cap with a clear line.

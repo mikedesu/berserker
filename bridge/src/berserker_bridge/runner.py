@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,12 @@ class Bridge:
     def __init__(self, emit) -> None:
         self._emit = emit
         self._client = None
+        # Tool calls awaiting berserker's results, keyed by the id we minted.
+        self._pending: dict[str, asyncio.Future] = {}
+        # Handlers that have emitted their tool_call for the current turn.
+        self._started = 0
+        # Canonical names installed in the current SDK session.
+        self._tool_names: set[str] = set()
 
     @property
     def connected(self) -> bool:
@@ -62,11 +69,32 @@ class Bridge:
             raise BridgeError("max_budget_usd must be a positive number")
 
         tools = request.get("tools") or []
+        mcp_servers: dict[str, Any] = {}
+        allowed_tools: list[str] = []
         if tools:
-            raise BridgeError(
-                "tool specs are not supported in 7e-i; "
-                "berserker must run chat/repl until Slice 7e-ii wires the tool round trip"
-            )
+            from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
+
+            specs = _tool_specs(tools)
+            # Berserker already bounds tool output; keep that full result inline
+            # instead of letting the CLI spill it and hand the model a preview.
+            annotations = ToolAnnotations(maxResultSizeChars=200_000)
+            mcp_servers = {
+                "berserker": create_sdk_mcp_server(
+                    "berserker",
+                    tools=[
+                        tool(name, description, parameters, annotations)(
+                            self._tool_handler(name)
+                        )
+                        for name, description, parameters in specs
+                    ],
+                )
+            }
+            allowed_tools = [
+                f"mcp__berserker__{name}" for name, _, _ in specs
+            ] + [name for name, _, _ in specs]
+            self._tool_names = {name for name, _, _ in specs}
+        else:
+            self._tool_names = set()
 
         credential_source = _string(request.get("credential_source")) or "stored"
         if credential_source not in protocol.CREDENTIAL_SOURCES:
@@ -89,24 +117,107 @@ class Bridge:
             )
 
         system_prompt = _string(request.get("system_prompt"))
+        # A tool result can take as long as berserker's own tool timeout (shell
+        # commands especially). Raise the CLI's per-call MCP wall clock so a slow
+        # but legitimate tool is not cancelled out from under the Rust side.
+        tool_timeout = os.environ.get("MCP_TOOL_TIMEOUT") or "1800000"
         options = ClaudeAgentOptions(
             model=model,
             max_budget_usd=float(budget),
-            # 7e-i: no model tools. Slice 7e-ii registers berserker's tools as
-            # SDK custom tools; built-ins stay disabled then too.
+            # Berserker's tools arrive as SDK custom tools (in-process MCP);
+            # built-in Claude Code tools stay disabled.
             tools=[],
-            allowed_tools=[],
+            allowed_tools=allowed_tools,
+            mcp_servers=mcp_servers,
             # Never load user/project Claude Code settings or MCP servers.
             setting_sources=[],
             strict_mcp_config=True,
+            # Pre-approved tools run; anything else is denied rather than
+            # prompting a terminal that does not exist under the bridge.
+            permission_mode="dontAsk",
             include_partial_messages=True,
             effort=effort,
-            env={"ANTHROPIC_CUSTOM_HEADERS": _custom_headers(workspace_id)},
+            env={
+                "ANTHROPIC_CUSTOM_HEADERS": _custom_headers(workspace_id),
+                "MCP_TOOL_TIMEOUT": tool_timeout,
+            },
             system_prompt=system_prompt,
         )
         client = ClaudeSDKClient(options=options)
         await client.connect()
         self._client = client
+
+    def _tool_handler(self, name: str):
+        """Build one SDK custom-tool handler for a berserker tool.
+
+        The SDK handler receives only the arguments, never the Anthropic
+        tool_use id, so the sidecar mints the id berserker will echo back.
+        """
+
+        async def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+            loop = asyncio.get_running_loop()
+            call_id = f"mythos-{uuid.uuid4().hex}"
+            future = loop.create_future()
+            # Register before emitting: berserker can answer as soon as it sees
+            # the frame. `_started` counts only after the frame is flushed, so
+            # the pause barrier cannot overtake the tool_call line.
+            self._pending[call_id] = future
+            try:
+                await self._emit(protocol.tool_call(call_id, name, arguments))
+                self._started += 1
+                result = await future
+            finally:
+                self._pending.pop(call_id, None)
+            content = result.get("content")
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": content if isinstance(content, str) else "",
+                    }
+                ],
+                "is_error": bool(result.get("is_error")),
+            }
+
+        return handler
+
+    async def _wait_for_handlers(self, count: int) -> None:
+        """Wait until every tool handler for this assistant message has emitted."""
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        while self._started < count:
+            if loop.time() > deadline:
+                raise BridgeError(
+                    f"model requested {count} tool call(s) but only "
+                    f"{self._started} reached the bridge"
+                )
+            await asyncio.sleep(0.005)
+
+    def _our_tool(self, qualified_name: str) -> bool:
+        # Qualified (`mcp__berserker__shell`) is the default; tolerate the
+        # no-prefix mode some Claude Code configurations use.
+        if qualified_name in self._tool_names:
+            return True
+        prefix = "mcp__berserker__"
+        return qualified_name.startswith(prefix) and (
+            qualified_name[len(prefix):] in self._tool_names
+        )
+
+    async def deliver_tool_result(self, request: dict[str, Any]) -> None:
+        call_id = request.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            await self._emit(
+                protocol.error("tool_result.call_id must be a non-empty string")
+            )
+            return
+        future = self._pending.get(call_id)
+        if future is None or future.done():
+            await self._emit(
+                protocol.error(f"tool_result for unknown call {call_id}")
+            )
+            return
+        future.set_result(request)
 
     async def turn(self, text: str) -> None:
         if self._client is None:
@@ -126,6 +237,8 @@ class Bridge:
         saw_text = False
         saw_thinking = False
         saw_result = False
+        expected_calls = 0
+        self._started = 0
 
         async for message in self._client.receive_response():
             if isinstance(message, StreamEvent):
@@ -147,15 +260,14 @@ class Bridge:
                         saw_thinking = True
                         await self._emit(protocol.thinking_delta(chunk))
             elif isinstance(message, AssistantMessage):
+                tool_blocks = 0
                 for block in message.content:
                     if isinstance(block, ToolUseBlock):
-                        await self._emit(
-                            protocol.tool_call(
-                                block.id,
-                                block.name,
-                                block.input,
-                            )
-                        )
+                        # The handler emits the tool_call frame; count only calls
+                        # addressed to this bridge. A hallucinated name is the
+                        # SDK's error to return, not a pause.
+                        if self._our_tool(block.name):
+                            tool_blocks += 1
                     elif isinstance(block, TextBlock) and not saw_text:
                         # Fallback when the CLI emits no partial events.
                         if block.text:
@@ -163,6 +275,10 @@ class Bridge:
                     elif isinstance(block, ThinkingBlock) and not saw_thinking:
                         if block.thinking:
                             await self._emit(protocol.thinking_delta(block.thinking))
+                if tool_blocks:
+                    expected_calls += tool_blocks
+                    await self._wait_for_handlers(expected_calls)
+                    await self._emit(protocol.tools_pending(tool_blocks))
             elif isinstance(message, ResultMessage):
                 saw_result = True
                 error_text = None
@@ -189,6 +305,9 @@ class Bridge:
 
     async def close(self) -> None:
         client, self._client = self._client, None
+        self._pending.clear()
+        self._started = 0
+        self._tool_names = set()
         if client is None:
             return
         try:
@@ -220,6 +339,10 @@ async def read_requests(queue: asyncio.Queue, bridge: Bridge, emit) -> None:
             task = asyncio.create_task(_interrupt(bridge, emit))
             pending.add(task)
             task.add_done_callback(pending.discard)
+        elif kind == "tool_result":
+            # The turn coroutine is blocked inside the SDK waiting for this
+            # result, so it must be delivered now, not queued behind it.
+            await bridge.deliver_tool_result(request)
         elif kind == "shutdown":
             await queue.put(request)
             return
@@ -266,10 +389,6 @@ async def run(stream_out=sys.stdout) -> int:
                     await emitter.emit(
                         protocol.error(f"{type(exc).__name__}: {exc}", fatal=False)
                     )
-            elif kind == "tool_result":
-                await emitter.emit(
-                    protocol.error("tool_result is not supported until Slice 7e-ii")
-                )
     finally:
         reader.cancel()
         await bridge.close()
@@ -289,6 +408,31 @@ def main() -> int:
 
 def _string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _tool_specs(tools: Any) -> list[tuple[str, str, dict[str, Any]]]:
+    """Validate the OpenAI-style specs from `init` into SDK tool arguments."""
+
+    if not isinstance(tools, list):
+        raise BridgeError("init.tools must be a list")
+    specs: list[tuple[str, str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for entry in tools:
+        if not isinstance(entry, dict) or entry.get("type") != "function":
+            raise BridgeError("each tool spec must use type=function")
+        function = entry.get("function")
+        if not isinstance(function, dict):
+            raise BridgeError("tool spec is missing function")
+        name = _string(function.get("name"))
+        parameters = function.get("parameters")
+        if not name or not isinstance(parameters, dict):
+            raise BridgeError("tool spec needs function.name and function.parameters")
+        if name in seen:
+            raise BridgeError(f"duplicate tool name: {name}")
+        seen.add(name)
+        description = _string(function.get("description")) or name
+        specs.append((name, description, parameters))
+    return specs
 
 
 def _workspace_from_environment() -> str | None:

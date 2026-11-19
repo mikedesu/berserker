@@ -39,6 +39,7 @@ class EncodeTests(unittest.TestCase):
             protocol.text_delta("x"),
             protocol.thinking_delta("y"),
             protocol.tool_call("c1", "shell", {"cmd": "id"}),
+            protocol.tools_pending(1),
             protocol.turn_done(),
             protocol.error("boom", fatal=True),
         ]

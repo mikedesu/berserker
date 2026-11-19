@@ -11,6 +11,7 @@
 //! The SDK's built-in tools stay disabled and user/project Claude Code settings
 //! are never loaded, so nothing can bypass berserker's permission chokepoint.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -100,10 +101,15 @@ struct Inner {
     process: Option<Process>,
     /// The system prompt installed in the current SDK session.
     system_prompt: Option<String>,
+    /// Signature of the tool specs installed in the current SDK session.
+    installed_tools: Option<String>,
     /// Conversation messages the sidecar already knows, in order.
     sent: Vec<Message>,
     /// A turn was started but never reached `turn_done` (the stream was dropped).
     turn_active: bool,
+    /// The SDK turn is blocked waiting for these tool results.
+    paused: bool,
+    pending_calls: Vec<String>,
 }
 
 struct Process {
@@ -120,14 +126,18 @@ impl Inner {
             let _ = process.child.wait().await;
         }
         self.system_prompt = None;
+        self.installed_tools = None;
         self.sent.clear();
         self.turn_active = false;
+        self.paused = false;
+        self.pending_calls.clear();
     }
 
     async fn start(
         &mut self,
         cfg: &BridgeConfig,
         system_prompt: Option<&str>,
+        tools: &[ToolSpec],
     ) -> Result<(), ProviderError> {
         let mut child = spawn_sidecar(cfg)?;
         let stdin = child
@@ -149,11 +159,13 @@ impl Inner {
             });
         }
 
+        let tool_specs = serde_json::to_value(tools)
+            .map_err(|e| bridge_error(format!("encoding tool specs: {e}")))?;
         let init = json!({
             "type": "init",
             "model": cfg.model,
             "system_prompt": system_prompt,
-            "tools": [], // 7e-i: rejected by the sidecar if non-empty
+            "tools": tool_specs,
             "workspace_id": cfg.workspace_id,
             "max_budget_usd": cfg.max_budget_usd,
             "effort": cfg.effort,
@@ -168,6 +180,7 @@ impl Inner {
 
         self.process = Some(process);
         self.system_prompt = system_prompt.map(str::to_string);
+        self.installed_tools = Some(tools_signature(tools)?);
         self.sent.clear();
         Ok(())
     }
@@ -261,6 +274,10 @@ fn bridge_error(message: impl Into<String>) -> ProviderError {
     ProviderError::Stream(message.into())
 }
 
+fn tools_signature(tools: &[ToolSpec]) -> Result<String, ProviderError> {
+    serde_json::to_string(tools).map_err(|e| bridge_error(format!("encoding tool specs: {e}")))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgeEvent {
@@ -275,6 +292,10 @@ enum BridgeEvent {
         name: String,
         #[serde(default)]
         arguments: Value,
+    },
+    ToolsPending {
+        #[serde(default)]
+        count: u32,
     },
     TurnDone {
         #[serde(default)]
@@ -302,12 +323,6 @@ impl Provider for MythosBridge {
         tools: &[ToolSpec],
         _tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError> {
-        if !tools.is_empty() {
-            return Err(bridge_error(
-                "Mythos tool use through the bridge lands in Slice 7e-ii; \
-                 use `--mythos chat` or `--mythos repl` for now",
-            ));
-        }
         if self.cfg.workspace_id.is_none() {
             return Err(bridge_error(
                 "no Anthropic workspace id: set [provider] workspace_id, \
@@ -317,12 +332,13 @@ impl Provider for MythosBridge {
         }
 
         let mut inner = self.inner.lock().await;
-        inner.prepare(&self.cfg, messages).await?;
+        inner.prepare(&self.cfg, messages, tools).await?;
         let inner = self.inner.clone();
 
         let stream = async_stream::try_stream! {
             let mut assistant_text = String::new();
             let mut tool_index: u32 = 0;
+            let mut segment_calls: Vec<String> = Vec::new();
             loop {
                 let event = {
                     let mut guard = inner.lock().await;
@@ -342,6 +358,7 @@ impl Provider for MythosBridge {
                         yield StreamEvent::Reasoning(text);
                     }
                     Ok(BridgeEvent::ToolCall { call_id, name, arguments }) => {
+                        segment_calls.push(call_id.clone());
                         yield StreamEvent::ToolCallDelta {
                             index: tool_index,
                             id: Some(call_id),
@@ -349,6 +366,20 @@ impl Provider for MythosBridge {
                             arguments: arguments.to_string(),
                         };
                         tool_index += 1;
+                    }
+                    Ok(BridgeEvent::ToolsPending { count }) => {
+                        let mut guard = inner.lock().await;
+                        if segment_calls.len() != count as usize {
+                            guard.stop().await;
+                            Err(bridge_error(
+                                "Mythos bridge paused with mismatched tool calls",
+                            ))?;
+                        }
+                        guard.turn_active = false;
+                        guard.paused = true;
+                        guard.pending_calls = std::mem::take(&mut segment_calls);
+                        yield StreamEvent::Finish(FinishReason::ToolCalls);
+                        return;
                     }
                     Ok(BridgeEvent::TurnDone {
                         usage,
@@ -365,6 +396,8 @@ impl Provider for MythosBridge {
                         );
                         let mut guard = inner.lock().await;
                         guard.turn_active = false;
+                        guard.paused = false;
+                        guard.pending_calls.clear();
                         if let Some(error) = error {
                             // An SDK error result leaves the turn state uncertain:
                             // restart cleanly on the next call.
@@ -412,10 +445,26 @@ impl Inner {
         &mut self,
         cfg: &BridgeConfig,
         messages: &[Message],
+        tools: &[ToolSpec],
     ) -> Result<(), ProviderError> {
         let (system_prompt, convo) = split_system(messages);
         if convo.is_empty() {
             return Err(bridge_error("no user message to send to Mythos"));
+        }
+        let tools_sig = tools_signature(tools)?;
+
+        // The SDK turn is blocked inside a tool handler: deliver the results
+        // and continue reading the same turn. The advertised tools and system
+        // prompt must be unchanged, or the pending ids mean nothing.
+        if self.paused {
+            if self.system_prompt != system_prompt
+                || self.installed_tools.as_deref() != Some(tools_sig.as_str())
+            {
+                return Err(bridge_error(
+                    "Mythos provider settings changed while tools were pending",
+                ));
+            }
+            return self.deliver_tool_results(&convo).await;
         }
 
         // A dropped stream means the previous turn never finished; its session
@@ -423,13 +472,16 @@ impl Inner {
         if self.turn_active {
             self.stop().await;
         }
-        if self.process.is_none() || self.system_prompt != system_prompt {
+        if self.process.is_none()
+            || self.system_prompt != system_prompt
+            || self.installed_tools.as_deref() != Some(tools_sig.as_str())
+        {
             self.stop().await;
-            self.start(cfg, system_prompt.as_deref()).await?;
+            self.start(cfg, system_prompt.as_deref(), tools).await?;
         }
 
         let new_turn = convo.len() == self.sent.len() + 1
-            && convo.starts_with(&self.sent)
+            && prefix_matches(&self.sent, &convo)
             && convo.last().is_some_and(|m| m.role == "user");
 
         if new_turn {
@@ -450,7 +502,7 @@ impl Inner {
         // History diverged from what the sidecar knows. Restart and replay the
         // visible transcript as one user prompt; the SDK still owns the turn.
         self.stop().await;
-        self.start(cfg, system_prompt.as_deref()).await?;
+        self.start(cfg, system_prompt.as_deref(), tools).await?;
         let replay = replay_transcript(&convo);
         let guard = self.process.as_mut().expect("started above");
         send(guard, &json!({"type": "user", "text": replay})).await?;
@@ -458,6 +510,76 @@ impl Inner {
         self.turn_active = true;
         Ok(())
     }
+
+    /// Send one `tool_result` per pending call and resume the paused SDK turn.
+    async fn deliver_tool_results(&mut self, convo: &[Message]) -> Result<(), ProviderError> {
+        if !prefix_matches(&self.sent, convo) {
+            return Err(bridge_error(
+                "conversation changed while Mythos tools were pending",
+            ));
+        }
+        let new_messages = &convo[self.sent.len()..];
+        let mut results: HashMap<&str, &str> = HashMap::new();
+        let mut tool_messages = 0usize;
+        for message in new_messages {
+            if message.role != "tool" {
+                continue;
+            }
+            tool_messages += 1;
+            let id = message
+                .tool_call_id
+                .as_deref()
+                .ok_or_else(|| bridge_error("tool result message has no tool_call_id"))?;
+            let content = message.content.as_deref().unwrap_or("");
+            if results.insert(id, content).is_some() {
+                return Err(bridge_error(format!("duplicate tool result for {id}")));
+            }
+        }
+        if tool_messages != self.pending_calls.len() {
+            return Err(bridge_error(format!(
+                "Mythos expected {} tool result(s), got {tool_messages}",
+                self.pending_calls.len()
+            )));
+        }
+
+        let pending = self.pending_calls.clone();
+        for call_id in &pending {
+            let content = results.get(call_id.as_str()).copied().ok_or_else(|| {
+                bridge_error(format!("missing tool result for pending call {call_id}"))
+            })?;
+            let guard = self.process.as_mut().expect("paused bridge has a process");
+            send(
+                guard,
+                &json!({
+                    "type": "tool_result",
+                    "call_id": call_id,
+                    "content": content,
+                    "is_error": false,
+                }),
+            )
+            .await?;
+        }
+
+        self.sent = convo.to_vec();
+        self.paused = false;
+        self.pending_calls.clear();
+        self.turn_active = true;
+        Ok(())
+    }
+}
+
+/// Message equality for history sync, ignoring the reasoning trace: the SDK owns
+/// its own thinking blocks, and chat/repl drop reasoning from history while the
+/// agent keeps it — either way the visible conversation is the same.
+fn lenient_eq(a: &Message, b: &Message) -> bool {
+    a.role == b.role
+        && a.content == b.content
+        && a.tool_calls == b.tool_calls
+        && a.tool_call_id == b.tool_call_id
+}
+
+fn prefix_matches(sent: &[Message], convo: &[Message]) -> bool {
+    sent.len() <= convo.len() && sent.iter().zip(convo).all(|(a, b)| lenient_eq(a, b))
 }
 
 /// First system message becomes the SDK system prompt; the rest is conversation.
@@ -559,6 +681,7 @@ fn workspace_id_from_json(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::{FunctionCall, ToolCall};
     use futures_util::StreamExt;
 
     fn fake_sidecar() -> BridgeConfig {
@@ -570,8 +693,16 @@ mod tests {
     }
 
     async fn collect(provider: &MythosBridge, messages: &[Message]) -> Vec<StreamEvent> {
+        collect_with(provider, messages, &[]).await
+    }
+
+    async fn collect_with(
+        provider: &MythosBridge,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Vec<StreamEvent> {
         let mut stream = provider
-            .chat_stream(messages, &[], ToolChoice::Auto)
+            .chat_stream(messages, tools, ToolChoice::Auto)
             .await
             .expect("stream starts");
         let mut events = Vec::new();
@@ -579,6 +710,43 @@ mod tests {
             events.push(item.expect("event"));
         }
         events
+    }
+
+    fn shell_tool() -> ToolSpec {
+        ToolSpec::function(
+            "shell",
+            "run a command",
+            json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+        )
+    }
+
+    fn read_tool() -> ToolSpec {
+        ToolSpec::function(
+            "read_file",
+            "read a file",
+            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+        )
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+
+    fn call_ids(events: &[StreamEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallDelta { id, .. } => id.clone(),
+                _ => None,
+            })
+            .collect()
     }
 
     fn contents(events: &[StreamEvent]) -> String {
@@ -638,15 +806,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_specs_are_refused_before_any_process_starts() {
+    async fn tool_round_trip_resumes_the_turn() {
         let provider = MythosBridge::new(fake_sidecar());
-        let tools = [ToolSpec::function("shell", "run a command", json!({}))];
+        let tools = [shell_tool()];
+
+        let events = collect_with(&provider, &[Message::user("use-tool")], &tools).await;
+        assert_eq!(call_ids(&events), vec!["c1".to_string()]);
+        assert!(
+            matches!(
+                events.last(),
+                Some(StreamEvent::Finish(FinishReason::ToolCalls))
+            ),
+            "a pending tool call must end the stream with Finish(ToolCalls)"
+        );
+
+        // A denial-shaped result must reach the model verbatim; the chokepoint
+        // itself runs in berserker, not here.
+        let messages = [
+            Message::user("use-tool"),
+            Message::assistant_tool_calls(
+                None,
+                vec![tool_call("c1", "shell", r#"{"command":"echo hi"}"#)],
+            ),
+            Message::tool("c1", "DENIED: shell is out of scope"),
+        ];
+        let events = collect_with(&provider, &messages, &tools).await;
+        assert_eq!(contents(&events), "got:DENIED: shell is out of scope");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Finish(FinishReason::Stop)))
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_results_are_all_delivered() {
+        let provider = MythosBridge::new(fake_sidecar());
+        let tools = [shell_tool(), read_tool()];
+
+        let events = collect_with(&provider, &[Message::user("use-two-tools")], &tools).await;
+        assert_eq!(call_ids(&events), vec!["c1".to_string(), "c2".to_string()]);
+
+        let messages = [
+            Message::user("use-two-tools"),
+            Message::assistant_tool_calls(
+                None,
+                vec![
+                    tool_call("c1", "shell", r#"{"command":"echo hi"}"#),
+                    tool_call("c2", "read_file", r#"{"path":"README.md"}"#),
+                ],
+            ),
+            Message::tool("c1", "A"),
+            Message::tool("c2", "B"),
+        ];
+        let events = collect_with(&provider, &messages, &tools).await;
+        assert_eq!(contents(&events), "got:A|B");
+    }
+
+    #[tokio::test]
+    async fn missing_tool_result_is_refused() {
+        let provider = MythosBridge::new(fake_sidecar());
+        let tools = [shell_tool()];
+        let _ = collect_with(&provider, &[Message::user("use-tool")], &tools).await;
+
+        let messages = [
+            Message::user("use-tool"),
+            Message::assistant_tool_calls(
+                None,
+                vec![tool_call("c1", "shell", r#"{"command":"echo hi"}"#)],
+            ),
+        ];
         let err = provider
-            .chat_stream(&[Message::user("hi")], &tools, ToolChoice::Auto)
+            .chat_stream(&messages, &tools, ToolChoice::Auto)
             .await
             .err()
-            .expect("tools must be refused");
-        assert!(err.to_string().contains("7e-ii"));
+            .expect("a missing tool result must be refused");
+        assert!(err.to_string().contains("expected 1 tool result"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_result_is_refused() {
+        let provider = MythosBridge::new(fake_sidecar());
+        let tools = [shell_tool()];
+        let _ = collect_with(&provider, &[Message::user("use-tool")], &tools).await;
+
+        let messages = [
+            Message::user("use-tool"),
+            Message::assistant_tool_calls(
+                None,
+                vec![tool_call("c1", "shell", r#"{"command":"echo hi"}"#)],
+            ),
+            Message::tool("not-c1", "OUTPUT"),
+        ];
+        let err = provider
+            .chat_stream(&messages, &tools, ToolChoice::Auto)
+            .await
+            .err()
+            .expect("an unknown tool result must be refused");
+        assert!(err.to_string().contains("missing tool result"), "{err}");
+    }
+
+    #[test]
+    fn prefix_comparison_ignores_reasoning() {
+        let with_reasoning = Message::assistant("hello").with_reasoning(Some("why".into()));
+        assert!(lenient_eq(&Message::assistant("hello"), &with_reasoning));
+        assert!(prefix_matches(
+            &[Message::user("hi"), Message::assistant("hello")],
+            &[Message::user("hi"), with_reasoning.clone()],
+        ));
+        assert!(!prefix_matches(
+            &[Message::user("hi")],
+            &[Message::user("bye")],
+        ));
     }
 
     #[tokio::test]

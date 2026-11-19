@@ -12,7 +12,14 @@ PROTOCOL_VERSION = 1
 
 REQUEST_TYPES = frozenset({"init", "user", "tool_result", "interrupt", "shutdown"})
 EVENT_TYPES = frozenset(
-    {"text_delta", "thinking_delta", "tool_call", "turn_done", "error"}
+    {
+        "text_delta",
+        "thinking_delta",
+        "tool_call",
+        "tools_pending",
+        "turn_done",
+        "error",
+    }
 )
 
 EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -70,6 +77,16 @@ def tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
         "name": name,
         "arguments": arguments,
     }
+
+
+def tools_pending(count: int) -> dict[str, Any]:
+    """Emitted after all `tool_call` frames for one assistant message.
+
+    The SDK turn is now blocked on berserker's results; the Rust side executes
+    the calls and answers with `tool_result` frames, which resumes the turn.
+    """
+
+    return {"type": "tools_pending", "count": count}
 
 
 def turn_done(

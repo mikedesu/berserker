@@ -1,17 +1,23 @@
 """Deterministic fake sidecar for the Rust bridge tests (no network, no SDK).
 
-Protocol lines are read from stdin. The replies are fixed by the user text so
-the tests can assert the Rust side's history handling:
-- "fail..."      -> an error event, then exit
+Protocol lines are read from stdin. Replies are fixed by the user text so the
+tests can assert the Rust side's history and tool handling:
+- "fail..."             -> an error event, then exit
 - "Replay..." or a replayed transcript -> "replayed" (a restarted session)
-- first turn     -> thinking "plan" + text "hel"+"lo" + usage total 12
-- later turns    -> text "second"
+- "use-tool"            -> one tool_call + tools_pending, then echoes the result
+- "use-two-tools"       -> two tool_calls + tools_pending, then echoes both
+- first plain turn      -> thinking "plan" + text "hel"+"lo" + usage total 12
+- later plain turns     -> text "second"
 """
 
 from __future__ import annotations
 
 import json
 import sys
+
+TOOLS: set[str] = set()
+MODE = "idle"
+RESULTS: dict[str, str] = {}
 
 
 def emit(kind: str, **fields: object) -> None:
@@ -36,7 +42,18 @@ def turn_done(stop: str = "end_turn") -> None:
     )
 
 
+def tool_call(call_id: str, name: str, arguments: dict[str, object]) -> None:
+    emit("tool_call", call_id=call_id, name=name, arguments=arguments)
+
+
+def finish_tool_turn(ids: list[str]) -> None:
+    joined = "|".join(RESULTS.get(call_id, "<missing>") for call_id in ids)
+    emit("text_delta", text=f"got:{joined}")
+    turn_done()
+
+
 def main() -> int:
+    global MODE, RESULTS
     turns = 0
     for line in sys.stdin:
         line = line.strip()
@@ -44,27 +61,62 @@ def main() -> int:
             continue
         request = json.loads(line)
         kind = request.get("type")
+
         if kind == "init":
+            TOOLS.clear()
+            for spec in request.get("tools") or []:
+                TOOLS.add(spec["function"]["name"])
             continue
         if kind in {"shutdown", "eof"}:
             return 0
+        if kind == "tool_result":
+            call_id = request.get("call_id")
+            if MODE == "await-tool":
+                RESULTS[str(call_id)] = str(request.get("content", ""))
+                if all(key in RESULTS for key in ("c1",)):
+                    MODE = "idle"
+                    finish_tool_turn(["c1"])
+            elif MODE == "await-two":
+                RESULTS[str(call_id)] = str(request.get("content", ""))
+                if all(key in RESULTS for key in ("c1", "c2")):
+                    MODE = "idle"
+                    finish_tool_turn(["c1", "c2"])
+            else:
+                emit("error", message="unexpected tool_result", fatal=False)
+            continue
         if kind != "user":
             emit("error", message=f"unexpected request: {kind}", fatal=False)
             continue
+
         text = request.get("text", "")
         if text.startswith("fail"):
             emit("error", message="fake failure", fatal=False)
             return 1
         turns += 1
-        if turns == 1 and not text.startswith(
-            ("Replay", "The conversation so far")
-        ):
+        if text.startswith("Replay") or text.startswith("The conversation so far"):
+            emit("text_delta", text="replayed")
+            turn_done()
+        elif text.startswith("use-tool"):
+            if "shell" not in TOOLS:
+                emit("error", message="no shell tool installed", fatal=True)
+                return 1
+            MODE = "await-tool"
+            RESULTS = {}
+            tool_call("c1", "shell", {"command": "echo hi"})
+            emit("tools_pending", count=1)
+        elif text.startswith("use-two-tools"):
+            if "shell" not in TOOLS or "read_file" not in TOOLS:
+                emit("error", message="tools not installed", fatal=True)
+                return 1
+            MODE = "await-two"
+            RESULTS = {}
+            tool_call("c1", "shell", {"command": "echo hi"})
+            tool_call("c2", "read_file", {"path": "README.md"})
+            emit("tools_pending", count=2)
+        elif turns == 1:
             emit("thinking_delta", text="plan")
             emit("text_delta", text="hel")
             emit("text_delta", text="lo")
-            turn_done()
-        elif turns == 1:
-            emit("text_delta", text="replayed")
             turn_done()
         else:
             emit("text_delta", text="second")

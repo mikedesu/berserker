@@ -437,10 +437,10 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
     )))
 }
 
-/// Slice 7e-i capability gate: the bridge ships text-only. Tool use through the
-/// bridge is Slice 7e-ii, so refuse the agentic entry points explicitly rather
-/// than silently running them without tools. `chat` and `repl` (including a
-/// piped bare `berserker`) are allowed. Utility commands never build a provider.
+/// Slice 7e capability gate: tools work for `run` (7e-ii), but autonomy, session
+/// resume, and the TUI still land in 7e-iv. Refuse those explicitly rather than
+/// half-running them. `chat`/`repl` and `run` are allowed; utility commands never
+/// build a provider.
 fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>, no_tui: bool) -> Result<()> {
     if cfg.profile != Profile::Mythos {
         return Ok(());
@@ -448,12 +448,7 @@ fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>, no_tui: bool
     let needs_tools = match command {
         // Bare invocation: the TUI path is agentic; piped/--no-tui is the REPL.
         None => tui_will_render(command, no_tui),
-        Some(
-            Commands::Run { .. }
-            | Commands::Loop { .. }
-            | Commands::Hunt { .. }
-            | Commands::Resume { .. },
-        ) => true,
+        Some(Commands::Loop { .. } | Commands::Hunt { .. } | Commands::Resume { .. }) => true,
         Some(Commands::Schedule {
             action: ScheduleCmd::Run { .. },
         }) => true,
@@ -461,8 +456,8 @@ fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>, no_tui: bool
     };
     if needs_tools {
         anyhow::bail!(
-            "Mythos tool use through the bridge lands in Slice 7e-ii; \
-             use `berserker --mythos chat \"...\"` or `berserker --mythos repl` for now"
+            "Mythos autonomy, resume, and the TUI land in Slice 7e-iv; \
+             use `berserker --mythos run \"...\"`, `chat`, or `repl` for now"
         );
     }
     Ok(())
@@ -3428,7 +3423,7 @@ mod tests {
     }
 
     #[test]
-    fn mythos_gate_allows_text_only_and_blocks_agentic_commands() {
+    fn mythos_gate_allows_text_and_run_blocks_autonomy() {
         let cfg = Config::resolve(
             config::FileConfig {
                 provider: config::ProviderFile {
@@ -3447,18 +3442,18 @@ mod tests {
             },
             Commands::Repl,
             Commands::Sessions,
-        ];
-        for command in allowed {
-            assert!(
-                mythos_capability_gate(&cfg, &Some(command), false).is_ok(),
-                "text-only command must be allowed"
-            );
-        }
-        let blocked = [
             Commands::Run {
                 task: "x".into(),
                 session: false,
             },
+        ];
+        for command in allowed {
+            assert!(
+                mythos_capability_gate(&cfg, &Some(command), false).is_ok(),
+                "text/run command must be allowed"
+            );
+        }
+        let blocked = [
             Commands::Loop {
                 task: "x".into(),
                 interval: None,
@@ -3484,7 +3479,7 @@ mod tests {
         for command in blocked {
             assert!(
                 mythos_capability_gate(&cfg, &Some(command), false).is_err(),
-                "agentic command must be refused in 7e-i"
+                "agentic command must be refused until 7e-iv"
             );
         }
         // Non-Mythos profiles are never gated.

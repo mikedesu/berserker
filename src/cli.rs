@@ -16,7 +16,7 @@ pub struct Cli {
     pub profile: Option<String>,
 
     /// Use Claude Mythos through the Claude Agent SDK bridge (same as
-    /// `--profile mythos`). Slice 7e-i: chat/repl only; tools land in 7e-ii.
+    /// `--profile mythos`). 7e-ii: chat/repl/run; autonomy and TUI land in 7e-iv.
     #[arg(long, global = true, conflicts_with_all = ["profile", "deepseek"])]
     pub mythos: bool,
 
