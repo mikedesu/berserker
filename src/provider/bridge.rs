@@ -7,7 +7,7 @@
 //! onto the existing [`Provider`] stream, so `chat`/`repl` need no special case.
 //!
 //! The SDK's built-in tools and user/project settings are disabled. Saved chat
-//! sessions also omit custom tools and send input to the SDK verbatim.
+//! sends input verbatim and can advertise only the two project inspection tools.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,28 @@ pub const DEFAULT_EFFORT: &str = "high";
 /// Selectable Mythos effort levels (the SDK's `EffortLevel`).
 pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const DEFAULT_MODEL: &str = "claude-mythos-5-2";
+pub(crate) const LIST_PROJECT_FILES: &str = "list_project_files";
+pub(crate) const READ_PROJECT_FILE: &str = "read_project_file";
+
+fn is_saved_chat_tool(name: &str) -> bool {
+    matches!(name, LIST_PROJECT_FILES | READ_PROJECT_FILE)
+}
+
+pub(crate) struct ChatToolResult {
+    pub call_id: String,
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ClosedChat {
+    pub usage: Usage,
+    /// Run total, when the interrupted SDK turn returned its final cost.
+    pub spent_usd: Option<f64>,
+    pub cost_warning: Option<(f64, f64, u32)>,
+    pub cost_cap: bool,
+    pub refusal: Option<String>,
+}
 
 /// Which credential the sidecar may use. 7e-i ships only the proven stored-Claude-
 /// Code-login recipe; Slice 7e-iii/iv can widen it.
@@ -126,7 +148,7 @@ impl MythosBridge {
         }
     }
 
-    pub(crate) fn for_text_chat(
+    pub(crate) fn for_saved_chat(
         mut cfg: BridgeConfig,
         checkpoint: Option<ChatCheckpoint>,
         history: &[Message],
@@ -142,17 +164,26 @@ impl MythosBridge {
         bridge
     }
 
-    pub(crate) async fn text_chat_checkpoint(&self) -> Option<ChatCheckpoint> {
-        self.inner.lock().await.checkpoint
+    /// Keep the bridge's history aligned with the saved exchange. The SDK owns
+    /// the intermediate tool messages, and Rust saves only the visible reply.
+    pub(crate) async fn finish_saved_chat_turn(
+        &self,
+        reply: Option<&Message>,
+    ) -> Option<ChatCheckpoint> {
+        let mut inner = self.inner.lock().await;
+        if let Some(reply) = reply {
+            inner.sent.push(reply.clone());
+        }
+        inner.checkpoint
     }
 
     /// Interrupt the SDK and allow it to report the final charge before closing
     /// the conversation. The next turn starts from the settled local history.
-    pub(crate) async fn close_text_chat(&self) -> Option<(f64, f64, u32)> {
+    pub(crate) async fn close_saved_chat(&self) -> ClosedChat {
         debug_assert!(self.cfg.text_chat);
         let mut inner = self.inner.lock().await;
         inner.resume = None;
-        let result = if inner.turn_active {
+        let result = if inner.turn_active || inner.paused {
             if let Some(process) = &mut inner.process {
                 tokio::time::timeout(Duration::from_secs(2), interrupt_turn(process))
                     .await
@@ -164,19 +195,40 @@ impl MythosBridge {
         } else {
             None
         };
-        let mut warning = None;
-        let cap = self.cfg.max_budget_usd;
-        if let Some((usage, Some(cost))) = result {
-            let (delta, percent) = inner.account_cost(cost, cap);
-            record_charge(
-                self.cfg.ledger.as_ref(),
-                &self.cfg.profile,
-                &self.cfg.model,
-                &self.session_id,
+        let mut closed = ClosedChat::default();
+        if let Some((event, refusal)) = result {
+            closed.refusal = refusal;
+            if let Some(BridgeEvent::TurnDone {
                 usage,
-                delta,
-            );
-            warning = percent.zip(cap).map(|(p, cap)| (inner.spent_usd, cap, p));
+                cost_usd,
+                stop_reason,
+                error_kind,
+                ..
+            }) = event
+            {
+                closed.usage = usage.unwrap_or_default();
+                closed.cost_cap = error_kind.as_deref() == Some("cost_cap");
+                if stop_reason.as_deref() == Some("content_filter") {
+                    closed
+                        .refusal
+                        .get_or_insert_with(|| "unspecified".to_owned());
+                }
+                if let Some(cost) = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+                    let cap = self.cfg.max_budget_usd;
+                    let (delta, percent) = inner.account_cost(cost, cap);
+                    record_charge(
+                        self.cfg.ledger.as_ref(),
+                        &self.cfg.profile,
+                        &self.cfg.model,
+                        &self.session_id,
+                        usage,
+                        delta,
+                    );
+                    closed.spent_usd = Some(inner.spent_usd);
+                    closed.cost_warning =
+                        percent.zip(cap).map(|(p, cap)| (inner.spent_usd, cap, p));
+                }
+            }
         }
         if let Some(process) = &mut inner.process {
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -191,7 +243,7 @@ impl MythosBridge {
             .await;
         }
         inner.stop().await;
-        warning
+        closed
     }
 
     /// Attach this run to a persisted session for the spend ledger.
@@ -225,7 +277,7 @@ struct Inner {
     last_sdk_cost_usd: f64,
     warned_50: bool,
     warned_80: bool,
-    /// Supplied only when opening a saved text chat, along with its settled prefix.
+    /// Supplied only when opening a saved chat, along with its settled prefix.
     resume: Option<(ChatCheckpoint, Vec<Message>)>,
     checkpoint: Option<ChatCheckpoint>,
 }
@@ -315,7 +367,7 @@ impl Inner {
                 BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
                 _ => {
                     return Err(bridge_error(
-                        "expected the Mythos text bridge to acknowledge init",
+                        "expected the saved Mythos chat bridge to acknowledge init",
                     ));
                 }
             }
@@ -385,14 +437,15 @@ fn record_charge(
 
 async fn interrupt_turn(
     process: &mut Process,
-) -> Result<(Option<Usage>, Option<f64>), ProviderError> {
+) -> Result<(Option<BridgeEvent>, Option<String>), ProviderError> {
     send(process, &json!({"type": "interrupt"})).await?;
+    let mut refusal = None;
     loop {
-        match read_event(process).await? {
-            BridgeEvent::TurnDone {
-                usage, cost_usd, ..
-            } => return Ok((usage, cost_usd)),
-            BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
+        match read_event(process).await {
+            Ok(done @ BridgeEvent::TurnDone { .. }) => return Ok((Some(done), refusal)),
+            Ok(BridgeEvent::Refusal { category }) => refusal = Some(category),
+            // Carry a refusal even if the SDK closes the stream before reporting cost.
+            Ok(BridgeEvent::Error { .. }) | Err(_) => return Ok((None, refusal)),
             _ => {}
         }
     }
@@ -554,9 +607,14 @@ impl Provider for MythosBridge {
         tools: &[ToolSpec],
         _tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError> {
-        let text_chat = self.cfg.text_chat;
-        if text_chat && !tools.is_empty() {
-            return Err(bridge_error("saved Mythos chat accepts text only"));
+        if self.cfg.text_chat
+            && tools
+                .iter()
+                .any(|tool| !is_saved_chat_tool(&tool.function.name))
+        {
+            return Err(bridge_error(
+                "saved Mythos chat only accepts project inspection tools",
+            ));
         }
         if self.cfg.workspace_id.is_none() {
             return Err(bridge_error(
@@ -584,8 +642,41 @@ impl Provider for MythosBridge {
             }
         }
 
+        self.inner
+            .lock()
+            .await
+            .prepare(&self.cfg, messages, tools)
+            .await?;
+        Ok(self.response_stream(!tools.is_empty()))
+    }
+}
+
+impl MythosBridge {
+    /// Continue the same SDK turn without replaying or saving its tool results.
+    pub(crate) async fn continue_saved_chat(
+        &self,
+        results: &[ChatToolResult],
+    ) -> Result<EventStream, ProviderError> {
         let mut inner = self.inner.lock().await;
-        inner.prepare(&self.cfg, messages, tools).await?;
+        if !self.cfg.text_chat || !inner.paused {
+            return Err(bridge_error("saved Mythos chat has no pending tool calls"));
+        }
+        let replies = results
+            .iter()
+            .map(|result| {
+                (
+                    result.call_id.as_str(),
+                    (result.content.as_str(), result.is_error),
+                )
+            })
+            .collect();
+        inner.send_tool_results(&replies).await?;
+        Ok(self.response_stream(true))
+    }
+
+    fn response_stream(&self, tools_advertised: bool) -> EventStream {
+        let text_chat = self.cfg.text_chat;
+        let cap = self.cfg.max_budget_usd;
         let inner = self.inner.clone();
         let ledger = self.cfg.ledger.clone();
         let profile = self.cfg.profile.clone();
@@ -608,7 +699,9 @@ impl Provider for MythosBridge {
 
                 match event {
                     Ok(BridgeEvent::TextDelta { text }) => {
-                        assistant_text.push_str(&text);
+                        if !text_chat {
+                            assistant_text.push_str(&text);
+                        }
                         yield StreamEvent::Content(text);
                     }
                     Ok(BridgeEvent::ThinkingDelta { text }) => {
@@ -616,7 +709,12 @@ impl Provider for MythosBridge {
                     }
                     Ok(BridgeEvent::ToolCall { call_id, name, arguments }) => {
                         if text_chat {
-                            Err(bridge_error("unexpected tool call in saved Mythos chat"))?;
+                            if !tools_advertised || !is_saved_chat_tool(&name) {
+                                Err(bridge_error("unexpected tool call in saved Mythos chat"))?;
+                            }
+                            if call_id.is_empty() || segment_calls.contains(&call_id) {
+                                Err(bridge_error("invalid tool call id in saved Mythos chat"))?;
+                            }
                         }
                         segment_calls.push(call_id.clone());
                         yield StreamEvent::ToolCallDelta {
@@ -628,12 +726,11 @@ impl Provider for MythosBridge {
                         tool_index += 1;
                     }
                     Ok(BridgeEvent::ToolsPending { count }) => {
-                        if text_chat {
-                            Err(bridge_error("unexpected tool pause in saved Mythos chat"))?;
-                        }
                         let mut guard = inner.lock().await;
-                        if segment_calls.len() != count as usize {
-                            guard.stop().await;
+                        if segment_calls.is_empty() || segment_calls.len() != count as usize {
+                            if !text_chat {
+                                guard.stop().await;
+                            }
                             Err(bridge_error(
                                 "Mythos bridge paused with mismatched tool calls",
                             ))?;
@@ -694,6 +791,13 @@ impl Provider for MythosBridge {
                             guard.stop().await;
                             Err(bridge_error(format!("Mythos: {error}")))?;
                         }
+                        let finish = stop_reason
+                            .as_deref()
+                            .map(FinishReason::parse)
+                            .unwrap_or(FinishReason::Stop);
+                        if text_chat && finish == FinishReason::ToolCalls {
+                            Err(bridge_error("saved Mythos chat ended while requesting tools"))?;
+                        }
                         if !assistant_text.is_empty() {
                             guard.sent.push(Message::assistant(assistant_text.clone()));
                         }
@@ -713,12 +817,7 @@ impl Provider for MythosBridge {
                         if let Some(usage) = usage {
                             yield StreamEvent::Usage(usage);
                         }
-                        yield StreamEvent::Finish(
-                            stop_reason
-                                .as_deref()
-                                .map(FinishReason::parse)
-                                .unwrap_or(FinishReason::Stop),
-                        );
+                        yield StreamEvent::Finish(finish);
                         return;
                     }
                     Ok(BridgeEvent::Error { message, fatal }) => {
@@ -738,7 +837,7 @@ impl Provider for MythosBridge {
                 }
             }
         };
-        Ok(Box::pin(stream))
+        Box::pin(stream)
     }
 }
 
@@ -764,6 +863,9 @@ impl Inner {
         // and continue reading the same turn. The advertised tools and system
         // prompt must be unchanged, or the pending ids mean nothing.
         if self.paused {
+            if cfg.text_chat {
+                return Err(bridge_error("saved Mythos chat has pending tool calls"));
+            }
             if self.system_prompt != system_prompt
                 || self.installed_tools.as_deref() != Some(tools_sig.as_str())
             {
@@ -842,34 +944,46 @@ impl Inner {
             ));
         }
         let new_messages = &convo[self.sent.len()..];
-        let mut results: HashMap<&str, &str> = HashMap::new();
-        let mut tool_messages = 0usize;
+        let mut results = HashMap::new();
         for message in new_messages {
             if message.role != "tool" {
                 continue;
             }
-            tool_messages += 1;
             let id = message
                 .tool_call_id
                 .as_deref()
                 .ok_or_else(|| bridge_error("tool result message has no tool_call_id"))?;
             let content = message.content.as_deref().unwrap_or("");
-            if results.insert(id, content).is_some() {
+            if results.insert(id, (content, false)).is_some() {
                 return Err(bridge_error(format!("duplicate tool result for {id}")));
             }
         }
-        if tool_messages != self.pending_calls.len() {
+        self.send_tool_results(&results).await?;
+        self.sent = convo.to_vec();
+        Ok(())
+    }
+
+    async fn send_tool_results(
+        &mut self,
+        results: &HashMap<&str, (&str, bool)>,
+    ) -> Result<(), ProviderError> {
+        if results.len() != self.pending_calls.len() {
             return Err(bridge_error(format!(
-                "Mythos expected {} tool result(s), got {tool_messages}",
-                self.pending_calls.len()
+                "Mythos expected {} tool result(s), got {}",
+                self.pending_calls.len(),
+                results.len()
             )));
         }
 
-        let pending = self.pending_calls.clone();
-        for call_id in &pending {
-            let content = results.get(call_id.as_str()).copied().ok_or_else(|| {
-                bridge_error(format!("missing tool result for pending call {call_id}"))
-            })?;
+        for call_id in &self.pending_calls {
+            if !results.contains_key(call_id.as_str()) {
+                return Err(bridge_error(format!(
+                    "missing tool result for pending call {call_id}"
+                )));
+            }
+        }
+        for call_id in &self.pending_calls {
+            let (content, is_error) = results[call_id.as_str()];
             let guard = self.process.as_mut().expect("paused bridge has a process");
             send(
                 guard,
@@ -877,13 +991,12 @@ impl Inner {
                     "type": "tool_result",
                     "call_id": call_id,
                     "content": content,
-                    "is_error": false,
+                    "is_error": is_error,
                 }),
             )
             .await?;
         }
 
-        self.sent = convo.to_vec();
         self.paused = false;
         self.pending_calls.clear();
         self.turn_active = true;

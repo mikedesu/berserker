@@ -129,12 +129,47 @@ class TextChatTests(unittest.IsolatedAsyncioTestCase):
         client.connect.assert_awaited_once()
         await bridge.close()
 
-    async def test_resume_rejects_tool_sessions(self):
+    async def test_resume_with_only_project_file_tools(self):
+        client = SimpleNamespace(connect=mock.AsyncMock(), disconnect=mock.AsyncMock())
+        options = mock.Mock()
+        read, list_files = "read_project_file", "list_project_files"
+        sdk = SimpleNamespace(
+            ClaudeAgentOptions=options,
+            ClaudeSDKClient=mock.Mock(return_value=client),
+            get_session_info=mock.Mock(return_value=object()),
+            ToolAnnotations=mock.Mock(),
+            create_sdk_mcp_server=mock.Mock(return_value="project server"),
+            tool=mock.Mock(return_value=lambda handler: handler),
+        )
+        session = "42f89cee-0c10-478e-8968-e3f3900642e3"
+        bridge = runner.Bridge(mock.AsyncMock())
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}), mock.patch.dict(os.environ, {}):
+            self.assertTrue(await bridge.initialize({
+                "text_chat": True,
+                "resume": session,
+                "workspace_id": "fixture-workspace",
+                "tools": [spec(read), spec(list_files)],
+            }))
+        settings = options.call_args.kwargs
+        self.assertTrue(settings["verbatim_prompts"])
+        self.assertTrue(settings["strict_mcp_config"])
+        self.assertEqual(settings["resume"], session)
+        self.assertEqual(settings["tools"], [])
+        self.assertEqual(settings["setting_sources"], [])
+        self.assertEqual(settings["mcp_servers"], {"berserker": "project server"})
+        self.assertEqual(
+            settings["allowed_tools"],
+            [f"mcp__berserker__{read}", f"mcp__berserker__{list_files}", read, list_files],
+        )
+        self.assertTrue(sdk.ToolAnnotations.call_args.kwargs["readOnlyHint"])
+        await bridge.close()
+
+    async def test_resume_rejects_non_project_tools_and_run_sessions(self):
         sdk = SimpleNamespace(ClaudeAgentOptions=mock.Mock(), ClaudeSDKClient=mock.Mock())
         bridge = runner.Bridge(mock.AsyncMock())
         with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
             for request in (
-                {"text_chat": True, "tools": [spec("tool")]},
+                {"text_chat": True, "tools": [spec("read_project_file"), spec("shell")]},
                 {"resume": "fixture-session"},
             ):
                 with self.assertRaises(runner.BridgeError):

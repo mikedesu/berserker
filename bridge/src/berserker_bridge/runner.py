@@ -71,11 +71,17 @@ class Bridge:
         budget = request.get("max_budget_usd")
         sdk_budget = _sdk_budget(budget)
 
-        tools = request.get("tools") or []
+        specs = _tool_specs(request.get("tools") or [])
+        # text_chat is the existing saved-chat protocol mode.
         text_chat = request.get("text_chat") is True
         resume = _string(request.get("resume"))
-        if (text_chat and tools) or (resume is not None and not text_chat):
-            raise BridgeError("session resume is available for text-only chat")
+        if resume is not None and not text_chat:
+            raise BridgeError("session resume is available for saved Mythos chats")
+        if text_chat and any(
+            name not in {"list_project_files", "read_project_file"}
+            for name, _, _ in specs
+        ):
+            raise BridgeError("saved Mythos chat only accepts project inspection tools")
         if resume is not None:
             from claude_agent_sdk import get_session_info
 
@@ -85,13 +91,15 @@ class Bridge:
                 resume = None
         mcp_servers: dict[str, Any] = {}
         allowed_tools: list[str] = []
-        if tools:
+        if specs:
             from claude_agent_sdk import ToolAnnotations, create_sdk_mcp_server, tool
 
-            specs = _tool_specs(tools)
             # Berserker already bounds tool output; keep that full result inline
             # instead of letting the CLI spill it and hand the model a preview.
-            annotations = ToolAnnotations(maxResultSizeChars=200_000)
+            annotations = ToolAnnotations(
+                maxResultSizeChars=200_000,
+                readOnlyHint=True if text_chat else None,
+            )
             mcp_servers = {
                 "berserker": create_sdk_mcp_server(
                     "berserker",
@@ -251,6 +259,7 @@ class Bridge:
             ToolUseBlock,
         )
 
+        self._started = 0
         try:
             await self._client.query(text)
         finally:
@@ -262,7 +271,6 @@ class Bridge:
         raw_stop_reason = None
         refusal_category = None
         saw_refusal = False
-        self._started = 0
 
         async for message in self._client.receive_response():
             if isinstance(message, StreamEvent):

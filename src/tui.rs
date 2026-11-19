@@ -41,16 +41,20 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use time::{OffsetDateTime, UtcOffset};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
+    oneshot,
+};
 use tui_textarea::TextArea;
 
 use crate::agent::{Agent, AgentError, EventSink, FoldReport, RunOutcome, StopReason};
+use crate::authorize::Approver;
 use crate::autonomy::{
     AssessStatus, Budget, BudgetHit, EngineInput, StopEngine, Terminal as LoopTerminal, Tracker,
     Verdict,
 };
 use crate::logging::LogSink;
-use crate::mythos_chat::MythosChat;
+use crate::mythos_chat::{MythosChat, ProjectAccess};
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
 use crate::schedule::{self, ScheduleArgs};
@@ -274,6 +278,25 @@ enum EscapeToCancel {
     },
 }
 
+struct ProjectApproval {
+    prompt: String,
+    reply: oneshot::Sender<bool>,
+}
+
+struct TuiProjectApprover(mpsc::Sender<ProjectApproval>);
+
+#[async_trait::async_trait]
+impl Approver for TuiProjectApprover {
+    async fn approve(&self, prompt: &str) -> bool {
+        let (reply, answer) = oneshot::channel();
+        let request = ProjectApproval {
+            prompt: prompt.to_string(),
+            reply,
+        };
+        self.0.send(request).await.is_ok() && answer.await.unwrap_or(false)
+    }
+}
+
 /// The render model. `apply` folds loop events in; the editor + scroll are driven
 /// by [`Action`]s. The interesting logic is testable without a terminal.
 pub struct App {
@@ -336,6 +359,7 @@ pub struct App {
     /// consecutive Ctrl-C exits and any other key cancels. See [`App::request_quit`].
     quit_armed: bool,
     escape_to_cancel: EscapeToCancel,
+    project_approval: Option<ProjectApproval>,
     /// A transient in-progress notice (e.g. a manual `/compact` fold) shown as an
     /// animated spinner line at the bottom of the **activity** pane. `None` = nothing
     /// in progress. Static label text only (no target data).
@@ -387,6 +411,7 @@ impl Default for App {
             turn_usage: Usage::default(),
             quit_armed: false,
             escape_to_cancel: EscapeToCancel::default(),
+            project_approval: None,
             busy_note: None,
             history: Vec::new(),
             history_pos: None,
@@ -1352,10 +1377,25 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
 
     frame.render_widget(Paragraph::new(footer_line(app)), footer);
 
-    // Slash-command palette: a floating autocomplete menu above the input, rendered
-    // last so it overlays the panes. Static operator config (command/skill names +
-    // summaries) ⇒ not redacted (the typed query stays masked in the input box).
-    if app.palette_open() {
+    if let Some(approval) = &app.project_approval {
+        let width = area.width.saturating_sub(4).min(100);
+        let content = app.channel.render(&approval.prompt);
+        let block = bordered_pane("Project file access", true);
+        let prompt = Paragraph::new(format!("{content}\n\ny allow · n deny"))
+            .wrap(Wrap { trim: false })
+            .block(block);
+        let height = prompt
+            .line_count(width - 2)
+            .min(usize::from(area.height - 2)) as u16;
+        let rect = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(prompt, rect);
+    } else if app.palette_open() {
         render_palette(frame, app, input);
     }
 }
@@ -1882,6 +1922,7 @@ pub async fn run<P: Provider>(
                 &mut rx,
                 &mut input,
                 &mut guard,
+                None,
             )
             .await?;
             match &turn_end {
@@ -2467,8 +2508,8 @@ pub struct ChatTuiConfig {
     pub history_path: Option<PathBuf>,
 }
 
-/// Text chat shares the display and editor while submitting a single request
-/// per operator message. The saved transcript is rendered before the first turn.
+/// Saved chat shares the display and editor. Each operator turn can inspect the
+/// approved project, and the saved transcript is rendered before the first turn.
 pub async fn run_mythos_chat(
     chat: &mut MythosChat,
     first_prompt: Option<String>,
@@ -2476,6 +2517,8 @@ pub async fn run_mythos_chat(
 ) -> Result<Usage> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx, notifier: None };
+    let (approval_tx, mut approvals) = mpsc::channel(1);
+    let approver = TuiProjectApprover(approval_tx);
     let mut app = App::new();
     app.markdown = cfg.markdown;
     app.show_thinking = cfg.show_thinking;
@@ -2492,6 +2535,16 @@ pub async fn run_mythos_chat(
         Role::Dim,
         format!("Mythos chat {} · context managed by the SDK", chat.id()),
     );
+    let mut project = match ProjectAccess::open(std::path::Path::new("."), &approver) {
+        Ok(project) => Some(project),
+        Err(error) => {
+            app.note(
+                Role::Error,
+                format!("Project file access unavailable ({error})"),
+            );
+            None
+        }
+    };
     for message in chat.messages() {
         if let Some(content) = &message.content {
             if message.role == "user" {
@@ -2518,13 +2571,16 @@ pub async fn run_mythos_chat(
             app.mode = Mode::Running;
             guard.draw(&app)?;
             let end = wait_for_turn(
-                chat.turn(&prompt, &mut sink),
+                chat.turn_with_project(&prompt, &mut sink, project.as_mut()),
                 &mut app,
                 &mut rx,
                 &mut input,
                 &mut guard,
+                Some(&mut approvals),
             )
             .await?;
+            app.project_approval = None;
+            while approvals.try_recv().is_ok() {}
             match end {
                 TurnEnd::Done(outcome) => {
                     add_usage(&mut app.usage, &outcome.usage);
@@ -2665,6 +2721,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
     rx: &mut UnboundedReceiver<UiEvent>,
     input: &mut EventStream,
     guard: &mut TerminalGuard,
+    mut approvals: Option<&mut mpsc::Receiver<ProjectApproval>>,
 ) -> Result<TurnEnd> {
     tokio::pin!(fut);
 
@@ -2698,6 +2755,19 @@ async fn wait_for_turn<E: std::fmt::Display>(
                     guard.draw(app)?;
                 }
             }
+            approval = async {
+                match &mut approvals {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(approval) = approval {
+                    app.project_approval = Some(approval);
+                    guard.draw(app)?;
+                } else {
+                    approvals = None;
+                }
+            }
             maybe = input.next() => {
                 match maybe {
                     Some(Ok(Event::Key(key)))
@@ -2708,6 +2778,13 @@ async fn wait_for_turn<E: std::fmt::Display>(
                             Action::ScrollUp(n) => app.scroll(n as i32),
                             Action::ScrollDown(n) => app.scroll(-(n as i32)),
                             Action::FocusNext => app.focus = app.focus.next(),
+                            _ if key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+                                && matches!(key.code, KeyCode::Char('y' | 'n')) =>
+                            {
+                                if let Some(approval) = app.project_approval.take() {
+                                    let _ = approval.reply.send(key.code == KeyCode::Char('y'));
+                                }
+                            }
                             _ => {}
                         }
                         guard.draw(app)?;

@@ -2207,6 +2207,34 @@ first; only the calls used in `repl.py` are verified.
 
   Unattended Mythos modes remain gated.
 
+  **Slice 7e-iv follow-up — local source inspection in the saved Mythos TUI.**
+  Ship this before packaging. The bare `berserker --mythos` command opens the
+  saved TUI, where the operator can ask Mythos to read and summarize project source.
+  - [x] Give the saved-chat driver two tools for local source listing and reading.
+        Prompt once on first use per launch, show the project directory being approved,
+        and bound the tools to approved source files, manifests, and documentation there.
+        Check resolved paths and bound the amount of returned text.
+  - [x] Show the files actually read in the TUI activity pane and use those paths in
+        the reply so the operator can check the summary against the source.
+  - [x] Support the same file workflow after `berserker --mythos resume <id>`.
+        Preserve completed exchanges and source references, keep existing saved chats
+        resumable, and preserve the spend ledger and cancellation behavior.
+  - [x] Finish a project overview at the file-call limit. Return the results that fit
+        within the remaining calls, then request a summary of the excerpts collected.
+        If Mythos keeps requesting files, finish with a tool-free summary within the
+        remaining spend allowance.
+  - [x] Run the CLI and TUI smoke tests with a fake sidecar. Prove that the bare and
+        resumed TUI can read real local fixtures, scope checks reject files outside the
+        approved project, and canceling a reply preserves the completed transcript.
+        Debug and release passed, including older text-chat resume, approval denial, and
+        cancellation spend. The regression test covers exact and oversized batches,
+        repeated tool requests, and an interrupted turn with no reported cost.
+  - [x] Operator live summary smoke with `./target/release/berserker --mythos --effort low --max-cost 5`.
+        The operator confirmed file reads in Activity and a completed source summary after the
+        file-call limit fix.
+  - [ ] Live file read after resume. Reopen the same chat and ask for one more source file.
+        This passed in both offline terminal smoke tests.
+
   **Slice 7e-v — packaging, docs, safety.** Runnable: a fresh `make install` gives a working
   `berserker --mythos`.
   - [ ] `make install` installs the sidecar and its environment; README documents the

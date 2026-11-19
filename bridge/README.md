@@ -34,7 +34,7 @@ The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 {"type":"shutdown"}
 ```
 
-`init.tools` is the OpenAI-shaped tool list from berserker's registry. Each
+`init.tools` is the OpenAI-shaped tool list supplied by berserker. Each
 entry becomes an SDK custom tool; its model-facing name is
 `mcp__berserker__<name>`, while every frame on the pipe uses berserker's
 `<name>`. A later `init` tears the SDK session down and starts a new one.
@@ -42,11 +42,14 @@ entry becomes an SDK custom tool; its model-facing name is
 SDK budget. The Rust side sends only the run's **remaining** allowance after a
 sidecar restart, so the per-run cap survives a history-rewrite restart.
 
-Saved text chats send `text_chat: true` with an empty `tools` list. They can
-include a `resume` session ID from the last completed reply. The sidecar replies
-with `ready` and a `resumed` boolean before accepting the prompt. When the SDK
-session file is missing, berserker replays the saved text transcript. Resuming
-restores the SDK's prior spend, which berserker subtracts when recording new charges.
+Saved Mythos chats send `text_chat: true`. The TUI advertises
+`list_project_files` and `read_project_file` and asks for access to the launch
+directory on first use. Plain terminal chat sends an empty `tools` list.
+Both can include a `resume` session ID from the last completed reply. The
+sidecar replies with `ready` and a `resumed` boolean before accepting the prompt.
+When the SDK session file is missing, berserker replays the saved conversation
+and its source references. Resuming restores the SDK's prior spend, which
+berserker subtracts when recording new charges.
 
 On cancellation, berserker sends `interrupt`, collects any reported charge,
 and closes the SDK client. The transcript retains completed exchanges.

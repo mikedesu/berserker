@@ -952,7 +952,7 @@ fn estimate_now(
     }
 }
 
-fn add_usage(a: Usage, b: Usage) -> Usage {
+pub(crate) fn add_usage(a: Usage, b: Usage) -> Usage {
     Usage {
         prompt_tokens: a.prompt_tokens + b.prompt_tokens,
         completion_tokens: a.completion_tokens + b.completion_tokens,

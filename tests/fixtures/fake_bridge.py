@@ -6,6 +6,9 @@ tests can assert the Rust side's history and tool handling:
 - "Replay..." or a replayed transcript -> "replayed" (a restarted session)
 - "use-tool"            -> one tool_call + tools_pending, then echoes the result
 - "use-two-tools"       -> two tool_calls + tools_pending, then echoes both
+- "inspect project"     -> list the root, read src/main.rs, then echo the excerpt
+- "read fixture <path>" -> one scoped read, echoing the result or error
+- "inspect past project file limit" -> request enough reads to trigger wrap-up
 - first plain turn      -> thinking "plan" + text "hel"+"lo" + usage total 12
 - later plain turns     -> text "second"
 """
@@ -19,6 +22,7 @@ TOOLS: set[str] = set()
 MODE = "idle"
 RESULTS: dict[str, str] = {}
 TEXT_SESSION = "42f89cee-0c10-478e-8968-e3f3900642e3"
+PROJECT_TOOLS = {"list_project_files", "read_project_file"}
 
 
 def emit(kind: str, **fields: object) -> None:
@@ -28,7 +32,7 @@ def emit(kind: str, **fields: object) -> None:
 
 def turn_done(
     stop: str = "end_turn",
-    cost: float = 0.0001,
+    cost: float | None = 0.0001,
     error: str | None = None,
     error_kind: str | None = None,
 ) -> None:
@@ -63,6 +67,9 @@ def main() -> int:
     global MODE, RESULTS
     turns = 0
     resumed = False
+    wrap_up = False
+    max_budget = None
+    limit_mode = ""
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -75,21 +82,74 @@ def main() -> int:
             for spec in request.get("tools") or []:
                 TOOLS.add(spec["function"]["name"])
             if request.get("text_chat"):
-                if TOOLS:
-                    emit("error", message="text chat unexpectedly has tools", fatal=True)
+                if TOOLS and TOOLS != PROJECT_TOOLS:
+                    emit("error", message="unexpected tools in saved Mythos chat", fatal=True)
                     return 1
                 resumed = request.get("resume") == TEXT_SESSION
+                wrap_up = (request.get("system_prompt") or "").startswith(
+                    "Answer the operator's request using"
+                )
+                max_budget = request.get("max_budget_usd")
                 emit("ready", resumed=resumed)
             continue
         if kind in {"shutdown", "eof"}:
             return 0
-        if kind == "interrupt" and MODE == "waiting-for-interrupt":
+        if kind == "interrupt" and (
+            MODE == "waiting-for-interrupt" or MODE.startswith("project-")
+        ):
+            if MODE == "project-repeat-limit" and limit_mode == "missing charge":
+                MODE = "idle"
+                turn_done(stop="interrupted", cost=None)
+                continue
             MODE = "idle"
             turn_done(stop="interrupted", cost=0.02)
             continue
         if kind == "tool_result":
             call_id = request.get("call_id")
-            if MODE == "await-tool":
+            if MODE == "project-limit" and str(call_id).startswith("limit-"):
+                idx = int(str(call_id).split("-")[-1])
+                content = str(request.get("content", ""))
+                rejected = request.get("is_error")
+                valid = (
+                    "fn main()" in content and not rejected
+                    if idx < 32
+                    else "project file call limit" in content
+                    and "Answer the operator's request" in content
+                    and rejected
+                )
+                last_idx = 31 if limit_mode == "exact" else 32
+                if idx == last_idx:
+                    valid = valid and "Answer the operator's request" in content
+                if not valid:
+                    emit("error", message="unexpected result at the project call limit", fatal=True)
+                    return 1
+                if idx == last_idx:
+                    if limit_mode in {"", "exact"}:
+                        MODE = "idle"
+                        emit("text_delta", text="Summary from src/main.rs")
+                        turn_done()
+                    else:
+                        MODE = "project-repeat-limit"
+                        tool_call("extra", "read_project_file", {"path": "README.md"})
+                        emit("tools_pending", count=1)
+            elif MODE == "project-list" and call_id == "list":
+                if request.get("is_error") or "src/" not in request.get("content", ""):
+                    emit("error", message="project listing did not contain src/", fatal=False)
+                    MODE = "idle"
+                    continue
+                MODE = "project-read"
+                tool_call("read", "read_project_file", {"path": "src/main.rs"})
+                emit("tools_pending", count=1)
+            elif MODE in {"project-read", "project-read-and-wait"} and call_id == "read":
+                if MODE == "project-read-and-wait" and not request.get("is_error"):
+                    MODE = "waiting-for-interrupt"
+                    emit("text_delta", text="unfinished fixture reply")
+                    continue
+                MODE = "idle"
+                prefix = "error" if request.get("is_error") else "got"
+                emit("text_delta", text=f"{prefix}:{request.get('content', '')}")
+                turn_done(cost=0.0001 * (turns + int(resumed)))
+            elif MODE == "await-tool":
                 RESULTS[str(call_id)] = str(request.get("content", ""))
                 if all(key in RESULTS for key in ("c1",)):
                     MODE = "idle"
@@ -111,12 +171,42 @@ def main() -> int:
             emit("error", message="fake failure", fatal=False)
             return 1
         turns += 1
-        if text == "wait for interrupt":
+        if wrap_up and turns == 1:
+            summary = json.loads(text.rsplit("\n\nUSER: ", 1)[-1])
+            evidence = summary["project_evidence"]
+            if TOOLS or not any("fn main()" in entry for entry in evidence):
+                emit("error", message="tool-free wrap-up did not receive source excerpts", fatal=True)
+                return 1
+            emit("text_delta", text=f"Tool-free summary from src/main.rs, allowance: {max_budget}")
+            turn_done()
+        elif text.startswith("inspect past project file limit"):
+            MODE = "project-limit"
+            limit_mode = text.removeprefix("inspect past project file limit").strip()
+            count = 32 if limit_mode == "exact" else 33
+            for idx in range(count):
+                path = "src/main.rs" if idx < 32 else "README.md"
+                tool_call(f"limit-{idx}", "read_project_file", {"path": path})
+            emit("tools_pending", count=count)
+        elif text == "wait for interrupt":
             MODE = "waiting-for-interrupt"
             emit("text_delta", text="partial answer")
         elif text.startswith("Replay") or text.startswith("The conversation so far"):
             emit("text_delta", text="replayed")
             turn_done()
+        elif text == "inspect project" or text.startswith(("read fixture ", "read and wait ")):
+            if TOOLS != PROJECT_TOOLS:
+                emit("text_delta", text="project tools unavailable")
+                turn_done(cost=0.0001 * (turns + int(resumed)))
+                continue
+            if text == "inspect project":
+                MODE = "project-list"
+                emit("text_delta", text="Checking project source.")
+                tool_call("list", "list_project_files", {})
+            else:
+                prefix = "read fixture " if text.startswith("read fixture ") else "read and wait "
+                MODE = "project-read" if prefix == "read fixture " else "project-read-and-wait"
+                tool_call("read", "read_project_file", {"path": text.removeprefix(prefix)})
+            emit("tools_pending", count=1)
         elif resumed:
             emit("text_delta", text=f"resumed:{text}")
             turn_done(cost=0.0001 * (1 + turns))
