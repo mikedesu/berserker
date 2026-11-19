@@ -1753,10 +1753,391 @@ nothing is lost. *(Added 2026-10-25.)*
   once a boundary has earned it; **auto-detect** native-vs-prompted tool-calling per
   model (manual today); the `finish=length` **synthetic-continue** (noted TODO since
   Phase 2); more providers + per-provider header polish (e.g. OpenRouter
-  `HTTP-Referer`/`X-Title`).
+  `HTTP-Referer`/`X-Title`) — **the Anthropic/Mythos provider is now Slice 7d below.**
 - **Capability:** parallel / **multi-agent** hunts; a **web dashboard**; richer
   evidence / report export; extend the 5g notifier/approver seam (more events,
   two-way steering from the operator channel).
+
+**★ STATUS 2026-11-18 (late): Mythos integration moves to the Agent SDK bridge — Slice 7e, after
+Slice 7d below. The native provider (Slice 7d) is ON HOLD.** Reason: no direct HTTP call has reached
+Mythos. With the Claude Code login key, `POST /v1/messages` returns HTTP 429 `rate_limit_error`
+("Error") with no `retry-after` and no rate-limit headers, with or without the workspace header,
+while the model lookup succeeds. The same key works through the Agent SDK
+(`the standalone SDK spike`), which is the only path proven to bill the promo credit. The
+operator delegated the choice (2026-11-18), Claude chose the bridge, and the operator confirmed it
+as the main plan, skipping further native probing. Slice 7d stays as reference
+and comes back only if some credential is shown to reach Mythos over raw HTTP.
+
+**Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
+*(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
+`the standalone SDK spike` (committed `8a4a4c0`) proved **Claude Mythos 5.2** runs
+through the Claude Agent SDK, billed to a **promotional evaluation credit** (Console-verified: promo
+balance moved, paid balance untouched). Mythos = the same model as Fable 5.2 **minus the
+dual-use safety measures** (approved-org only) → the ideal brain for berserker's §1 anti-refusal
+thesis, and the free credit answers the §2 cost constraint that made DeepSeek the default.
+**The hard-won auth recipe (from that harness):** the plain env `ANTHROPIC_API_KEY` reaches the
+workspace but has **NO Mythos access** — the working path is the credential **stored by Claude
+CLI**, plus the header `anthropic-workspace-id: <workspace-id>` to route billing
+to the promo-credit workspace. **Decisions (operator 2026-11-18, AskUserQuestion):** (1) a
+**native Rust Anthropic Messages provider** — NOT a Python-SDK bridge (honors §2 own-the-stack /
+no-SDK-wrap; the Agent SDK brings its own loop, which would fight berserker's). (2) **DeepSeek
+stays the baked default**; Mythos is opt-in via **`--mythos`**, with a symmetric explicit
+**`--deepseek`** flag; the config file (`[provider] profile = "mythos"`) can flip the default.
+**Architecture note:** this is the first provider that is *not* OpenAI-compatible, so the
+`Provider` trait finally earns its keep. The OpenAI-shaped `Message`/`ToolCall`/`ToolSpec` stay
+berserker's **internal canonical format**; the Anthropic provider **translates at its boundary**
+(system → top-level field; tool results → `tool_result` blocks in a `user` turn; SSE → our
+`StreamEvent`). We are not abandoning the OpenAI-internal representation. Live Mythos calls make
+paid (promo-credit) requests → **operator-run** (see the live-calls memory); offline cred-format
+inspection + all translation/parse tests are mine.
+
+**Spike result + plan corrections (2026-11-18 evening).** Sources: an offline, values-masked
+inspection of the on-disk credential, and the current Claude API reference bundled with Claude Code
+2.1.322 (cached 2026-11-03). **No live call has been made yet.** *Credential:* the
+"Claude-CLI-stored credential" is an ordinary Console API key — `~/.claude.json` → `.primaryApiKey`,
+prefix `sk-ant-api03-`, sent as **`x-api-key`**. It is not an OAuth bearer token and has nothing to
+refresh. `~/.claude/.credentials.json` is empty (`{}`), so no subscription OAuth token is involved,
+and berserker must never read one (the §2 TOS line). The key **rotates on every Console `/login`**
+(the `.claude.json` backups hold a different key at 18:13 than after the 19:28 re-login) and is
+**absent** while Claude Code is logged into a subscription account instead (the 19:23 backup) — so
+berserker reads it at startup, never copies it, and fails with a clear message when it is missing.
+The workspace id comes from `~/.config/anthropic/configs/default.json` (a `user_oauth` profile bound
+to the promo-credit workspace — its id is that file's `workspace_id` field and is deliberately
+kept out of this repo — created by Claude Code on 2026-09-04; its `credentials/`
+directory is empty). The reference does not document `anthropic-workspace-id` for API-key requests,
+so whether it is needed is a live question (7d-i probe 2). In the operator's Claude Code environment
+`$ANTHROPIC_API_KEY` is a *different* key (`sk-ant-usr-…`, injected by the `env` block of
+`~/.claude/settings.json`; presumably the no-Mythos key from the earlier notes) — so the Mythos
+profile must **not** read `ANTHROPIC_API_KEY`, and the generic `BERSERKER_API_KEY` override (checked
+first today, `config.rs:237`) must not silently apply to it.
+
+*API facts that change the plan* (Mythos 5.2 has the Fable 5.2 API surface):
+
+1. **Thinking is always on, and its blocks are bound to the conversation.** Each `thinking` block's
+   signature binds the `system` prompt, the `tools` set, and every earlier message; Mythos 5.2
+   enforces the check on every account. Replaying a block after any edit upstream of it is a 400
+   (`The block is bound to a different conversation`). Blocks go back **verbatim** (empty ones
+   too), or are removed as a leading run or all at once. berserker's keep-tail fold (`system +
+   digest + messages[covers..]`), `trim_to_fit`, and resume-after-prompt-change are all such edits
+   → new Slice 7d-iii-b. The OpenAI-shaped `Message` has no slot for signed blocks → it needs an
+   opaque per-message provider payload (7d-iii).
+2. **Prompt caching is not optional at these prices.** $8 in / $40 out per MTok; cache read $0.20;
+   5-minute cache write $10 (1-hour $16); 512-token minimum. A 200k-token context costs $1.60 per
+   turn uncached and about $0.04 cached — the difference between the evaluation credit lasting one hunt
+   or dozens. Anthropic's `usage.input_tokens` is the **uncached remainder only**: total prompt =
+   `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`.
+3. **Request surface.** `anthropic-version: 2026-10-21` (current; every reference example uses it).
+   `temperature`/`top_p`/`top_k` → 400. `thinking: {type:"disabled"}` and `budget_tokens` → 400.
+   `thinking.display` defaults to `"omitted"` (empty thinking text). Depth is set by
+   `output_config.effort` (default `high`). `max_tokens` is required and caps thinking + answer
+   together (128K max). Forced `tool_choice` (`any`/`tool`) → 400 (berserker uses only auto/none).
+4. **`stop_reason: "refusal"`** arrives as HTTP 200 with `stop_details.category` (`cyber`, `bio`,
+   `frontier_llm`, `reasoning_extraction`, `general_harms`, or `null`), before output or
+   mid-stream; a mid-stream partial is discarded, never executed. Server-side `fallbacks` (beta
+   `server-side-fallback-2026-07-01`) can re-run a declined request on `claude-opus-5` /
+   `claude-opus-4-8`.
+5. **Window, limits, retention.** 1M context (default and maximum), 128K output; the free
+   `GET /v1/models/claude-mythos-5-2` returns `max_input_tokens`/`max_tokens`. A key without Mythos
+   access gets `404 not_found_error` (`model: claude-mythos-5-2`) — the same response as a
+   nonexistent model. Mythos 5.2 shares one rate-limit pool with the earlier Mythos models. The
+   model **requires 30-day data retention**.
+6. **Spend safety.** The promo credit is finite and the paid balance presumably sits behind it;
+   berserker has no cost stop today (`autonomy::Budget` is iterations / wall / deadline only).
+
+*Decisions (operator 2026-11-18, evening):* **(D1) Credential source — DECIDED:**
+`$BERSERKER_ANTHROPIC_API_KEY` when set, else the Claude CLI key read at startup; never
+`$ANTHROPIC_API_KEY`. **(D2) Refusal fallbacks — DECIDED: off.** The operator wants to see refusals
+and deal with them, not continue on another model (the server-side fallback is also sticky for about
+an hour, so one decline would quietly move a hunt onto Opus). The reference's own default advice is
+to opt in; berserker deliberately does not. **(D4) Spend guard — DECIDED:** a per-run cap with a
+Mythos default of **$50**; on reaching it the run **stops at once with no write-up turn**; plus a
+**monthly budget** backed by a spend ledger (Slice 7d-iv-b). **(D3) Thinking-block mismatch —
+DECIDED: drop and warn** (`drop_block`): better to re-think than to kill a hunt with a 400. **(D5)
+Effort and compaction — DECIDED:** effort defaults to `high`, selectable as `low` / `medium` / `high`
+/ `xhigh` / `max`; Mythos compaction **behaves like DeepSeek** — on by default, fold at 800k, tunable
+through the existing `compact_at` setting; an unset threshold (`0`) keeps today's meaning, one
+last-resort fold at the window ceiling. No decision is open.
+
+  **Slice 7d-i — credential + reachability spike (do this FIRST; it gates feasibility).** Runnable:
+  a raw non-SDK request reaches `claude-mythos-5-2` and bills the promo credit.
+  - [x] *(offline, mine — done 2026-11-18)* Locate the Claude-CLI-stored credential → see "Spike
+        result" above: `~/.claude.json` `.primaryApiKey`, an `sk-ant-api03-` Console API key, wire
+        form `x-api-key`, no expiry, rotates on `/login`. Not an OAuth token.
+  - [ ] *(live, operator-run)* Three probes, cheapest first, each with `x-api-key` = that key and
+        `anthropic-version: 2026-10-21`: **(0)** `GET /v1/models/claude-mythos-5-2` — free; proves
+        the key can see the model and returns `max_input_tokens`/`max_tokens`. **(1)** a tiny
+        non-streaming `POST /v1/messages` (`max_tokens` 2048, `output_config.effort` `low`) with the
+        `anthropic-workspace-id` header → a Mythos completion; then confirm in the Console that
+        **promo** (not paid) credit moved. **(2)** the same request without the workspace header →
+        tells us whether the header is required. The env `ANTHROPIC_API_KEY` is a known dead end
+        for Mythos — do not use it. **Results, 2026-11-18 20:08 (Claude Code login key):** probe 0
+        **passed** — `max_input_tokens` 1,000,000, `max_tokens` 128,000. Probes 1 and 2 both
+        **failed** with `rate_limit_error` (message `Error`), with and without the workspace
+        header. Cause not yet known: either a real rate limit (the operator's Claude Code session
+        runs on Mythos in the same org) or this key being refused for non-Claude-Code traffic.
+        **20:14 rerun (same key):** HTTP 429 again, `x-should-retry: true`, but **no `retry-after`
+        and no rate-limit headers** — so this is not an ordinary per-minute limit. **20:15, a
+        dedicated Console key with the workspace header:** `404 not_found_error`, "Workspace … not
+        found", on the model lookup and on the message alike — the header is honored for API-key
+        requests, and that key cannot see that workspace. The operator then chose to skip
+        further native probing; the full comparison (`sh scripts/mythos-probe.sh all`) was not run.
+        **Raw-HTTP reachability was never proven — see the status note above Slice 7d.**
+  - [x] Credential source decided (D1 above, 2026-11-18).
+  - [ ] If probe 1 fails with the stored key, fall back to the SDK-bridge option.
+
+  **Slice 7d-ii — the Anthropic provider impl (text streaming).** Runnable: `berserker --mythos
+  chat "hi"` streams a Mythos answer (this pulls the minimal `Profile::Mythos` + `AnyProvider`
+  wiring forward from 7d-iv; the flag sugar and config stay there).
+  - [ ] New `src/provider/anthropic.rs`: `AnthropicProvider` impl of `Provider`.
+  - [ ] Request translation (OpenAI-shaped `Message[]` → `/v1/messages`): hoist `system` to the
+        top-level field; map user/assistant to content-block arrays; coalesce consecutive same-role
+        turns; messages must begin with `user` and alternate; **`max_tokens` is required** (it caps
+        thinking + answer together — default 64000, configurable, 128K max); set
+        `anthropic-version: 2026-10-21`. Send **no** `temperature`/`top_p`/`top_k` and no
+        `thinking: disabled`/`budget_tokens` (each is a 400). Send `thinking: {type:"adaptive",
+        display:"summarized"}` so the `[thinking]` pane has text, and `output_config.effort` from
+        `--effort` / `[provider] effort` (`low` | `medium` | `high` | `xhigh` | `max`; default
+        `high`, D5; other profiles ignore it with a note). The translation must be a pure, deterministic function of the message list — cache
+        hits and 7d-iii-b both depend on byte-stable output.
+  - [ ] **Prompt caching from the first request:** `system` as a text-block array with
+        `cache_control: {type:"ephemeral"}` on its last block, plus top-level `cache_control` for the
+        growing tail (the reference's "robust combination for agent loops"). Confirm
+        `usage.cache_read_input_tokens` > 0 on turn 2 (operator-run).
+  - [ ] **Cache lifetime — measure, then decide.** On the default 5-minute TTL any pause longer
+        than five minutes re-writes the whole prefix (about $8 at an 800k-token context). Candidates:
+        `[provider] cache_ttl = "1h"` (writes cost 2× instead of 1.25×), or an idle keep-alive
+        (`max_tokens: 0` re-send, about $0.16 per ping at 800k).
+  - [ ] In this slice assistant turns are replayed as **text only** (no thinking blocks). Omitting
+        all thinking blocks is a valid history; verbatim replay arrives with tools in 7d-iii.
+  - [ ] SSE parse → `StreamEvent`: `content_block_delta{text_delta}`→Content, `thinking_delta`→
+        Reasoning, `message_delta{stop_reason}`→Finish, final usage→Usage. Stop map: `end_turn`→Stop,
+        `max_tokens`→Length, `tool_use`→ToolCalls, **`refusal`→ContentFilter** (carry
+        `stop_details.category` to the sink; discard any partial output), anything else→`Other`.
+        Ignore unknown event, block, and delta types (`ping`, future blocks); surface a mid-stream
+        `error` event as `ProviderError::Stream`.
+  - [ ] **Refusal handling (D2): surface, never reroute.** No `fallbacks` parameter is sent. A
+        `refusal` turn shows a distinct line with its category and runs no tools. Interactive: the
+        turn ends and the operator decides. Headless (`run`/`hunt`/`loop`/scheduled): the run stops
+        as `Terminal::Blocked("model refusal: <category>")`, with a Telegram notice when the relay
+        is up.
+  - [ ] Headers: version + workspace-id + the 7d-i credential; the token is **never logged** (§8).
+  - [ ] Usage map: **`prompt_tokens = input_tokens + cache_creation_input_tokens +
+        cache_read_input_tokens`** (the fold trigger in `context.rs` anchors on `prompt_tokens`, so
+        mapping `input_tokens` alone would stop auto-compaction from ever firing once caching is
+        on); `completion_tokens = output_tokens`; cache read → `prompt_cache_hit_tokens`; a new
+        `Usage.cache_write_tokens` for the 1.25× write price. Error map: 401/403→Status (bad cred),
+        404→Status (model not visible to this key), 429→RateLimited (honor `retry-after`),
+        529/5xx→retryable, 402 `billing_error`→`QuotaExhausted`; `is_context_overflow` parity.
+  - [ ] Tests (determinism, like the OpenAI impl): request translation, SSE parse, stop/usage/error
+        maps.
+
+  **Slice 7d-iii — native tool-calling (`tool_use` / `tool_result`).** Runnable: `berserker --mythos
+  run "list files then read README"` drives real tools.
+  - [ ] Tools translation: `ToolSpec{function{name,description,parameters}}` → `tools:[{name,
+        description,input_schema}]`; `ToolChoice::{Auto,None}` → `tool_choice{type:auto|none}`.
+  - [ ] Assistant `tool_calls` → `tool_use` blocks; berserker `role:"tool"` results → `tool_result`
+        blocks packed into a **`user`** turn (the Anthropic shape — the trickiest translation, since
+        there is no `tool` role). **All results for one assistant turn go in one `user` message, in
+        call order**; user text that directly follows (the step-budget wrap-up, operator steering)
+        is appended as a `text` block *after* the results in that same message. Stream
+        `input_json_delta` → `ToolCallDelta` accumulation; `content_block_start{tool_use}` carries
+        id+name.
+  - [ ] **Verbatim assistant-content round-trip.** Thinking blocks must come back unchanged
+        (signature included, empty text included). Add an opaque `Message.provider_data:
+        Option<Value>` holding the assistant `content` array exactly as streamed (thinking +
+        `signature_delta`, text, `tool_use`, any unknown block), delivered by a new `StreamEvent`.
+        The Anthropic translator replays it when present and otherwise builds blocks from `content`
+        + `tool_calls`. Session rows already store the whole `Message` as JSON, so it persists with
+        no migration. It must be **kept off the OpenAI wire** (`openai.rs` serializes `Message`
+        directly today), and only complete blocks are stored.
+  - [ ] Execute tool calls only when the turn finished with `tool_use` and each call's arguments
+        parse strictly as JSON; calls from a `refusal` or `max_tokens` turn are dropped, never run.
+        A `tool_use` left without a result (operator interrupt) gets a deterministic error
+        `tool_result`.
+  - [ ] Decide `eager_input_streaming: true` per tool (the reference's default for streamed client
+        tools: large inputs stream as generated, but the API stops validating them — acceptable only
+        behind the strict-parse gate above).
+  - [ ] Capability flag: native `tool_use` is first-class, so the prompted text-protocol fallback
+        stays unused for Mythos (don't build it unless a model needs it).
+  - [ ] Tests: tool_use round-trip, tool_result packing, multiple tools in one turn, `provider_data`
+        replayed byte-for-byte, the execution gate.
+
+  **Slice 7d-iii-b — history stays valid under the conversation binding.** Runnable: a `--mythos`
+  tool session survives a forced `/compact` and a `resume` with no 400 and no dropped reasoning.
+  *Why:* each thinking block is bound to the `system` prompt, the `tools` set, and every earlier
+  message. Within one process berserker already keeps `system` and `tools` frozen and only appends
+  to the transcript; the three edits below are the exceptions.
+  - [ ] **Epoch rule (agent-owned).** Whenever the sent prefix is rewritten — a fold (new
+        `covers`/digest), a `trim_to_fit` drop, or a new process (`resume`; memory or prompt text may
+        have changed) — every assistant turn recorded before that point is sent **without**
+        `provider_data` (text + tool calls only). Removing all earlier thinking blocks is a valid
+        shape; turns after the boundary replay verbatim.
+  - [ ] **Side calls keep the prefix.** `summarize` (the fold) and `complete_text` (the loop's
+        self-assessment) pass `tools = []` today, which changes the bound tool set. On the Anthropic
+        path send the session's real `tools` with `ToolChoice::None` — same prefix, same prompt
+        cache, thinking stays valid.
+  - [ ] **Fail-soft net (D3 — decided: drop and warn).** Send beta `thinking-binding-controls-2026-08-01` with
+        `thinking.block_binding.prefix_mismatch_behavior: "drop_block"`, and log every
+        `input_transformations` entry at warn. A `prefix_binding_mismatch` entry means the epoch
+        rule has a bug; the run degrades (the model re-thinks) instead of dying on a 400 mid-hunt.
+  - [ ] `fold_split` never splits a tool round (already true: no boundary before a `tool` result) —
+        pin it with an Anthropic-shape test.
+  - [ ] Offline test = step 1 of the reference's three-step check: build requests N and N+1 from a
+        growing transcript and assert `system`, `tools`, and the shared `messages` prefix serialize
+        byte-identically; plus fold, trim, and resume cases asserting earlier `provider_data` is gone.
+  - [ ] *(live, operator-run)* step 2: a multi-turn tool session across a forced `/compact` shows an
+        empty `input_transformations` on every response.
+
+  **Slice 7d-iv — profile + flags + runtime dispatch.** Runnable: `--mythos`/`--deepseek` select
+  providers; config flips the default.
+  - [ ] `Profile::Mythos` (base_url `https://api.anthropic.com`, model `claude-mythos-5-2`, special
+        key handling per 7d-i, `default_context_window` **verified live — 0 = unknown so auto-compaction
+        stays off until confirmed, never guess**, `default_compact_at`); add to `parse`/`as_str`/`ALL`.
+        Confirmed live by 7d-i probe 0 (2026-11-18): 1,000,000 in / 128,000 out. `default_compact_at`
+        = 800_000, the same as DeepSeek (D5); `0` keeps today's meaning, one last-resort fold at
+        the ceiling. No new compaction switch is needed. Key resolution for this profile (D1):
+        `$BERSERKER_ANTHROPIC_API_KEY` → `~/.claude.json` `.primaryApiKey`; never
+        `$ANTHROPIC_API_KEY`, and `$BERSERKER_API_KEY` does not apply. Workspace id: config/env,
+        sent only if probe 2 shows it is needed.
+  - [ ] CLI: `--mythos` = shortcut for `--profile mythos`; `--deepseek` = shortcut for `--profile
+        deepseek` (the baked default). **Decision (operator 2026-11-18, option A):** keep the existing
+        `--profile <name>` value flag (`cli.rs:14`, already does provider selection) **and** add the
+        two boolean sugar flags on top of it. **Mutual exclusion is clap-enforced, not hand-rolled:**
+        put `--mythos`, `--deepseek`, and `--profile` in one `#[arg(group = "provider")]` /
+        `ArgGroup::new("provider").multiple(false)` so clap auto-errors on any pair (`--mythos
+        --deepseek`, `--mythos --profile openai`, …). Future providers scale by adding one more boolean
+        flag to the same group + a `Profile` variant. **Do NOT reuse `--model`** — it is already the
+        raw model-name override within a provider (`cli.rs:18`); provider selection is `--profile`
+        only. Precedence flag > env > file > default; `[provider] profile = "mythos"` flips the default
+        (the resolver already supports this — just the new variant).
+  - [ ] Runtime provider selection: `Agent<P: Provider>` is monomorphized and the trait uses
+        `async fn` (not dyn-safe), so add `enum AnyProvider { OpenAi(OpenAiCompatible),
+        Anthropic(AnthropicProvider) }` that impls `Provider` by dispatch — one concrete type chosen
+        at build time from the profile (least churn; keeps the generic agent).
+  - [ ] `pricing.rs`: Mythos input/output (+cache) rates for the footer estimate (**verify live**;
+        `0` = unpriced → footer shows nothing, as today). Reference values per MTok: $8 in, $40 out,
+        $0.20 cache read, $10 cache write (5-minute); no off-peak tier. `Rates` gains a cache-write
+        field.
+  - [ ] Tests: profile defaults/parse, flag-resolution precedence, `AnyProvider` dispatch.
+
+  **Slice 7d-iv-b — spend guard: per-run cap + monthly budget (D4).** Runnable: `berserker --mythos
+  --max-cost 0.05 run "…"` stops at the cap with a clear line, and `berserker spend` (offline)
+  prints the month's ledger. *Why:* the promo credit is finite and the paid balance presumably sits
+  behind it; berserker has no cost stop today.
+  - [ ] **Per-run cap.** `--max-cost <USD>` / `[provider] max_cost_usd`; the Mythos profile default
+        is **$50**; `0` disables. A "run" is one invocation — `run`, `hunt`, `loop`, `resume`, one
+        TUI launch, or one scheduled firing — and each gets a fresh allowance. Every provider request
+        counts (agent turns, fold summaries, the loop's self-assessment), priced from the reported
+        usage with the `pricing.rs` rate card. A cap on a model with no rate card refuses to start
+        (it cannot be enforced).
+  - [ ] **Enforcement point.** Checked before every provider request. Once spend ≥ cap, no request
+        starts. Because a request's cost is known only when it ends, the overshoot is at most the
+        one request in flight.
+  - [ ] **On reaching the cap: stop at once, no write-up (operator decision).** The run ends at that
+        turn boundary with a distinct reason — a new `StopReason::CostCap` in the agent, and
+        `BudgetHit::Cost` → `Terminal::Exhausted` in the loops, **skipping** the forced settlement
+        iteration the iteration/time budgets run (it would be one more paid turn). The transcript is
+        already consistent there (every tool call has its result), so the session stays resumable.
+        The stop line prints spent / cap and the resume command; a Telegram notice goes out when
+        the relay is up (it costs no model call).
+  - [ ] **Continuing.** TUI: `/max-cost <USD>` raises the cap for the live session; a message typed
+        while capped is not sent and shows a one-line note. Headless: `berserker resume <id>
+        --max-cost <USD>`.
+  - [ ] **Warnings** at 50% and 80% of the cap as activity lines, each with a Telegram notice when
+        the relay is up (operator decision). The budget is never shown to the model.
+  - [ ] **Spend ledger.** New `spend` table in the session DB, one append-only row per provider
+        request: timestamp (UTC), session id, profile, model, the token counters, estimated USD.
+        `berserker spend` reports this month and per session, offline.
+  - [ ] **Monthly budget.** `[provider] monthly_cap_usd` (no baked default; the operator sets it
+        below the pool to leave headroom for Claude Code). Month = calendar month UTC, reset day
+        configurable if the credit renews mid-month. A run refuses to start when the month's ledger
+        total for the profile has reached it, and a running one stops the same way as the per-run
+        cap. It counts berserker's own requests only — the Console stays the authority.
+  - [ ] Tests: cap check ordering (no request starts once capped), no settlement turn on a cost
+        stop, ledger sum by month and profile, startup refusal, the unpriced-model refusal.
+
+  **Slice 7d-v — docs + safety notes.** Runnable: README + CLAUDE.md reflect the second provider.
+  - [ ] README: `--mythos` usage + the credential/workspace prerequisite + the promo-credit caveat.
+  - [ ] README: Mythos 5.2 requires **30-day data retention** — prompts, including target data, are
+        retained by Anthropic for 30 days. The operator weighs that against each program's terms.
+  - [ ] CLAUDE.md §2/§5: Anthropic is the first non-OpenAI-compatible provider; OpenAI shape stays
+        the internal canonical format (translated at the boundary); never-hardcode-a-model still holds.
+  - [ ] Safety: the stored token is never logged/committed (§8); redaction is unchanged (display-only;
+        egress trust to Anthropic == the DeepSeek posture). **Mythos's reduced refusals do NOT relax
+        berserker's own code gates** (write-confinement, catastrophic-shell, outward-PARK) — those are
+        model-independent and stay pinned by their tests.
+
+**Slice 7e — Mythos through the Agent SDK bridge.** *(Planned 2026-11-18; plan-first — the operator
+inspects this before code. It needs an explicit exception to CLAUDE.md §2 "no Agent SDK", which is
+the operator's to write.)* **Shape:** berserker spawns a small Python sidecar that drives the Claude
+Agent SDK. The SDK owns the inner loop (model ↔ tool calls), the conversation history, prompt
+caching, thinking-block replay, and compaction — exactly the Mythos API rules that made Slice 7d
+large. berserker keeps everything else: tool execution behind its permission chokepoint and code
+gates, the TUI, redaction, sessions, Telegram, and the loop/goal/hunt orchestration. **Tools stay in
+the berserker process:** the sidecar registers berserker's tool list with the SDK as custom tools
+whose handlers only forward the call over the pipe; berserker runs it through the existing
+`decide` → `execute_one` path and sends the result back. All SDK built-in tools are disabled, so
+nothing bypasses the gates. **Auth is the proven recipe** from `sdk-spike/src/
+agent_sdk_harness/repl.py`: remove `ANTHROPIC_API_KEY` from the sidecar's environment so the SDK
+uses the Claude Code login key, and pass `anthropic-workspace-id` through `ANTHROPIC_CUSTOM_HEADERS`.
+**The workspace id is configuration, never hardcoded in a tracked file:** `[provider] workspace_id`
+or an environment variable, defaulting to the `workspace_id` in
+`~/.config/anthropic/configs/default.json`.
+**Do not guess SDK names** — read the installed package (`the installed SDK package`) and its docs
+first; only the calls used in `repl.py` are verified.
+
+  **Slice 7e-i — sidecar + protocol, text only.** Runnable: `berserker --mythos chat "hi"` streams
+  a Mythos answer through the sidecar.
+  - [ ] `bridge/` in this repo: a `uv` project (`claude-agent-sdk`, Python ≥ 3.10) with one module.
+        JSON-lines protocol on stdin/stdout. berserker → sidecar: `init` (model, system prompt, tool
+        specs, workspace id, cost cap, effort), `user`, `tool_result`, `interrupt`. Sidecar →
+        berserker: `text_delta`, `thinking_delta`, `tool_call`, `turn_done` (usage, cost, stop
+        reason, SDK session id), `error`.
+  - [ ] Rust side: spawn and supervise the sidecar; map its events onto the existing `EventSink`;
+        a clear error when Python, `uv`, or the Claude Code login is missing.
+  - [ ] Minimal `Profile::Mythos` + `--mythos` so the command runs (the flag design from Slice 7d-iv
+        stands: `--mythos` / `--deepseek` sugar in one clap group with `--profile`).
+  - [ ] Tests: protocol encode/decode both sides, with a fake sidecar (no network).
+
+  **Slice 7e-ii — berserker tools through the bridge.** Runnable: `berserker --mythos run "list
+  files then read README"` drives berserker's own tools.
+  - [ ] The sidecar turns each tool spec from `init` into an SDK custom tool whose handler emits
+        `tool_call` and awaits `tool_result`. Built-in SDK tools off; no user/project Claude Code
+        settings loaded (`setting_sources=[]`, as in `repl.py`).
+  - [ ] berserker executes through the same chokepoint as today (authorize, gates, PARK, output
+        bounding). Pin with a test: a denied call returns a denial result and never executes.
+  - [ ] Tests: tool round-trip, parallel calls, a tool error, an interrupt mid-call.
+
+  **Slice 7e-iii — spend, refusals, effort (the operator decisions from Slice 7d).** Runnable:
+  `berserker --mythos --max-cost 0.05 run "…"` stops at the cap with a clear line.
+  - [ ] Per-run cap: default **$50** for Mythos, `--max-cost` / config. Use the SDK's own budget
+        option (`max_budget_usd`, already used in `repl.py`) plus berserker's check between turns.
+        On the cap: **stop at once, no write-up turn**; session resumable; Telegram notice when the
+        relay is up. Warnings at 50% and 80%, each with a Telegram notice.
+  - [ ] Spend ledger + `berserker spend` + `monthly_cap_usd`, as specified in Slice 7d-iv-b. The
+        SDK reports the real cost per turn (`total_cost_usd`), so no rate card is needed here.
+  - [ ] Refusals are surfaced, never rerouted: a distinct line with the category; headless runs
+        stop as `Terminal::Blocked("model refusal: <category>")` with a Telegram notice.
+  - [ ] Effort: `--effort` / `[provider] effort`, `low` | `medium` | `high` | `xhigh` | `max`,
+        default `high` (verify how the SDK takes it).
+
+  **Slice 7e-iv — sessions, TUI, autonomy.** Runnable: the TUI, `resume`, `hunt`, and `loop` work
+  with `--mythos`.
+  - [ ] Store the SDK session id on the berserker session; `resume` reattaches to it. berserker
+        still records the visible transcript for display and `sessions`.
+  - [ ] Ctrl-C / Esc interrupts the SDK turn cleanly.
+  - [ ] Context: the SDK compacts on its own under this backend. Decide what `/compact`,
+        `context_usage`, and the `[context]` line show (map to the SDK, or mark not applicable).
+  - [ ] `hunt` / `loop` / scheduled runs drive the bridge backend through the same orchestration.
+
+  **Slice 7e-v — packaging, docs, safety.** Runnable: a fresh `make install` gives a working
+  `berserker --mythos`.
+  - [ ] `make install` installs the sidecar and its environment; README documents the
+        prerequisites (Claude Code logged in with the Console account, `uv`, Python).
+  - [ ] CLAUDE.md §2: record the exception — Mythos mode uses the Agent SDK; DeepSeek and every
+        OpenAI-compatible profile stay pure Rust. §4 gates are unchanged and model-independent.
+  - [ ] The login key and workspace id are never logged; the sidecar inherits no secrets beyond
+        what the SDK needs.
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned
