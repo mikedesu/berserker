@@ -15,10 +15,15 @@ and execution chokepoint. **No tool executes in this process.**
 
 ## Authentication
 
-The sidecar uses the credential stored by Claude Code, not `ANTHROPIC_API_KEY`:
-the Rust side removes that variable from the sidecar's environment, matching the
-proven recipe in `the standalone SDK spike`. The workspace
-selector travels in `ANTHROPIC_CUSTOM_HEADERS` as `anthropic-workspace-id`.
+The sidecar uses the credential stored by Claude Code, not `ANTHROPIC_API_KEY`,
+matching the proven recipe in
+`the standalone SDK spike`. Rust clears the child
+environment, then restores only the non-secret process settings needed to find
+`uv`, the stored login, locale/temp directories, and certificate bundles.
+Provider keys, tokens, proxy credentials, and caller
+`ANTHROPIC_CUSTOM_HEADERS` never reach the sidecar. The workspace selector
+travels over the private JSON-lines pipe; the sidecar constructs exactly one SDK
+custom header, `anthropic-workspace-id`.
 
 The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 `$ANTHROPIC_WORKSPACE_ID`, else `workspace_id` in
@@ -98,15 +103,20 @@ delta to the spend ledger, and computes the 50/80 warnings from the original cap
 
 `MCP_TOOL_TIMEOUT` defaults to 30 minutes for the CLI's per-call wall clock, so a
 slow but legitimate berserker tool (a long shell command) is not cancelled
-before its result comes back. The operator's own value wins.
+before its result comes back. The operator's own value wins. Raw SDK/uv stderr
+is discarded because it is not a trusted secret-safe log surface; actionable
+errors cross the structured protocol with workspace selectors and key-shaped
+values scrubbed.
 
 ## Development
 
 ```sh
-uv sync --project bridge
+uv sync --project bridge --frozen
 uv run --project bridge python -m unittest discover -s bridge/tests
 ```
 
-The Rust side spawns `uv run --project <bridge> --quiet python -m
-berserker_bridge`, or a fake sidecar in tests, so the protocol and the
+The Rust side spawns `uv run --project <bridge> --quiet --no-sync python -m
+berserker_bridge`; installation already synchronized the locked environment,
+so runtime never changes it or reaches a package index. Tests use a fake sidecar,
+so the protocol and the
 pause/resume tool round trip are exercised without network access.

@@ -10,6 +10,7 @@
 //! sends input verbatim and can advertise only the two project inspection tools.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -59,23 +60,6 @@ pub(crate) struct ClosedChat {
     pub refusal: Option<String>,
 }
 
-/// Which credential the sidecar may use. 7e-i ships only the proven stored-Claude-
-/// Code-login recipe; Slice 7e-iii/iv can widen it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CredentialSource {
-    Stored,
-    Environment,
-}
-
-impl CredentialSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            CredentialSource::Stored => "stored",
-            CredentialSource::Environment => "environment",
-        }
-    }
-}
-
 /// Everything the Rust side needs to start a bridge.
 #[derive(Clone)]
 pub struct BridgeConfig {
@@ -88,7 +72,6 @@ pub struct BridgeConfig {
     /// remaining allowance after restarts.
     pub max_budget_usd: Option<f64>,
     pub effort: String,
-    pub credential_source: CredentialSource,
     /// Best-effort spend ledger; `None` in tests and when the DB is unavailable.
     pub ledger: Option<SpendLedger>,
     /// `None` uses the `uv run --project <bridge>` recipe. Tests inject a fake
@@ -107,7 +90,6 @@ impl std::fmt::Debug for BridgeConfig {
             .field("profile", &self.profile)
             .field("max_budget_usd", &self.max_budget_usd)
             .field("effort", &self.effort)
-            .field("credential_source", &self.credential_source)
             .field("command", &self.command)
             .field("bridge_dir", &self.bridge_dir)
             .finish_non_exhaustive()
@@ -122,7 +104,6 @@ impl BridgeConfig {
             workspace_id: None,
             max_budget_usd: Some(DEFAULT_MAX_BUDGET_USD),
             effort: DEFAULT_EFFORT.into(),
-            credential_source: CredentialSource::Stored,
             ledger: None,
             command: None,
             bridge_dir: None,
@@ -329,17 +310,6 @@ impl Inner {
             .stdout
             .take()
             .ok_or_else(|| bridge_error("sidecar stdout was not piped"))?;
-        if let Some(stderr) = child.stderr.take() {
-            // Drain stderr so a noisy CLI cannot block on a full pipe. Debug only:
-            // stderr can carry SDK diagnostics, never content or key material.
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "berserker::bridge", "{line}");
-                }
-            });
-        }
-
         let tool_specs = serde_json::to_value(tools)
             .map_err(|e| bridge_error(format!("encoding tool specs: {e}")))?;
         let init = json!({
@@ -350,7 +320,7 @@ impl Inner {
             "workspace_id": cfg.workspace_id,
             "max_budget_usd": remaining,
             "effort": cfg.effort,
-            "credential_source": cfg.credential_source.as_str(),
+            "credential_source": "stored",
             "text_chat": cfg.text_chat,
             "resume": resume.map(|saved| saved.sdk_id.to_string()),
         });
@@ -466,15 +436,21 @@ fn spawn_sidecar(cfg: &BridgeConfig) -> Result<Child, ProviderError> {
                 .arg("--project")
                 .arg(&dir)
                 .arg("--quiet")
+                // Installation already synchronized the locked environment.
+                // Runtime must not mutate it or reach a package index.
+                .arg("--no-sync")
                 .arg("python")
                 .arg("-m")
                 .arg("berserker_bridge");
             c
         }
     };
-    // The proven recipe: the SDK must fall back to the Claude Code login key,
-    // not a possibly-unrelated env key. Never pass key material to the sidecar.
-    command.env_remove("ANTHROPIC_API_KEY");
+    // The SDK reads the Claude Code login from its on-disk config. Start from a
+    // least-privilege environment so unrelated provider keys, tokens, proxy
+    // credentials, and caller-supplied Anthropic headers cannot reach Python or
+    // the SDK subprocess. The workspace selector travels over the private pipe.
+    command.env_clear();
+    command.envs(sidecar_environment(std::env::vars_os()));
     #[cfg(unix)]
     if cfg.text_chat {
         // The terminal sends Ctrl-C to its foreground process group. Let Rust
@@ -484,14 +460,60 @@ fn spawn_sidecar(cfg: &BridgeConfig) -> Result<Child, ProviderError> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // SDK/uv diagnostics are not a trusted log surface: they can contain
+        // request metadata or headers. Actionable bridge failures use stdout's
+        // structured protocol; discard raw stderr rather than risk a secret leak.
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     command.spawn().map_err(|e| {
         bridge_error(format!(
             "failed to start the Mythos bridge: {e}. Requires `uv` and Python 3.10+; \
-             run `uv sync --project bridge` once."
+             re-run `make install` (or `uv sync --project bridge --frozen` in a checkout)."
         ))
     })
+}
+
+/// Non-secret process settings required to locate uv, the stored Claude Code
+/// login, locale data, temporary storage, and custom certificate bundles.
+/// Provider credentials and network proxy variables are deliberately absent.
+const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "NO_COLOR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "MCP_TOOL_TIMEOUT",
+];
+
+fn sidecar_environment(
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    environment
+        .into_iter()
+        .filter(|(name, _)| {
+            SIDECAR_ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| name == OsStr::new(allowed))
+        })
+        .collect()
 }
 
 /// Find the `bridge/` project: explicit path, `$BERSERKER_BRIDGE_DIR`, next to
@@ -518,17 +540,9 @@ fn discover_bridge_dir(explicit: Option<&Path>) -> Result<PathBuf, ProviderError
         )));
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("bridge"));
-        candidates.push(dir.join("../share/berserker/bridge"));
-    }
-    if let Some(dirs) = directories::BaseDirs::new() {
-        candidates.push(dirs.data_dir().join("berserker/bridge"));
-    }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bridge"));
+    let executable = std::env::current_exe().ok();
+    let data_dir = directories::BaseDirs::new().map(|dirs| dirs.data_dir().to_path_buf());
+    let candidates = bridge_candidates(executable.as_deref(), data_dir.as_deref());
 
     candidates
         .into_iter()
@@ -539,6 +553,19 @@ fn discover_bridge_dir(explicit: Option<&Path>) -> Result<PathBuf, ProviderError
                  to the directory holding bridge/pyproject.toml",
             )
         })
+}
+
+fn bridge_candidates(executable: Option<&Path>, data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = executable.and_then(Path::parent) {
+        candidates.push(dir.join("bridge"));
+        candidates.push(dir.join("../share/berserker/bridge"));
+    }
+    if let Some(dir) = data_dir {
+        candidates.push(dir.join("berserker/bridge"));
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bridge"));
+    candidates
 }
 
 fn bridge_error(message: impl Into<String>) -> ProviderError {
@@ -1529,5 +1556,68 @@ mod tests {
         assert_eq!(workspace_id_from_json(r#"{"workspace_id":""}"#), None);
         assert_eq!(workspace_id_from_json(r#"{"other":1}"#), None);
         assert_eq!(workspace_id_from_json("not json"), None);
+    }
+
+    #[test]
+    fn bridge_debug_omits_workspace_selector() {
+        let mut cfg = BridgeConfig::new("fixture-model");
+        cfg.workspace_id = Some("wrkspc_secret_sentinel".into());
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("wrkspc_secret_sentinel"));
+        assert!(debug.contains("fixture-model"));
+    }
+
+    #[test]
+    fn sidecar_environment_is_an_explicit_non_secret_allowlist() {
+        let input = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/operator"),
+            ("CLAUDE_CONFIG_DIR", "/home/operator/.claude"),
+            ("MCP_TOOL_TIMEOUT", "1800000"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-secret: value"),
+            ("DEEPSEEK_API_KEY", "deepseek-secret"),
+            ("OPENROUTER_API_KEY", "openrouter-secret"),
+            ("HTTPS_PROXY", "https://name:password@proxy.invalid"),
+            ("UNRELATED_SECRET", "secret"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+
+        let kept = sidecar_environment(input);
+        let names = kept
+            .iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["PATH", "HOME", "CLAUDE_CONFIG_DIR", "MCP_TOOL_TIMEOUT"]
+        );
+        let rendered = format!("{kept:?}");
+        for secret in [
+            "sk-ant-secret",
+            "deepseek-secret",
+            "openrouter-secret",
+            "password",
+            "x-secret",
+        ] {
+            assert!(!rendered.contains(secret), "{secret} reached the child env");
+        }
+    }
+
+    #[test]
+    fn installed_layout_is_an_executable_relative_candidate() {
+        let candidates = bridge_candidates(
+            Some(Path::new("/opt/berserker/bin/berserker")),
+            Some(Path::new("/home/operator/.local/share")),
+        );
+        assert_eq!(
+            candidates[1],
+            PathBuf::from("/opt/berserker/bin/../share/berserker/bridge")
+        );
+        assert_eq!(
+            candidates[2],
+            PathBuf::from("/home/operator/.local/share/berserker/bridge")
+        );
     }
 }

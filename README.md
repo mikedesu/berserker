@@ -2,9 +2,10 @@
 
 A from-scratch, Rust, provider-agnostic agentic harness purpose-built for
 **authorized** autonomous bug-bounty hunting and security research. DeepSeek by
-default; any OpenAI-compatible API by configuration. We own the entire stack —
-the loop, the tools, the context engine, the redaction, the TUI — so nothing about
-how we hunt depends on another vendor's tool, roadmap, pricing, or Terms of Service.
+default; any OpenAI-compatible API by configuration. The Rust harness owns the
+loop, tools, context engine, redaction, TUI, and safety gates. Mythos has one
+explicit Claude Agent SDK sidecar exception; its built-in tools and settings are
+disabled, and every tool call returns to the Rust chokepoint.
 
 > Named for the Berserker Armor in *Berserk* — armor that lets its wearer fight past
 > every limit at the cost of being consumed by it. Fitting for a full-auto agent. An
@@ -20,15 +21,21 @@ Two capabilities are the reason this project exists:
 
 ## Install
 
-Requires a stable Rust toolchain (edition 2024). `ripgrep` (`rg`) is used by the
+Requires a stable Rust toolchain (edition 2024), [`uv`](https://docs.astral.sh/uv/),
+and Python 3.10+. `ripgrep` (`rg`) is used by the
 `grep` tool. Optional: a Linux kernel with **Landlock** (6.1+) for kernel-enforced
 shell write-confinement — without it berserker falls back to a best-effort parser.
 
 ```sh
-make install          # builds --release, installs to ~/.local/bin/{berserker,bsk}
+make install          # binary + locked Mythos bridge environment
 # or:
 cargo build --release
 ```
+
+`make install` places the binary in `~/.local/bin` and the bridge in
+`~/.local/share/berserker/bridge`; set `PREFIX` to change both. Re-run it to
+update an installation. The bridge is synchronized from `bridge/uv.lock` with
+`uv sync --frozen`.
 
 Set an API key (env only — never committed, never in a config file):
 
@@ -36,6 +43,48 @@ Set an API key (env only — never committed, never in a config file):
 export DEEPSEEK_API_KEY=sk-...        # default provider
 # or OPENROUTER_API_KEY / OPENAI_API_KEY for those profiles
 ```
+
+### Mythos setup
+
+Mythos uses the credential stored by Claude Code, not `ANTHROPIC_API_KEY`.
+Log Claude Code into the Console account whose workspace has Mythos access before
+starting berserker. Promotional-credit billing is account/workspace-specific;
+verify the selected workspace and charges in the Anthropic Console.
+
+Supply the workspace selector in one of these locations, in precedence order:
+
+1. `[provider] workspace_id` in berserker's config.
+2. `$ANTHROPIC_WORKSPACE_ID`.
+3. `workspace_id` in `~/.config/anthropic/configs/default.json`.
+
+```toml
+[provider]
+profile = "mythos"
+workspace_id = "wrkspc_..."
+max_cost_usd = 50          # per run; 0 disables (not recommended)
+monthly_cap_usd = 100      # optional, calendar month UTC
+effort = "high"            # low | medium | high | xhigh | max
+```
+
+```sh
+berserker --mythos --max-cost 5 --effort low
+berserker --mythos --max-cost 5 run "inspect the project and complete one bounded task"
+berserker spend
+```
+
+The saved Mythos TUI and saved-chat resume are available; project listing/reading
+asks once per launch before excerpts leave the machine. `chat`, `repl`, and
+one-shot full-tool `run` are also available. Mythos `loop`, `hunt`, and
+`schedule run` are intentionally blocked until their autonomy/resume test slice lands.
+
+Mythos requests have a **30-day data-retention posture**. Assume prompts, target
+data, and tool results sent to Mythos are retained for that period. The sidecar
+receives a scrubbed environment: unrelated provider keys, tokens, proxy
+credentials, and caller-supplied Anthropic headers are not inherited.
+
+Setup failures name the missing component. If an installed binary cannot find
+the bridge, re-run `make install`; `$BERSERKER_BRIDGE_DIR` can point at a
+development checkout containing `bridge/pyproject.toml`.
 
 ## Quickstart
 
@@ -88,7 +137,7 @@ Nothing is created for you.
 
   ```toml
   [provider]
-  profile = "deepseek"        # deepseek | openrouter | openai | local
+  profile = "deepseek"        # deepseek | openrouter | openai | local | mythos
   model   = "deepseek-flash"
 
   [engagement]

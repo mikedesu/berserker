@@ -80,26 +80,31 @@ class BudgetTests(unittest.TestCase):
 
 
 class HeaderTests(unittest.TestCase):
-    def test_workspace_header_is_added_and_replaced(self):
+    def test_workspace_header_is_the_only_custom_header(self):
         with mock.patch.dict(
             os.environ,
-            {"ANTHROPIC_CUSTOM_HEADERS": "anthropic-workspace-id: old\nx-other: keep"},
+            {
+                "ANTHROPIC_CUSTOM_HEADERS": (
+                    "anthropic-workspace-id: old\nx-secret: do-not-forward"
+                )
+            },
             clear=False,
         ):
             headers = runner._custom_headers("wrkspc_new")
-        lines = headers.splitlines()
-        self.assertIn("x-other: keep", lines)
-        self.assertIn("anthropic-workspace-id: wrkspc_new", lines)
-        self.assertNotIn("anthropic-workspace-id: old", lines)
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(headers, "anthropic-workspace-id: wrkspc_new")
+        self.assertNotIn("x-secret", headers)
 
-    def test_existing_headers_are_preserved(self):
-        with mock.patch.dict(
-            os.environ, {"ANTHROPIC_CUSTOM_HEADERS": "x-other: keep"}, clear=False
-        ):
-            headers = runner._custom_headers("wrkspc_new")
-        self.assertIn("x-other: keep", headers)
-        self.assertIn("anthropic-workspace-id: wrkspc_new", headers)
+    def test_exception_text_redacts_workspace_keys_and_auth_headers(self):
+        error = RuntimeError(
+            "workspace wrkspc_private rejected sk-ant-api03-supersecret "
+            "Authorization: Bearer also-secret"
+        )
+        rendered = runner._safe_exception(error, ["wrkspc_private"])
+        self.assertIn("RuntimeError", rendered)
+        self.assertNotIn("wrkspc_private", rendered)
+        self.assertNotIn("sk-ant-api03-supersecret", rendered)
+        self.assertNotIn("also-secret", rendered)
+        self.assertGreaterEqual(rendered.count("<redacted>"), 3)
 
 
 class TextChatTests(unittest.IsolatedAsyncioTestCase):
@@ -128,6 +133,58 @@ class TextChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(settings["strict_mcp_config"])
         client.connect.assert_awaited_once()
         await bridge.close()
+
+    async def test_initialize_drops_environment_credentials_and_headers(self):
+        client = SimpleNamespace(connect=mock.AsyncMock(), disconnect=mock.AsyncMock())
+        options = mock.Mock()
+        sdk = SimpleNamespace(
+            ClaudeAgentOptions=options,
+            ClaudeSDKClient=mock.Mock(return_value=client),
+        )
+        inherited = {
+            "ANTHROPIC_API_KEY": "sk-ant-api03-secret",
+            "ANTHROPIC_AUTH_TOKEN": "auth-secret",
+            "ANTHROPIC_CUSTOM_HEADERS": "x-secret: inherited",
+            "CLAUDE_CODE_OAUTH_TOKEN": "oauth-secret",
+        }
+        bridge = runner.Bridge(mock.AsyncMock())
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}), mock.patch.dict(
+            os.environ, inherited, clear=True
+        ):
+            self.assertFalse(
+                await bridge.initialize(
+                    {
+                        "workspace_id": "fixture-workspace",
+                        "credential_source": "stored",
+                    }
+                )
+            )
+            for name in inherited:
+                self.assertNotIn(name, os.environ)
+        settings = options.call_args.kwargs
+        self.assertEqual(
+            settings["env"],
+            {
+                "ANTHROPIC_CUSTOM_HEADERS": (
+                    "anthropic-workspace-id: fixture-workspace"
+                ),
+                "MCP_TOOL_TIMEOUT": "1800000",
+            },
+        )
+        await bridge.close()
+
+    async def test_environment_credential_source_is_rejected(self):
+        sdk = SimpleNamespace(ClaudeAgentOptions=mock.Mock(), ClaudeSDKClient=mock.Mock())
+        bridge = runner.Bridge(mock.AsyncMock())
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            with self.assertRaisesRegex(runner.BridgeError, "unknown credential_source"):
+                await bridge.initialize(
+                    {
+                        "workspace_id": "fixture-workspace",
+                        "credential_source": "environment",
+                    }
+                )
+        sdk.ClaudeSDKClient.assert_not_called()
 
     async def test_resume_with_only_project_file_tools(self):
         client = SimpleNamespace(connect=mock.AsyncMock(), disconnect=mock.AsyncMock())

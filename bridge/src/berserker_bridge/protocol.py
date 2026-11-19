@@ -24,7 +24,7 @@ EVENT_TYPES = frozenset(
 )
 
 EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
-CREDENTIAL_SOURCES = frozenset({"stored", "environment"})
+CREDENTIAL_SOURCES = frozenset({"stored"})
 
 # Anthropic stop reasons -> the OpenAI vocabulary berserker's FinishReason parses.
 STOP_REASON_MAP = {

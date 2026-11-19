@@ -1784,6 +1784,14 @@ SQLite spend ledger and offline `berserker spend`, 50/80 warnings (display + Tel
 `CostCap` stops with no settlement turn, surfaced refusals with no reroute, and `--effort`.
 The operator's live cap and ledger checks passed. Refusal handling has offline coverage.
 
+**★ STATUS 2026-11-19: Slice 7e-iv and its project-read follow-up are committed
+(`38247e3`, `9e893e1`); Slice 7e-v is built and uncommitted.** Saved Mythos chat,
+resume, interruption, project source reads, and call-limit summarization passed live. Packaging now
+installs the locked bridge environment, the sidecar has a least-privilege secret-free process
+environment, and the Agent SDK exception/safety posture is documented. Full offline checks and a
+temporary-prefix install passed. Slice 7e-vi is the required next feature: enable and prove Mythos
+`hunt`/`loop`/`schedule run`, autonomy resume, then run a capped real-bounty acceptance session.
+
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
 `the standalone SDK spike` (committed `8a4a4c0`) proved **Claude Mythos 5.2** runs
@@ -2232,17 +2240,59 @@ first; only the calls used in `repl.py` are verified.
   - [x] Operator live summary smoke with `./target/release/berserker --mythos --effort low --max-cost 5`.
         The operator confirmed file reads in Activity and a completed source summary after the
         file-call limit fix.
-  - [ ] Live file read after resume. Reopen the same chat and ask for one more source file.
-        This passed in both offline terminal smoke tests.
+  - [x] Live file read after resume waived by the operator (2026-11-19). The completed live
+        tool-call summary is sufficient acceptance evidence; both offline terminal resume smokes
+        already passed.
 
   **Slice 7e-v — packaging, docs, safety.** Runnable: a fresh `make install` gives a working
   `berserker --mythos`.
-  - [ ] `make install` installs the sidecar and its environment; README documents the
-        prerequisites (Claude Code logged in with the Console account, `uv`, Python).
-  - [ ] CLAUDE.md §2: record the exception — Mythos mode uses the Agent SDK; DeepSeek and every
-        OpenAI-compatible profile stay pure Rust. §4 gates are unchanged and model-independent.
-  - [ ] The login key and workspace id are never logged; the sidecar inherits no secrets beyond
-        what the SDK needs.
+  - [x] **Installed layout.** `make install` copies the locked `bridge/` project to
+        `$(PREFIX)/share/berserker/bridge`, creates its environment with `uv sync --frozen`, and
+        installs `$(PREFIX)/bin/{berserker,bsk}`. The executable-relative discovery path must work
+        outside this checkout; `BERSERKER_BRIDGE_DIR` remains the development/override escape hatch.
+  - [x] **Operator docs.** README documents the prerequisites (Claude Code logged in with the
+        Console account that can use Mythos, `uv`, Python 3.10+), install/update commands, workspace
+        selection, effort and cost controls, saved-chat/project-read behavior, the 30-day Mythos
+        data-retention posture, and actionable setup errors. It says explicitly that `loop`, `hunt`,
+        and `schedule run` remain unavailable for Mythos while interactive chat/repl, saved-chat
+        resume, and bounded `run` are available.
+  - [x] **Standing-brief exception (operator wording gate).** Amend CLAUDE.md §2 only after the
+        operator inspects the exact text: Mythos alone uses the Claude Agent SDK sidecar; DeepSeek
+        and every OpenAI-compatible profile keep the from-scratch Rust stack. SDK built-ins and
+        settings stay disabled, every berserker tool still crosses the Rust permission/safety
+        chokepoint, and all §4 gates remain model-independent.
+  - [x] **Least-privilege sidecar environment.** Start the sidecar from an explicit non-secret
+        environment allowlist needed for `uv`, Python, the stored Claude Code login, locale, and
+        certificate discovery. Do not inherit provider keys, tokens, proxy credentials, or caller
+        `ANTHROPIC_CUSTOM_HEADERS`; pass the workspace selector over the private JSON-lines init and
+        construct only the required SDK header. Keep the workspace id and stored login key out of
+        debug output, protocol errors, and logs.
+  - [x] **Offline verification.** Pin the installed layout/discovery and environment scrub with
+        tests; smoke a temporary-prefix install and import its bridge without a model call; run Rust
+        tests, bridge tests, fmt, and clippy. Live Mythos calls remain operator-run.
+        *(Built 2026-11-19: temporary-prefix install/import passed; 472 library + 16 binary tests
+        and 26 bridge tests passed; fmt and clippy `-D warnings` clean.)*
+
+  **Slice 7e-vi — Mythos unattended autonomy and real-hunt readiness.** Required follow-on after
+  packaging. Runnable: `berserker --mythos hunt --goal "…"` and Mythos loop/scheduled jobs use the
+  same autonomy engines as the Rust-native providers, with SDK-backed model turns and every
+  existing code gate intact.
+  - [ ] Remove the Mythos capability gate for `loop`, `hunt`, and `schedule run` only after offline
+        coverage proves all three orchestration paths. Keep the bridge's tools behind the Rust
+        permission/safety chokepoint; SDK built-ins and settings remain disabled.
+  - [ ] Preserve one cumulative per-run cost allowance across model turns, bridge restarts, hunt
+        assessment/settlement, loop iterations, and scheduled execution. Cost-cap and refusal stops
+        remain immediate, perform no paid settlement turn, notify Telegram, and leave resumable
+        state where the orchestration supports it.
+  - [ ] Make Mythos autonomy sessions resumable rather than limiting Mythos `resume` to saved text
+        chats. Define the SDK-session/checkpoint fallback for a process restart without weakening
+        the existing saved-chat transcript guarantees.
+  - [ ] Fake-sidecar coverage for loop budgets, hunt continue/pivot/done/blocked decisions, PARK,
+        interruption, refusal, cost-cap, scheduler firing/re-arming, and restart/resume. Run the
+        full Rust and bridge suites without a model call.
+  - [ ] **Operator acceptance:** use the packaged setup in a real authorized bug-bounty hunt with
+        an explicit per-run cost cap, confirm useful tool-driven progress and interruption/resume,
+        then record the outcome. The live session is operator-run.
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

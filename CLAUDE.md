@@ -2,7 +2,8 @@
 
 > A from-scratch, Rust, provider-agnostic agentic harness purpose-built for
 > autonomous bug-bounty hunting and security research. DeepSeek by default,
-> any OpenAI-compatible API by configuration. We own the entire stack.
+> any OpenAI-compatible API by configuration. The Rust harness owns the stack;
+> Mythos has one explicit Claude Agent SDK bridge exception described below.
 
 This file is the standing brief for any agent working in this repo. Read it
 first, every session. The detailed, living build plan is in `ROADMAP.md`.
@@ -41,8 +42,8 @@ operator (PARK) only for irreversible outward actions.
 | Decision | Choice | Why |
 |---|---|---|
 | Language | **Rust**, edition 2024, stable | Own the stack; single fast binary for a long-running autonomous process; matches the modern-agent mainstream. |
-| Foundation | **From scratch** | No Agent SDK, no wrapping any CLI/subscription (TOS). We build the loop, tools, context, sessions ourselves — that is the point. |
-| Provider model | **Provider-agnostic**, targeting the **OpenAI-compatible chat-completions contract** | One client + a `Provider` trait reaches DeepSeek, OpenRouter, OpenAI, and local servers. |
+| Foundation | **From scratch, with one explicit Mythos bridge exception** | The Rust harness owns the loop, tools, sessions, TUI, and safety gates. Mythos uses a small Claude Agent SDK sidecar because the promo-backed stored-login route is SDK-only. SDK built-ins and settings are disabled; every tool call returns to the Rust permission and safety chokepoint. |
+| Provider model | **Provider-agnostic:** OpenAI-compatible chat completions for DeepSeek, OpenRouter, OpenAI, and local models; an SDK-backed boundary for Mythos | The internal message/tool model remains canonical. Mythos is translated at the bridge boundary, and all §4 gates remain model-independent. |
 | Default provider | **DeepSeek** (`deepseek-flash` = V4.1 Flash), OpenRouter as the easy second | Cost. Claude/Codex API tokens are too expensive for daily/expected usage. |
 | Model identity | Always configurable; **never hardcode a model name** | Providers rotate aliases; DeepSeek has off-peak + context-cache pricing. |
 | Purpose | **Authorized** bug-bounty / security research only | See §4. The harness enforces the operator's engagement rules. |
@@ -141,6 +142,11 @@ the operator rather than proceeding.
 - **OpenRouter:** base `https://openrouter.ai/api/v1`, `Authorization: Bearer
   $OPENROUTER_API_KEY`, optional `HTTP-Referer` / `X-Title` headers; gateway to
   many models with the same contract.
+- **Mythos:** `claude-mythos-5-2` runs through the locked Python sidecar in
+  `bridge/` and the Claude Agent SDK, using the Claude Code stored login plus an
+  Anthropic workspace selector. SDK built-ins/settings stay disabled; custom
+  tool handlers only relay calls to Rust. The bridge is the sole exception to
+  the from-scratch foundation decision and does not weaken any §4 gate.
 - **Tool-call reality:** always implement both the native `tool_calls` path and a
   text-protocol fallback (model emits a parseable call in content). Select per
   provider/model capability flags.

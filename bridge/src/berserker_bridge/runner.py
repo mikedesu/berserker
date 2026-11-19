@@ -6,6 +6,7 @@ import asyncio
 from contextlib import suppress
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -17,6 +18,10 @@ DEFAULT_MODEL = "claude-mythos-5-2"
 DEFAULT_EFFORT = "high"
 DEFAULT_MAX_BUDGET_USD = 50.0
 WORKSPACE_CONFIG = Path.home() / ".config" / "anthropic" / "configs" / "default.json"
+SECRET_KEY_RE = re.compile(r"(?i)\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}")
+SECRET_HEADER_RE = re.compile(
+    r"(?im)\b(authorization|x-api-key|anthropic-workspace-id)\s*:\s*[^\r\n]+"
+)
 
 
 class BridgeError(RuntimeError):
@@ -52,6 +57,8 @@ class Bridge:
         self._started = 0
         # Canonical names installed in the current SDK session.
         self._tool_names: set[str] = set()
+        # Exact request selectors scrubbed from SDK exception text.
+        self._sensitive_values: list[str] = []
 
     @property
     def connected(self) -> bool:
@@ -121,14 +128,17 @@ class Bridge:
         credential_source = _string(request.get("credential_source")) or "stored"
         if credential_source not in protocol.CREDENTIAL_SOURCES:
             raise BridgeError(f"unknown credential_source: {credential_source!r}")
-        if credential_source == "stored":
-            # Proven recipe (sdk-spike/repl.py): remove the env key so the
-            # SDK uses the credential stored by Claude Code.
-            os.environ.pop("ANTHROPIC_API_KEY", None)
-        elif not os.environ.get("ANTHROPIC_API_KEY"):
-            raise BridgeError(
-                "credential_source=environment requires ANTHROPIC_API_KEY"
-            )
+        # Proven recipe: use only Claude Code's stored login. Rust normally starts
+        # this process from an allowlisted environment; repeat the removal here so
+        # a manually-launched bridge cannot accidentally select an environment key
+        # or append caller-controlled headers.
+        for name in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ):
+            os.environ.pop(name, None)
 
         workspace_id = _string(request.get("workspace_id")) or _workspace_from_environment()
         if not workspace_id:
@@ -137,6 +147,7 @@ class Bridge:
                 "$ANTHROPIC_WORKSPACE_ID, or workspace_id in "
                 f"{WORKSPACE_CONFIG}"
             )
+        self._sensitive_values = [workspace_id]
 
         system_prompt = _string(request.get("system_prompt"))
         # A tool result can take as long as berserker's own tool timeout (shell
@@ -328,6 +339,9 @@ class Bridge:
                 if message.is_error:
                     error_text = message.result or "; ".join(message.errors or [])
                     error_text = error_text or f"request failed: {message.subtype}"
+                    error_text = _redact_sensitive(
+                        error_text, self._sensitive_values
+                    )
                 error_kind = (
                     "cost_cap"
                     if "max_budget" in (message.subtype or "")
@@ -375,6 +389,11 @@ class Bridge:
             await client.disconnect()
         except Exception:
             pass
+
+    def safe_error(self, exc: BaseException) -> str:
+        """Operator-facing exception text with request selectors and keys removed."""
+
+        return _safe_exception(exc, self._sensitive_values)
 
 
 async def read_requests(queue: asyncio.Queue, bridge: Bridge, emit) -> None:
@@ -424,7 +443,7 @@ async def _interrupt(bridge: Bridge, emit) -> None:
     try:
         await bridge.interrupt()
     except Exception as exc:  # noqa: BLE001 - surfaced over the protocol
-        await emit(protocol.error(f"interrupt failed: {type(exc).__name__}: {exc}"))
+        await emit(protocol.error(f"interrupt failed: {bridge.safe_error(exc)}"))
 
 
 async def run(stream_out=sys.stdout) -> int:
@@ -446,7 +465,7 @@ async def run(stream_out=sys.stdout) -> int:
                         await emitter.emit({"type": "ready", "resumed": resumed})
                 except Exception as exc:  # noqa: BLE001 - fatal: no SDK session
                     await emitter.emit(
-                        protocol.error(f"{type(exc).__name__}: {exc}", fatal=True)
+                        protocol.error(bridge.safe_error(exc), fatal=True)
                     )
                     status = 1
                     break
@@ -459,7 +478,7 @@ async def run(stream_out=sys.stdout) -> int:
                     await bridge.turn(text)
                 except Exception as exc:  # noqa: BLE001 - surfaced, session survives
                     await emitter.emit(
-                        protocol.error(f"{type(exc).__name__}: {exc}", fatal=False)
+                        protocol.error(bridge.safe_error(exc), fatal=False)
                     )
     finally:
         reader.cancel()
@@ -534,15 +553,21 @@ def _workspace_from_environment() -> str | None:
 
 
 def _custom_headers(workspace_id: str) -> str:
-    """Add the workspace selector without discarding other custom headers."""
+    """Construct the sole custom header used by the stored-login route."""
 
-    existing = os.environ.get("ANTHROPIC_CUSTOM_HEADERS", "")
-    lines = []
-    for line in existing.splitlines():
-        name, separator, _ = line.partition(":")
-        if separator and name.strip().lower() == "anthropic-workspace-id":
-            continue
-        if line.strip():
-            lines.append(line)
-    lines.append(f"anthropic-workspace-id: {workspace_id}")
-    return "\n".join(lines)
+    return f"anthropic-workspace-id: {workspace_id}"
+
+
+def _redact_sensitive(text: str, sensitive_values=()) -> str:
+    redacted = str(text)
+    for value in sensitive_values:
+        if value:
+            redacted = redacted.replace(value, "<redacted>")
+    redacted = SECRET_KEY_RE.sub("<redacted>", redacted)
+    return SECRET_HEADER_RE.sub(lambda match: f"{match.group(1)}: <redacted>", redacted)
+
+
+def _safe_exception(exc: BaseException, sensitive_values=()) -> str:
+    name = type(exc).__name__
+    message = _redact_sensitive(str(exc), sensitive_values).strip()
+    return f"{name}: {message}" if message else name
