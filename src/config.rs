@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
-use crate::provider::Profile;
+use crate::provider::{DEFAULT_EFFORT, EFFORT_LEVELS, Profile};
 
 /// Fully-resolved runtime configuration.
 #[derive(Debug, Clone)]
@@ -26,6 +26,16 @@ pub struct Config {
     /// workspace_id`). `None` ⇒ `$ANTHROPIC_WORKSPACE_ID`, then the Claude CLI
     /// config file. Never logged or committed.
     pub workspace_id: Option<String>,
+    /// Total per-run cost cap in USD (`--max-cost` / `$BERSERKER_MAX_COST_USD` /
+    /// `[provider] max_cost_usd`). `0` disables. Mythos defaults to $50; HTTP
+    /// profiles have no rate card, so a non-zero cap is refused there.
+    pub max_cost_usd: f64,
+    /// Monthly Mythos budget in USD (`$BERSERKER_MONTHLY_CAP_USD` /
+    /// `[provider] monthly_cap_usd`). `None` = no monthly cap.
+    pub monthly_cap_usd: Option<f64>,
+    /// Mythos reasoning effort: low | medium | high | xhigh | max (default high).
+    /// Ignored by HTTP profiles.
+    pub effort: String,
     /// In-scope hosts for networked tools (exact or `*.domain`). Empty =
     /// fail-closed (every host is out of scope).
     pub scope: Vec<String>,
@@ -119,6 +129,12 @@ pub struct ProviderFile {
     /// Anthropic workspace selector for the Mythos bridge. Optional; the env var
     /// and the Claude CLI config file are the fallbacks.
     pub workspace_id: Option<String>,
+    /// Per-run cost cap in USD; `0` disables.
+    pub max_cost_usd: Option<f64>,
+    /// Monthly Mythos budget in USD; absent = no monthly cap.
+    pub monthly_cap_usd: Option<f64>,
+    /// Mythos reasoning effort (`low`…`max`).
+    pub effort: Option<String>,
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
 }
@@ -179,6 +195,10 @@ pub struct Overrides {
     pub profile: Option<String>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    /// `--max-cost <USD>`; per-run cost cap (0 = off).
+    pub max_cost_usd: Option<f64>,
+    /// `--effort <LEVEL>`; Mythos reasoning effort.
+    pub effort: Option<String>,
     pub scope: Vec<String>,
     pub bb_handle: Option<String>,
     pub context_window: Option<u64>,
@@ -249,6 +269,52 @@ impl Config {
         // the Claude CLI config file are resolved later (at provider build time),
         // keeping this resolver free of I/O.
         let workspace_id = file.provider.workspace_id;
+
+        // Per-run cost cap: CLI > env > file > profile default. 0 disables.
+        let env_max_cost = match get_env("BERSERKER_MAX_COST_USD") {
+            Some(raw) => Some(
+                raw.parse::<f64>()
+                    .map_err(|_| anyhow!("invalid BERSERKER_MAX_COST_USD '{raw}'"))?,
+            ),
+            None => None,
+        };
+        let max_cost_usd = cli
+            .max_cost_usd
+            .or(env_max_cost)
+            .or(file.provider.max_cost_usd)
+            .unwrap_or_else(|| profile.default_max_cost_usd());
+        if !max_cost_usd.is_finite() || max_cost_usd < 0.0 {
+            anyhow::bail!("max_cost_usd must be a finite number >= 0 (0 disables)");
+        }
+
+        // Monthly Mythos budget; no baked default. 0 = disabled.
+        let env_monthly = match get_env("BERSERKER_MONTHLY_CAP_USD") {
+            Some(raw) => Some(
+                raw.parse::<f64>()
+                    .map_err(|_| anyhow!("invalid BERSERKER_MONTHLY_CAP_USD '{raw}'"))?,
+            ),
+            None => None,
+        };
+        let monthly_raw = env_monthly.or(file.provider.monthly_cap_usd);
+        if let Some(cap) = monthly_raw
+            && (!cap.is_finite() || cap < 0.0)
+        {
+            anyhow::bail!("monthly_cap_usd must be a finite number >= 0");
+        }
+        let monthly_cap_usd = monthly_raw.filter(|v| *v > 0.0);
+
+        // Mythos effort; other profiles ignore it.
+        let effort = cli
+            .effort
+            .or_else(|| get_env("BERSERKER_EFFORT"))
+            .or(file.provider.effort)
+            .unwrap_or_else(|| DEFAULT_EFFORT.to_string());
+        if !EFFORT_LEVELS.contains(&effort.as_str()) {
+            anyhow::bail!(
+                "unknown effort '{effort}' (expected one of: {})",
+                EFFORT_LEVELS.join(", ")
+            );
+        }
 
         // Engagement: CLI scope (if any) replaces the file list; handle comes
         // from CLI > env > file; header defaults to X-Bug-Bounty.
@@ -407,6 +473,9 @@ impl Config {
             model,
             api_key,
             workspace_id,
+            max_cost_usd,
+            monthly_cap_usd,
+            effort,
             scope,
             bb_handle,
             bb_header,
@@ -498,6 +567,82 @@ mod tests {
         assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
     }
 
+    #[test]
+    fn mythos_cost_and_effort_resolution() {
+        let cfg = Config::resolve(
+            file_with(ProviderFile {
+                profile: Some("mythos".into()),
+                max_cost_usd: Some(12.0),
+                monthly_cap_usd: Some(100.0),
+                effort: Some("low".into()),
+                ..Default::default()
+            }),
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.max_cost_usd, 12.0);
+        assert_eq!(cfg.monthly_cap_usd, Some(100.0));
+        assert_eq!(cfg.effort, "low");
+
+        // Mythos default cap is $50; CLI beats the file.
+        let cfg = Config::resolve(
+            file_with(ProviderFile {
+                profile: Some("mythos".into()),
+                ..Default::default()
+            }),
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.max_cost_usd, 50.0);
+        assert_eq!(cfg.effort, "high");
+        let cfg = Config::resolve(
+            file_with(ProviderFile {
+                profile: Some("mythos".into()),
+                ..Default::default()
+            }),
+            |_| None,
+            Overrides {
+                max_cost_usd: Some(2.0),
+                effort: Some("max".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.max_cost_usd, 2.0);
+        assert_eq!(cfg.effort, "max");
+
+        // HTTP profiles default to no cap.
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.max_cost_usd, 0.0);
+        assert_eq!(cfg.monthly_cap_usd, None);
+
+        // Bad effort / negative cap are refused.
+        assert!(
+            Config::resolve(
+                file_with(ProviderFile {
+                    profile: Some("mythos".into()),
+                    effort: Some("turbo".into()),
+                    ..Default::default()
+                }),
+                |_| None,
+                Overrides::default()
+            )
+            .is_err()
+        );
+        assert!(
+            Config::resolve(
+                FileConfig::default(),
+                |_| None,
+                Overrides {
+                    max_cost_usd: Some(-1.0),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn unknown_profile_errors() {
         let err = Config::resolve(

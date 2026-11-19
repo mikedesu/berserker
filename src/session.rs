@@ -90,6 +90,20 @@ CREATE TABLE IF NOT EXISTS schedules (
   last_session_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(status, run_at);
+CREATE TABLE IF NOT EXISTS spend (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  created           TEXT NOT NULL,
+  session_id        TEXT,
+  profile           TEXT NOT NULL,
+  model             TEXT NOT NULL,
+  prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens      INTEGER NOT NULL DEFAULT 0,
+  cost_usd          REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_spend_created ON spend(created);
+CREATE INDEX IF NOT EXISTS idx_spend_profile ON spend(profile, created);
+CREATE INDEX IF NOT EXISTS idx_spend_session ON spend(session_id, created);
 ";
 
 /// Lifecycle of a persisted session. A session stays `Running` while in flight,
@@ -102,6 +116,10 @@ pub enum SessionStatus {
     Done,
     /// The loop stopped at the tool-step budget.
     MaxSteps,
+    /// The provider's cost cap stopped the run — resumable.
+    CostCap,
+    /// The model refused the request — surfaced, never rerouted.
+    Refused,
 }
 
 impl SessionStatus {
@@ -110,6 +128,8 @@ impl SessionStatus {
             SessionStatus::Running => "running",
             SessionStatus::Done => "done",
             SessionStatus::MaxSteps => "max_steps",
+            SessionStatus::CostCap => "cost_cap",
+            SessionStatus::Refused => "refused",
         }
     }
     /// Parse a stored status; anything unrecognized is treated as `Running`
@@ -118,6 +138,8 @@ impl SessionStatus {
         match s {
             "done" => SessionStatus::Done,
             "max_steps" => SessionStatus::MaxSteps,
+            "cost_cap" => SessionStatus::CostCap,
+            "refused" => SessionStatus::Refused,
             _ => SessionStatus::Running,
         }
     }
@@ -728,6 +750,93 @@ impl Store {
         Ok(())
     }
 
+    /// Append one provider-spend row. Best-effort by design: the caller logs a
+    /// failure rather than killing a run over the ledger.
+    pub fn record_spend(&self, row: &SpendRow) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO spend \
+             (created, session_id, profile, model, prompt_tokens, completion_tokens, total_tokens, cost_usd) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.created,
+                row.session_id,
+                row.profile,
+                row.model,
+                row.prompt_tokens as i64,
+                row.completion_tokens as i64,
+                row.total_tokens as i64,
+                row.cost_usd,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Sum spend for one profile in one UTC month (`YYYY-MM`).
+    pub fn spend_month_total(&self, profile: &str, month: &str) -> rusqlite::Result<f64> {
+        self.lock().query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM spend \
+             WHERE profile = ?1 AND substr(created, 1, 7) = ?2",
+            params![profile, month],
+            |row| row.get(0),
+        )
+    }
+
+    /// Per-profile totals and row counts for one UTC month.
+    pub fn spend_month_by_profile(&self, month: &str) -> rusqlite::Result<Vec<(String, f64, u64)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT profile, COALESCE(SUM(cost_usd), 0), COUNT(*) FROM spend \
+             WHERE substr(created, 1, 7) = ?1 GROUP BY profile ORDER BY profile",
+        )?;
+        let rows = stmt.query_map(params![month], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64))
+        })?;
+        rows.collect()
+    }
+
+    /// Per-session totals for one UTC month (null = an unpersisted run).
+    pub fn spend_month_by_session(
+        &self,
+        month: &str,
+    ) -> rusqlite::Result<Vec<(Option<String>, f64)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, COALESCE(SUM(cost_usd), 0) FROM spend \
+             WHERE substr(created, 1, 7) = ?1 GROUP BY session_id \
+             ORDER BY SUM(cost_usd) DESC",
+        )?;
+        let rows = stmt.query_map(params![month], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Ledger rows, optionally narrowed to one session and/or one UTC month.
+    pub fn spend_rows(
+        &self,
+        session: Option<&str>,
+        month: Option<&str>,
+    ) -> rusqlite::Result<Vec<SpendRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT created, session_id, profile, model, prompt_tokens, completion_tokens, \
+                    total_tokens, cost_usd FROM spend \
+             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR substr(created, 1, 7) = ?2) \
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![session, month], |row| {
+            Ok(SpendRow {
+                created: row.get(0)?,
+                session_id: row.get(1)?,
+                profile: row.get(2)?,
+                model: row.get(3)?,
+                prompt_tokens: row.get::<_, i64>(4)? as u64,
+                completion_tokens: row.get::<_, i64>(5)? as u64,
+                total_tokens: row.get::<_, i64>(6)? as u64,
+                cost_usd: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
     /// Record a compaction digest covering raw messages `0..=covers_through`.
     /// Keyed by `covers_through`, so re-folding to the same point replaces it.
     pub fn add_digest(
@@ -1040,6 +1149,66 @@ impl Store {
             .execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
         Ok(())
     }
+}
+
+/// One append-only spend-ledger row (a completed provider turn).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpendRow {
+    pub created: String,
+    /// `None` for chat/repl and other runs without a persisted session.
+    pub session_id: Option<String>,
+    pub profile: String,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Best-effort ledger writer the provider can hold without knowing about
+/// sessions. Failures are logged by the caller, never fatal to a run.
+#[derive(Clone)]
+pub struct SpendLedger {
+    store: Store,
+}
+
+impl SpendLedger {
+    pub fn new(store: Store) -> Self {
+        SpendLedger { store }
+    }
+
+    /// Record one completed turn. `session_id` is `None` for unpersisted runs.
+    pub fn record(
+        &self,
+        profile: &str,
+        model: &str,
+        session_id: Option<&str>,
+        usage: &crate::provider::Usage,
+        cost_usd: f64,
+    ) -> rusqlite::Result<()> {
+        self.store.record_spend(&SpendRow {
+            created: now_rfc3339(),
+            session_id: session_id.map(str::to_string),
+            profile: profile.to_string(),
+            model: model.to_string(),
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            cost_usd,
+        })
+    }
+
+    /// Spend for one profile in the current UTC calendar month.
+    pub fn month_total(&self, profile: &str) -> rusqlite::Result<f64> {
+        self.store.spend_month_total(profile, &current_utc_month())
+    }
+}
+
+/// `YYYY-MM` for the current UTC calendar month. Calendar-month only for now; the
+/// configurable reset day from Slice 7d-iv-b is deferred (note in 7e-iii).
+pub fn current_utc_month() -> String {
+    let now = now_rfc3339();
+    now.get(..7).unwrap_or("").to_string()
 }
 
 fn finding_from_row(row: &rusqlite::Row) -> rusqlite::Result<Finding> {
@@ -1811,5 +1980,107 @@ mod tests {
             "body one"
         );
         assert!(store.get_prompt_version(99).unwrap().is_none());
+    }
+
+    fn spend_row(created: &str, session: Option<&str>, profile: &str, cost: f64) -> SpendRow {
+        SpendRow {
+            created: created.into(),
+            session_id: session.map(str::to_string),
+            profile: profile.into(),
+            model: "m".into(),
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            cost_usd: cost,
+        }
+    }
+
+    #[test]
+    fn spend_ledger_sums_by_month_profile_and_session() {
+        let store = Store::open_memory().unwrap();
+        store
+            .record_spend(&spend_row(
+                "2026-11-02T10:00:00+00:00",
+                Some("s1"),
+                "mythos",
+                1.5,
+            ))
+            .unwrap();
+        store
+            .record_spend(&spend_row(
+                "2026-11-19T12:00:00+00:00",
+                Some("s1"),
+                "mythos",
+                2.5,
+            ))
+            .unwrap();
+        store
+            .record_spend(&spend_row(
+                "2026-11-20T12:00:00+00:00",
+                Some("s2"),
+                "mythos",
+                3.0,
+            ))
+            .unwrap();
+        store
+            .record_spend(&spend_row("2026-11-21T12:00:00+00:00", None, "mythos", 0.5))
+            .unwrap();
+        store
+            .record_spend(&spend_row(
+                "2026-10-31T23:59:59+00:00",
+                Some("s1"),
+                "mythos",
+                99.0,
+            ))
+            .unwrap();
+        store
+            .record_spend(&spend_row(
+                "2026-11-22T12:00:00+00:00",
+                Some("s3"),
+                "deepseek",
+                9.0,
+            ))
+            .unwrap();
+
+        assert!((store.spend_month_total("mythos", "2026-11").unwrap() - 7.5).abs() < 1e-9);
+        assert!((store.spend_month_total("mythos", "2026-10").unwrap() - 99.0).abs() < 1e-9);
+        assert_eq!(store.spend_month_total("mythos", "2026-12").unwrap(), 0.0);
+
+        let by_profile = store.spend_month_by_profile("2026-11").unwrap();
+        assert_eq!(by_profile.len(), 2);
+        assert_eq!(by_profile[0].0, "deepseek");
+        assert_eq!(by_profile[0].2, 1);
+        assert_eq!(by_profile[1].0, "mythos");
+        assert!((by_profile[1].1 - 7.5).abs() < 1e-9);
+        assert_eq!(by_profile[1].2, 4);
+
+        let by_session = store.spend_month_by_session("2026-11").unwrap();
+        assert_eq!(by_session[0], (Some("s3".into()), 9.0));
+        assert_eq!(by_session[1], (Some("s1".into()), 4.0));
+        assert_eq!(by_session[2], (Some("s2".into()), 3.0));
+        assert!(
+            by_session
+                .iter()
+                .any(|(s, c)| s.is_none() && (*c - 0.5).abs() < 1e-9)
+        );
+
+        let s1 = store.spend_rows(Some("s1"), Some("2026-11")).unwrap();
+        assert_eq!(s1.len(), 2);
+        assert!((s1.iter().map(|r| r.cost_usd).sum::<f64>() - 4.0).abs() < 1e-9);
+        assert_eq!(store.spend_rows(None, Some("2026-11")).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn session_status_roundtrips_the_new_stop_reasons() {
+        for status in [
+            SessionStatus::Running,
+            SessionStatus::Done,
+            SessionStatus::MaxSteps,
+            SessionStatus::CostCap,
+            SessionStatus::Refused,
+        ] {
+            assert_eq!(SessionStatus::parse(status.as_str()), status);
+        }
+        assert_eq!(SessionStatus::parse("garbage"), SessionStatus::Running);
     }
 }

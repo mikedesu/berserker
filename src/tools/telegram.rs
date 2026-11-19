@@ -503,13 +503,19 @@ impl Tool for TgHistoryTool {
 // --- Notifier (5g-ii) -------------------------------------------------------
 
 /// A hunt/loop lifecycle event worth pushing to the operator over Telegram.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NotifyEvent {
     /// A run began. `what` is a short description (the hunt goal / the loop task).
     Start { what: String },
     /// Evidence-backed finding(s) banked. `total` is the cumulative count; `titles`
     /// are the evidenced finding titles (may be empty).
     Finding { total: u64, titles: String },
+    /// A provider cost cap warning crossed (50/80% of the effective cap).
+    CostWarning {
+        percent: u32,
+        spent_usd: f64,
+        cap_usd: f64,
+    },
     /// The run ended. `reason` is the human stop reason; `findings` the banked count.
     Ended { reason: String, findings: u64 },
 }
@@ -526,6 +532,11 @@ pub fn format_event(mode: &str, ev: &NotifyEvent) -> String {
         NotifyEvent::Finding { total, titles } => {
             format!("🔭 finding banked ({total} total): {}", clip(titles, 240))
         }
+        NotifyEvent::CostWarning {
+            percent,
+            spent_usd,
+            cap_usd,
+        } => format!("💰 {mode} cost {percent}% of cap — ${spent_usd:.2} of ${cap_usd:.2}"),
         NotifyEvent::Ended { reason, findings } => {
             format!("■ {mode} ended — {reason} ({findings} finding(s) banked)")
         }

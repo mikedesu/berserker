@@ -78,6 +78,15 @@ impl Profile {
         !matches!(self, Profile::Local | Profile::Mythos)
     }
 
+    /// Default per-run cost cap in USD. Only Mythos has a real cost signal (the
+    /// SDK reports it); HTTP profiles have no rate card, so 0 = uncapped.
+    pub fn default_max_cost_usd(self) -> f64 {
+        match self {
+            Profile::Mythos => 50.0,
+            _ => 0.0,
+        }
+    }
+
     /// Default context window (tokens) — a seed for the profile's default model.
     /// The real limit is model-specific and configurable (`context_window`);
     /// `0` means unknown, which disables automatic compaction (fail-safe).

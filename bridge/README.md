@@ -2,7 +2,7 @@
 
 The Claude Agent SDK sidecar behind `berserker --mythos`. It is spawned by the
 Rust binary and speaks JSON lines on stdin/stdout — one object per line, no
-nesting beyond the object. Protocol version: **1** (Slices 7e-i and 7e-ii).
+nesting beyond the object. Protocol version: **1** (Slices 7e-i through 7e-iii).
 
 The sidecar owns the SDK conversation: the model, the system prompt, prompt
 caching, thinking-block replay, compaction, and the per-run cost cap. SDK
@@ -38,6 +38,9 @@ The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 entry becomes an SDK custom tool; its model-facing name is
 `mcp__berserker__<name>`, while every frame on the pipe uses berserker's
 `<name>`. A later `init` tears the SDK session down and starts a new one.
+`max_budget_usd` may be a positive number, `0`, or `null`; `null`/`0` means no
+SDK budget. The Rust side sends only the run's **remaining** allowance after a
+sidecar restart, so the per-run cap survives a history-rewrite restart.
 
 `tool_result` answers one `tool_call` frame by the sidecar-minted `call_id`. It
 is delivered immediately (not queued behind the blocked turn) and resolves the
@@ -50,7 +53,8 @@ handler's future, which resumes the SDK turn.
 {"type":"thinking_delta","text":"..."}
 {"type":"tool_call","call_id":"mythos-...","name":"shell","arguments":{}}
 {"type":"tools_pending","count":1}
-{"type":"turn_done","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":0},"cost_usd":0.0,"stop_reason":"stop","session_id":"...","error":null}
+{"type":"refusal","category":"cyber"}
+{"type":"turn_done","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":0},"cost_usd":0.0,"stop_reason":"stop","session_id":"...","error":null,"error_kind":null}
 {"type":"error","message":"...","fatal":false}
 ```
 
@@ -64,12 +68,20 @@ Anthropic `tool_use` id.
 `stop_reason` is normalized to the OpenAI vocabulary berserker already parses:
 `stop`, `length`, `tool_calls`, `content_filter`, `interrupted`, or the raw SDK
 value. `error` on `turn_done` is the SDK's error text when `is_error` is set;
-berserker surfaces it as a provider error. `fatal` on an `error` event means the
-sidecar cannot continue and exits nonzero after emitting it.
+berserker surfaces it as a provider error. `error_kind: "cost_cap"` marks the
+SDK's `error_max_budget_usd` result, which berserker turns into a clean
+`Finish(CostCap)` stop instead of an error. `fatal` on an `error` event means
+the sidecar cannot continue and exits nonzero after emitting it.
+
+A refused turn emits `refusal` with the API's `stop_details.category` when the
+raw stream carried it (`"unspecified"` otherwise), then `turn_done` with
+`content_filter`. berserker surfaces it and never reroutes.
 
 `usage` sums the three Anthropic input counters into `prompt_tokens` (per the
 Slice 7d spike correction), so berserker's context budgeting sees real input
-size. `cost_usd` is the SDK's `total_cost_usd` for the run.
+size. `cost_usd` is the SDK's cumulative `total_cost_usd` for the current SDK
+session; the Rust side keeps the run total across restarts, writes the per-turn
+delta to the spend ledger, and computes the 50/80 warnings from the original cap.
 
 `MCP_TOOL_TIMEOUT` defaults to 30 minutes for the CLI's per-call wall clock, so a
 slow but legitimate berserker tool (a long shell command) is not cancelled

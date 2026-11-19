@@ -57,6 +57,11 @@ pub trait EventSink {
     /// Tier-1 mechanical trim dropped `dropped` oldest messages from the request
     /// to fit (a lossy last resort; the stored transcript is untouched).
     fn on_trim(&mut self, _dropped: usize) {}
+    /// A provider cost-cap warning (50/80) was crossed: `spent_usd` of `cap_usd`.
+    fn on_cost_warning(&mut self, _spent_usd: f64, _cap_usd: f64, _percent: u32) {}
+    /// The model refused the turn; `category` is the provider's refusal category
+    /// (or `"unspecified"`).
+    fn on_refusal(&mut self, _category: &str) {}
 }
 
 /// Accumulates streamed events into one assistant turn (the fold reducer).
@@ -89,6 +94,9 @@ impl TurnBuilder {
             // resume), so the assembled turn must carry it.
             StreamEvent::Reasoning(text) => self.reasoning.push_str(text),
             StreamEvent::Content(text) => self.content.push_str(text),
+            // Cost/refusal signals are consumed by the agent loop, not folded
+            // into the assistant turn.
+            StreamEvent::Cost { .. } | StreamEvent::Refusal { .. } => {}
             StreamEvent::ToolCallDelta {
                 index,
                 id,
@@ -172,6 +180,11 @@ impl AssistantTurn {
 pub enum StopReason {
     Done,
     MaxSteps,
+    /// The provider's per-run cost cap stopped the run. Resumable; the caller
+    /// must NOT force a settlement/write-up turn (it would spend more).
+    CostCap,
+    /// The model refused the request. Surfaced, never rerouted.
+    Refused,
 }
 
 /// The result of a completed run.
@@ -180,6 +193,10 @@ pub struct RunOutcome {
     pub steps: usize,
     pub stop: StopReason,
     pub usage: Usage,
+    /// Run-cumulative real spend when the provider reports it (Mythos).
+    pub cost_usd: Option<f64>,
+    /// Refusal category when `stop == Refused` (else `None`).
+    pub refusal: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -524,6 +541,8 @@ impl<P: Provider> Agent<P> {
 
         let mut steps = 0usize;
         let mut usage = Usage::default();
+        let mut cost_usd: Option<f64> = None;
+        let mut refusal: Option<String> = None;
         // Context budgeting: anchor on the last turn's measured usage (which
         // already counts the system prompt + history up to there) and estimate
         // only the messages appended since (`messages[anchor_len..]`).
@@ -651,6 +670,20 @@ impl<P: Provider> Agent<P> {
                 match &event {
                     StreamEvent::Reasoning(text) => sink.on_reasoning(text),
                     StreamEvent::Content(text) => sink.on_content(text),
+                    StreamEvent::Cost {
+                        spent_usd,
+                        cap_usd,
+                        warning_percent,
+                    } => {
+                        cost_usd = Some(*spent_usd);
+                        if let Some(percent) = warning_percent {
+                            sink.on_cost_warning(*spent_usd, cap_usd.unwrap_or(0.0), *percent);
+                        }
+                    }
+                    StreamEvent::Refusal { category } => {
+                        refusal = Some(category.clone());
+                        sink.on_refusal(category);
+                    }
                     _ => {}
                 }
                 builder.push(&event);
@@ -667,6 +700,30 @@ impl<P: Provider> Agent<P> {
                 tracing::warn!("model output truncated (finish=length)");
             }
 
+            // Provider-level stops: no tools, no settlement, no persistent
+            // partial turn. A cost cap must resume from the previous boundary;
+            // a refusal is surfaced as-is and never rerouted.
+            if turn.finish == FinishReason::CostCap {
+                return Ok(RunOutcome {
+                    final_text: turn.content,
+                    steps,
+                    stop: StopReason::CostCap,
+                    usage,
+                    cost_usd,
+                    refusal: None,
+                });
+            }
+            if let Some(category) = refusal.take() {
+                return Ok(RunOutcome {
+                    final_text: turn.content,
+                    steps,
+                    stop: StopReason::Refused,
+                    usage,
+                    cost_usd,
+                    refusal: Some(category),
+                });
+            }
+
             self.push_recorded(messages, turn.to_message());
             // Advance the budgeting anchor to this measured turn.
             if let Some(u) = turn.usage {
@@ -680,6 +737,8 @@ impl<P: Provider> Agent<P> {
                     steps,
                     stop: StopReason::MaxSteps,
                     usage,
+                    cost_usd,
+                    refusal: None,
                 });
             }
 
@@ -690,6 +749,8 @@ impl<P: Provider> Agent<P> {
                         steps,
                         stop: StopReason::Done,
                         usage,
+                        cost_usd,
+                        refusal: None,
                     });
                 }
                 self.run_tool_calls(&turn.tool_calls, messages, sink).await;
@@ -702,6 +763,8 @@ impl<P: Provider> Agent<P> {
                             steps,
                             stop: StopReason::Done,
                             usage,
+                            cost_usd,
+                            refusal: None,
                         });
                     }
                     Some(call) => {
@@ -1069,6 +1132,71 @@ mod tests {
         assert_eq!(messages[2].role, "tool");
         assert_eq!(messages[2].content.as_deref(), Some("files: a b"));
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[tokio::test]
+    async fn cost_cap_skips_tools_and_the_persisted_turn() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "should not run".into(),
+        }));
+        let provider = FakeProvider::new(vec![vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some("shell".into()),
+                arguments: r#"{"command":"ls"}"#.into(),
+            },
+            StreamEvent::Cost {
+                spent_usd: 50.0,
+                cap_usd: Some(50.0),
+                warning_percent: Some(80),
+            },
+            StreamEvent::Finish(FinishReason::CostCap),
+        ]]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("do work")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::CostCap);
+        assert_eq!(outcome.cost_usd, Some(50.0));
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "a cost stop must not run tools"
+        );
+        assert_eq!(messages.len(), 1, "no partial assistant turn is recorded");
+    }
+
+    #[tokio::test]
+    async fn refusal_skips_tools_and_reports_the_category() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "should not run".into(),
+        }));
+        let provider = FakeProvider::new(vec![vec![
+            StreamEvent::Refusal {
+                category: "cyber".into(),
+            },
+            StreamEvent::Content("I cannot help with that.".into()),
+            StreamEvent::Finish(FinishReason::ContentFilter),
+        ]]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("do work")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::Refused);
+        assert_eq!(outcome.refusal.as_deref(), Some("cyber"));
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "a refusal must not run tools"
+        );
+        assert_eq!(messages.len(), 1, "no partial refused turn is recorded");
     }
 
     #[tokio::test]

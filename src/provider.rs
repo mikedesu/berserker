@@ -20,7 +20,7 @@ use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use bridge::{BridgeConfig, MythosBridge, resolve_workspace_id};
+pub use bridge::{BridgeConfig, DEFAULT_EFFORT, EFFORT_LEVELS, MythosBridge, resolve_workspace_id};
 pub use openai::OpenAiCompatible;
 pub use profile::Profile;
 
@@ -189,6 +189,8 @@ pub enum FinishReason {
     ToolCalls,
     Length,
     ContentFilter,
+    /// The provider's per-run cost cap stopped the turn (Mythos via the SDK).
+    CostCap,
     Other(String),
 }
 
@@ -223,6 +225,18 @@ pub enum StreamEvent {
     },
     /// The model finished this turn.
     Finish(FinishReason),
+    /// Cumulative real spend after a completed provider turn, when the provider
+    /// can report it (Mythos via the SDK). `warning_percent` is set on the turn
+    /// that crossed a 50/80 cap threshold, so a sink can notify once.
+    Cost {
+        spent_usd: f64,
+        cap_usd: Option<f64>,
+        warning_percent: Option<u32>,
+    },
+    /// The provider refused the request. `category` is the API's
+    /// `stop_details.category` when available, else `"unspecified"`. Surfaced,
+    /// never rerouted; the agent runs no tools for this turn.
+    Refusal { category: String },
     /// Final token accounting (arrives once, near the end of the stream).
     Usage(Usage),
 }
@@ -286,6 +300,24 @@ pub trait Provider: Send + Sync {
 pub enum AnyProvider {
     OpenAi(OpenAiCompatible),
     Mythos(MythosBridge),
+}
+
+impl AnyProvider {
+    /// Attach this run to a persisted session id (spend-ledger attribution).
+    /// A no-op for HTTP profiles.
+    pub fn set_session_id(&self, id: &str) {
+        if let AnyProvider::Mythos(provider) = self {
+            provider.set_session_id(id);
+        }
+    }
+
+    /// The total per-run cost cap in force, if any (Mythos only).
+    pub fn cost_cap_usd(&self) -> Option<f64> {
+        match self {
+            AnyProvider::Mythos(provider) => provider.cap_usd(),
+            AnyProvider::OpenAi(_) => None,
+        }
+    }
 }
 
 impl Provider for AnyProvider {

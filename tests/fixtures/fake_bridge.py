@@ -25,7 +25,12 @@ def emit(kind: str, **fields: object) -> None:
     sys.stdout.flush()
 
 
-def turn_done(stop: str = "end_turn") -> None:
+def turn_done(
+    stop: str = "end_turn",
+    cost: float = 0.0001,
+    error: str | None = None,
+    error_kind: str | None = None,
+) -> None:
     emit(
         "turn_done",
         usage={
@@ -35,10 +40,11 @@ def turn_done(stop: str = "end_turn") -> None:
             "prompt_cache_hit_tokens": 0,
             "prompt_cache_miss_tokens": 7,
         },
-        cost_usd=0.0001,
+        cost_usd=cost,
         stop_reason={"end_turn": "stop"}.get(stop, stop),
         session_id="fake-session",
-        error=None,
+        error=error,
+        error_kind=error_kind,
     )
 
 
@@ -113,6 +119,22 @@ def main() -> int:
             tool_call("c1", "shell", {"command": "echo hi"})
             tool_call("c2", "read_file", {"path": "README.md"})
             emit("tools_pending", count=2)
+        elif text.startswith("cost-cap"):
+            emit("text_delta", text="spent")
+            turn_done(
+                stop="error_max_budget_usd",
+                cost=0.05,
+                error="Error: Exceeded USD budget ($0.05)",
+                error_kind="cost_cap",
+            )
+        elif text.startswith("refuse"):
+            emit("refusal", category="cyber")
+            emit("text_delta", text="I cannot help with that.")
+            turn_done(stop="content_filter")
+        elif text.startswith("spend"):
+            costs = {1: 5.0, 2: 6.0, 3: 9.0}
+            emit("text_delta", text=f"spend{turns}")
+            turn_done(cost=costs.get(turns, 9.0))
         elif turns == 1:
             emit("thinking_delta", text="plan")
             emit("text_delta", text="hel")

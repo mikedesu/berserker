@@ -17,6 +17,7 @@ EVENT_TYPES = frozenset(
         "thinking_delta",
         "tool_call",
         "tools_pending",
+        "refusal",
         "turn_done",
         "error",
     }
@@ -89,6 +90,12 @@ def tools_pending(count: int) -> dict[str, Any]:
     return {"type": "tools_pending", "count": count}
 
 
+def refusal(category: str) -> dict[str, Any]:
+    """A refused turn. Surfaced by berserker, never rerouted."""
+
+    return {"type": "refusal", "category": category}
+
+
 def turn_done(
     *,
     usage: dict[str, int] | None = None,
@@ -96,6 +103,7 @@ def turn_done(
     stop_reason: str | None = None,
     session_id: str | None = None,
     error: str | None = None,
+    error_kind: str | None = None,
 ) -> dict[str, Any]:
     return {
         "type": "turn_done",
@@ -111,6 +119,7 @@ def turn_done(
         "stop_reason": normalize_stop_reason(stop_reason),
         "session_id": session_id,
         "error": error,
+        "error_kind": error_kind,
     }
 
 

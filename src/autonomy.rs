@@ -151,6 +151,8 @@ pub enum BudgetHit {
     Deadline,
     /// The always-on [`HARD_ITERATION_CAP`] backstop tripped.
     HardCap,
+    /// The provider's cost cap stopped the run (no settlement turn).
+    Cost,
 }
 
 impl BudgetHit {
@@ -161,6 +163,7 @@ impl BudgetHit {
             BudgetHit::Wall => "max wall-clock time reached",
             BudgetHit::Deadline => "deadline reached",
             BudgetHit::HardCap => "hard iteration cap reached",
+            BudgetHit::Cost => "cost cap reached",
         }
     }
 }

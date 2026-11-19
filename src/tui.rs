@@ -102,12 +102,23 @@ pub enum UiEvent {
     Trim {
         dropped: usize,
     },
+    /// A provider cost-cap warning crossed (50/80%).
+    CostWarning {
+        percent: u32,
+        spent_usd: f64,
+        cap_usd: f64,
+    },
+    /// The model refused the turn.
+    Refusal {
+        category: String,
+    },
 }
 
 /// An [`EventSink`] that forwards loop events to the TUI over a channel. Sends are
 /// non-blocking (unbounded) so the loop never stalls on the UI.
 pub struct TuiSink {
     tx: UnboundedSender<UiEvent>,
+    notifier: Option<crate::tools::telegram::Notifier>,
 }
 
 impl TuiSink {
@@ -147,6 +158,30 @@ impl EventSink for TuiSink {
             used,
             threshold,
             window,
+        });
+    }
+    fn on_cost_warning(&mut self, spent_usd: f64, cap_usd: f64, percent: u32) {
+        self.send(UiEvent::CostWarning {
+            percent,
+            spent_usd,
+            cap_usd,
+        });
+        if let Some(notifier) = &self.notifier {
+            let notifier = notifier.clone();
+            tokio::spawn(async move {
+                notifier
+                    .send(crate::tools::telegram::NotifyEvent::CostWarning {
+                        percent,
+                        spent_usd,
+                        cap_usd,
+                    })
+                    .await;
+            });
+        }
+    }
+    fn on_refusal(&mut self, category: &str) {
+        self.send(UiEvent::Refusal {
+            category: category.to_string(),
         });
     }
     fn on_usage(&mut self, usage: &Usage) {
@@ -403,6 +438,7 @@ impl App {
                     summary_tokens,
                 } => l.on_compaction(*folded, *summary_tokens),
                 UiEvent::Trim { dropped } => l.on_trim(*dropped),
+                UiEvent::CostWarning { .. } | UiEvent::Refusal { .. } => {}
                 UiEvent::Usage(_) => {} // token totals are logged at the turn boundary
             }
         }
@@ -446,6 +482,18 @@ impl App {
             UiEvent::Trim { dropped } => self.act(
                 Role::Error,
                 format!("trimmed {dropped} oldest msg(s) to fit"),
+            ),
+            UiEvent::CostWarning {
+                percent,
+                spent_usd,
+                cap_usd,
+            } => self.act(
+                Role::Usage,
+                format!("cost {percent}% of cap — ${spent_usd:.2} of ${cap_usd:.2}"),
+            ),
+            UiEvent::Refusal { category } => self.act(
+                Role::Blocked,
+                format!("model refusal (category: {category})"),
             ),
             // The turn's running usage — drives the live footer cost (added on top of
             // `usage`, the total of completed turns).
@@ -1516,6 +1564,10 @@ pub struct TurnsSummary {
     pub usage: Usage,
     pub turns: usize,
     pub last_stop: Option<StopReason>,
+    /// Run-cumulative real spend when the provider reports it (Mythos).
+    pub cost_usd: Option<f64>,
+    /// Refusal category when the last stop was `Refused`.
+    pub refusal: Option<String>,
     /// Why the autonomy loop stopped (loop mode only; `None` in interactive runs).
     pub terminal: Option<LoopTerminal>,
     /// Completed loop iterations (loop mode only; excludes interactive follow-ups
@@ -1705,7 +1757,10 @@ pub async fn run<P: Provider>(
         schedule_store,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut sink = TuiSink { tx };
+    let mut sink = TuiSink {
+        tx,
+        notifier: Some(notifier.clone()),
+    };
     let mut app = App::new();
     app.markdown = markdown;
     app.show_thinking = show_thinking;
@@ -1791,9 +1846,23 @@ pub async fn run<P: Provider>(
                     app.turn_usage = Usage::default();
                     summary.turns += 1;
                     summary.last_stop = Some(o.stop);
+                    summary.cost_usd = o.cost_usd;
+                    summary.refusal = o.refusal.clone();
                     app.note_tokens(&o.usage);
                     if o.stop == StopReason::MaxSteps {
                         app.note(Role::Error, "turn hit the tool-step budget");
+                    }
+                    if o.stop == StopReason::CostCap {
+                        app.note(Role::Usage, "cost cap reached — stopping, no write-up");
+                    }
+                    if o.stop == StopReason::Refused {
+                        app.note(
+                            Role::Blocked,
+                            format!(
+                                "model refusal (category: {}) — stopping",
+                                o.refusal.as_deref().unwrap_or("unspecified")
+                            ),
+                        );
                     }
                     app.log_turn_end(Some(&o.usage));
                 }

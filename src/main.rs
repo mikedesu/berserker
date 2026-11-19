@@ -29,7 +29,7 @@ use berserker::agent::{
     Agent, AgentError, CompactSignals, EventSink, RunOutcome, StopReason, ToolProtocol,
 };
 use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
-use berserker::autonomy::{self, Budget, Terminal, Tracker};
+use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
 use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
@@ -42,7 +42,8 @@ use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::sandbox::{self, WriteSandbox};
 use berserker::schedule::{self, ScheduleArgs};
 use berserker::session::{
-    ParkedStatus, Recorder, Schedule, ScheduleStatus, SessionStatus, SqliteRecorder, Store,
+    ParkedStatus, Recorder, Schedule, ScheduleStatus, SessionStatus, SpendLedger, SqliteRecorder,
+    Store, current_utc_month,
 };
 use berserker::skills::{self, SkillMeta};
 use berserker::style::{self, Role};
@@ -101,6 +102,8 @@ async fn run() -> Result<()> {
         profile,
         model: cli.model.clone(),
         base_url: cli.base_url.clone(),
+        max_cost_usd: cli.max_cost,
+        effort: cli.effort.clone(),
         scope: cli.scope,
         bb_handle: cli.bb_handle,
         context_window: cli.context_window,
@@ -119,6 +122,14 @@ async fn run() -> Result<()> {
         no_project_context: cli.no_project_context,
     };
     let cfg = config::load(overrides)?;
+    if cfg.profile != Profile::Mythos {
+        if cli.max_cost.is_some() {
+            anyhow::bail!("--max-cost applies only to --mythos (HTTP profiles have no cost cap)");
+        }
+        if cli.effort.is_some() {
+            anyhow::bail!("--effort applies only to --mythos");
+        }
+    }
     let stream = !cli.no_stream;
 
     // Install the active theme (Phase 6a) before anything renders or the redactor is built:
@@ -351,6 +362,7 @@ async fn run() -> Result<()> {
             .await?;
         }
         Commands::Sessions => print_sessions(&open_store()?)?,
+        Commands::Spend { session, all } => run_spend(session.as_deref(), all)?,
         Commands::Sandbox => print_sandbox(&cfg)?,
         Commands::Parked => print_parked(&open_store()?)?,
         Commands::Findings { session } => {
@@ -408,6 +420,24 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+/// The cap actually enforced this run: the smaller of the per-run cap and the
+/// monthly remaining balance. `0`/`None` per-run means no per-run limit; a monthly
+/// budget at or below zero refuses the run.
+fn effective_cost_cap(per_run: f64, monthly: Option<f64>, month_spent: f64) -> Result<Option<f64>> {
+    let mut cap = if per_run > 0.0 { Some(per_run) } else { None };
+    if let Some(monthly) = monthly {
+        let remaining = monthly - month_spent;
+        if remaining <= 0.0 {
+            anyhow::bail!(
+                "monthly Mythos budget reached — ${month_spent:.2} of ${monthly:.2} \
+                 this month; raise [provider] monthly_cap_usd to continue"
+            );
+        }
+        cap = Some(cap.map_or(remaining, |run| run.min(remaining)));
+    }
+    Ok(cap)
+}
+
 /// Build the provider client, failing fast if a key is required but absent.
 fn build_provider(cfg: &Config) -> Result<AnyProvider> {
     if cfg.profile == Profile::Mythos {
@@ -419,8 +449,30 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
                  ~/.config/anthropic/configs/default.json"
             );
         }
+
+        // Spend ledger + effective cap. A monthly cap needs the ledger, so a DB
+        // failure is fatal there; otherwise the run continues unledgered.
+        let ledger = match open_store() {
+            Ok(store) => Some(SpendLedger::new(store)),
+            Err(e) if cfg.monthly_cap_usd.is_some() => {
+                return Err(e).context("opening the spend ledger for the monthly cap");
+            }
+            Err(e) => {
+                eprintln!("[spend] ledger unavailable ({e}); this run will not be recorded");
+                None
+            }
+        };
+        let month_spent = ledger
+            .as_ref()
+            .and_then(|l| l.month_total(cfg.profile.as_str()).ok())
+            .unwrap_or(0.0);
+        let effective_cap = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
+
         let mut bridge = BridgeConfig::new(cfg.model.clone());
         bridge.workspace_id = workspace_id;
+        bridge.max_budget_usd = effective_cap;
+        bridge.effort = cfg.effort.clone();
+        bridge.ledger = ledger;
         return Ok(AnyProvider::Mythos(MythosBridge::new(bridge)));
     }
     if cfg.api_key.is_none() && cfg.profile.requires_key() {
@@ -476,6 +528,7 @@ fn banner_wanted(cmd: &Option<Commands>) -> bool {
                 | Commands::Findings { .. }
                 | Commands::Prompt { .. }
                 | Commands::Schedule { .. }
+                | Commands::Spend { .. }
         )
     )
 }
@@ -607,9 +660,23 @@ async fn stream_turn(
                     }
                 }
                 Some(Ok(StreamEvent::Usage(u))) => usage = Some(u),
+                Some(Ok(StreamEvent::Cost { spent_usd, cap_usd, warning_percent })) => {
+                    if let Some(percent) = warning_percent {
+                        eprintln!(
+                            "[cost] {percent}% of cap — ${spent_usd:.2} of ${:.2}",
+                            cap_usd.unwrap_or(0.0)
+                        );
+                    }
+                }
+                Some(Ok(StreamEvent::Refusal { category })) => {
+                    eprintln!("[refusal] model refused (category: {category})");
+                }
                 Some(Ok(StreamEvent::Finish(reason))) => {
                     if reason == FinishReason::Length {
                         tracing::warn!("response truncated (finish=length)");
+                    }
+                    if reason == FinishReason::CostCap {
+                        eprintln!("[cost] cap reached — stopping this turn");
                     }
                 }
                 // No tools are advertised on this path; ignore any stray call.
@@ -741,6 +808,7 @@ async fn run_agent(
         log_path,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "run (agentic)");
+    let cost_cap_usd = provider.cost_cap_usd();
 
     // Session log (`--log`): a redacted plain-text transcript teed alongside the
     // live display. Opened fail-fast (an explicit --log that can't be created is a
@@ -778,6 +846,10 @@ async fn run_agent(
     // (the slash-command palette lists the same set).
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
+    let run_notifier = Notifier::new(telegram.clone(), "run");
+    if let Some((_, id, _)) = &persist {
+        provider.set_session_id(id);
+    }
     // Background Telegram poller (5g-iii/iv, opt-in), only under the interactive TUI — its
     // idle wait is where an operator message gets injected; a plain one-shot run has no
     // such seam.
@@ -861,7 +933,7 @@ async fn run_agent(
                 skills: discovered,
                 // Interactive run/resume has no autonomy lifecycle, so no code-driven
                 // pushes — but the `tg_*` tools (if telegram is live) still work.
-                notifier: Notifier::new(None, "run"),
+                notifier: run_notifier.clone(),
                 tg_inbound,
                 tg_startup_note,
                 history_path: input_history_path(),
@@ -875,6 +947,8 @@ async fn run_agent(
                 let status = match stop {
                     StopReason::Done => SessionStatus::Done,
                     StopReason::MaxSteps => SessionStatus::MaxSteps,
+                    StopReason::CostCap => SessionStatus::CostCap,
+                    StopReason::Refused => SessionStatus::Refused,
                 };
                 store
                     .set_status(id, status)
@@ -885,11 +959,31 @@ async fn run_agent(
         if summary.last_stop == Some(StopReason::MaxSteps) {
             eprintln!("[stopped] a turn reached the tool-step budget");
         }
+        if summary.last_stop == Some(StopReason::CostCap) {
+            let reason = cost_stop_line(summary.cost_usd, cost_cap_usd);
+            eprintln!("{reason}");
+            run_notifier
+                .send(NotifyEvent::Ended {
+                    reason,
+                    findings: 0,
+                })
+                .await;
+        }
+        if summary.last_stop == Some(StopReason::Refused) {
+            let reason = refusal_stop_line(summary.refusal.as_deref());
+            eprintln!("{reason}");
+            run_notifier
+                .send(NotifyEvent::Ended {
+                    reason,
+                    findings: 0,
+                })
+                .await;
+        }
         report_usage(cfg, Some(summary.usage));
         return Ok(());
     }
 
-    let mut sink = TtySink::new(display, channel);
+    let mut sink = TtySink::new(display, channel).with_notifier(run_notifier.clone());
     // Tee the loop through the log when one is open (so the plain CLI sink and the
     // transcript get the same events); otherwise drive the display sink directly.
     let outcome = match log.as_mut() {
@@ -912,6 +1006,8 @@ async fn run_agent(
         let status = match outcome.stop {
             StopReason::Done => SessionStatus::Done,
             StopReason::MaxSteps => SessionStatus::MaxSteps,
+            StopReason::CostCap => SessionStatus::CostCap,
+            StopReason::Refused => SessionStatus::Refused,
         };
         store
             .set_status(id, status)
@@ -926,6 +1022,26 @@ async fn run_agent(
             "[stopped] reached the tool-step budget after {} steps",
             outcome.steps
         );
+    }
+    if outcome.stop == StopReason::CostCap {
+        let reason = cost_stop_line(outcome.cost_usd, cost_cap_usd);
+        eprintln!("{reason}");
+        run_notifier
+            .send(NotifyEvent::Ended {
+                reason,
+                findings: 0,
+            })
+            .await;
+    }
+    if outcome.stop == StopReason::Refused {
+        let reason = refusal_stop_line(outcome.refusal.as_deref());
+        eprintln!("{reason}");
+        run_notifier
+            .send(NotifyEvent::Ended {
+                reason,
+                findings: 0,
+            })
+            .await;
     }
     if let Some((_, id, _)) = &persist {
         eprintln!("[session] {id} saved — resume with: berserker resume {id}");
@@ -1401,6 +1517,7 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
         markdown,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "loop (autonomy)");
+    let cost_cap_usd = provider.cost_cap_usd();
 
     // Persist a resumable session (always, unlike `run`): create the row + print the
     // id now, so even a crash on the first iteration leaves a resumable session.
@@ -1471,6 +1588,7 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "loop");
     let (mut tg_inbound, _tg_poller, tg_startup_note) = spawn_inbound_poller(cfg, &telegram).await;
+    provider.set_session_id(&id);
     let (agent, project_note) = build_agent(
         provider,
         cfg,
@@ -1568,7 +1686,7 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
         }
 
         // A fresh sink per iteration (its buffers/flags start clean each pass).
-        let mut sink = TtySink::new(display, channel.clone());
+        let mut sink = TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
         // Run one iteration, racing Ctrl-C so the operator can stop mid-run.
         let outcome = {
             let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
@@ -1600,6 +1718,15 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
         );
 
         tracker.complete_iteration();
+
+        if outcome.stop == StopReason::CostCap {
+            eprintln!("{}", cost_stop_line(outcome.cost_usd, cost_cap_usd));
+            break 'outer Terminal::Exhausted(BudgetHit::Cost);
+        }
+        if outcome.stop == StopReason::Refused {
+            let category = outcome.refusal.as_deref().unwrap_or("unspecified");
+            break 'outer Terminal::Blocked(format!("model refusal: {category}"));
+        }
 
         // Sleep between iterations (interruptible), unless the budget is now hit.
         if tracker.hit().is_none()
@@ -1722,7 +1849,29 @@ fn stop_label(stop: StopReason) -> &'static str {
     match stop {
         StopReason::Done => "answered",
         StopReason::MaxSteps => "hit step budget",
+        StopReason::CostCap => "cost cap reached",
+        StopReason::Refused => "model refusal",
     }
+}
+
+/// Operator line for a cost-cap stop: spent, total cap, and the resume hint.
+fn cost_stop_line(spent: Option<f64>, cap: Option<f64>) -> String {
+    match (spent, cap) {
+        (Some(spent), Some(cap)) => format!(
+            "[cost] cap reached — spent ${spent:.2} of ${cap:.2}; no write-up turn; session is resumable"
+        ),
+        (Some(spent), None) => format!(
+            "[cost] cap reached — spent ${spent:.2}; no write-up turn; session is resumable"
+        ),
+        _ => "[cost] cap reached; no write-up turn; session is resumable".to_string(),
+    }
+}
+
+fn refusal_stop_line(category: Option<&str>) -> String {
+    format!(
+        "[refusal] model refused (category: {}) — stopping; never rerouted",
+        category.unwrap_or("unspecified")
+    )
 }
 
 /// Sum two usage tallies (the loop reports a session-cumulative total).
@@ -1780,6 +1929,7 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
         markdown,
     } = opts;
     tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "hunt (autonomy)");
+    let cost_cap_usd = provider.cost_cap_usd();
 
     // Persist a resumable session (always, like `loop`): create the row + print the
     // id now, so even a crash on the first iteration leaves a resumable session.
@@ -1855,6 +2005,7 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "hunt");
     let (mut tg_inbound, _tg_poller, tg_startup_note) = spawn_inbound_poller(cfg, &telegram).await;
+    provider.set_session_id(&id);
     let (agent, project_note) = build_agent(
         provider,
         cfg,
@@ -1949,7 +2100,8 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
                 let m = Message::user(autonomy::SETTLEMENT_NUDGE.to_string());
                 recorder.on_message(&m);
                 messages.push(m);
-                let mut sink = TtySink::new(display, channel.clone());
+                let mut sink =
+                    TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
                 let settle = {
                     let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
                     tokio::pin!(fut);
@@ -1998,7 +2150,7 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
         }
 
         // One iteration toward the goal, racing Ctrl-C.
-        let mut sink = TtySink::new(display, channel.clone());
+        let mut sink = TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
         let outcome = {
             let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
             tokio::pin!(fut);
@@ -2016,6 +2168,15 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
             l.flush_turn();
         }
         tracker.complete_iteration();
+
+        if outcome.stop == StopReason::CostCap {
+            eprintln!("{}", cost_stop_line(outcome.cost_usd, cost_cap_usd));
+            break 'outer Terminal::Exhausted(BudgetHit::Cost);
+        }
+        if outcome.stop == StopReason::Refused {
+            let category = outcome.refusal.as_deref().unwrap_or("unspecified");
+            break 'outer Terminal::Blocked(format!("model refusal: {category}"));
+        }
 
         // Ask for the structured self-assessment on a dedicated, text-only call,
         // kept OUT of the persisted transcript (pushed then popped, recorded
@@ -2356,6 +2517,91 @@ fn print_sessions(store: &Store) -> Result<()> {
             s.updated,
             one_line(&s.task, 60),
         );
+    }
+    Ok(())
+}
+
+/// `berserker spend` — the offline spend ledger. Current UTC month by default;
+/// `--session` narrows to one session, `--all` shows every month.
+fn run_spend(session: Option<&str>, all: bool) -> Result<()> {
+    let store = open_store()?;
+    if let Some(id) = session {
+        let month = if all { None } else { Some(current_utc_month()) };
+        let rows = store
+            .spend_rows(Some(id), month.as_deref())
+            .context("reading the spend ledger")?;
+        if rows.is_empty() {
+            eprintln!("no spend rows for session {id}");
+            return Ok(());
+        }
+        for row in &rows {
+            println!(
+                "{}  {:<9} {:<26} in {:<8} out {:<8} ${:.4}",
+                row.created,
+                row.profile,
+                one_line(&row.model, 26),
+                row.prompt_tokens,
+                row.completion_tokens,
+                row.cost_usd
+            );
+        }
+        let total: f64 = rows.iter().map(|r| r.cost_usd).sum();
+        println!("\ntotal for session {id}: ${total:.4}");
+        return Ok(());
+    }
+
+    if all {
+        let rows = store
+            .spend_rows(None, None)
+            .context("reading the spend ledger")?;
+        if rows.is_empty() {
+            eprintln!("no spend recorded");
+            return Ok(());
+        }
+        let mut months: std::collections::BTreeMap<(String, String), (u64, f64)> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            let month = row.created.get(..7).unwrap_or("").to_string();
+            let entry = months
+                .entry((month, row.profile.clone()))
+                .or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += row.cost_usd;
+        }
+        println!(
+            "{:<9} {:<10} {:>8} {:>12}",
+            "month", "profile", "turns", "usd"
+        );
+        for ((month, profile), (turns, usd)) in months {
+            println!("{month:<9} {profile:<10} {turns:>8} {:>12.4}", usd);
+        }
+        return Ok(());
+    }
+
+    let month = current_utc_month();
+    println!("spend — {month} (UTC)");
+    let by_profile = store
+        .spend_month_by_profile(&month)
+        .context("reading the spend ledger")?;
+    if by_profile.is_empty() {
+        eprintln!("no spend recorded this month");
+    } else {
+        println!("{:<10} {:>8} {:>12}", "profile", "turns", "usd");
+        for (profile, usd, turns) in by_profile {
+            println!("{profile:<10} {turns:>8} {usd:>12.4}");
+        }
+    }
+    let by_session = store
+        .spend_month_by_session(&month)
+        .context("reading the spend ledger")?;
+    if !by_session.is_empty() {
+        println!("\nby session:");
+        for (session, usd) in by_session {
+            println!(
+                "  {:<36} ${usd:.4}",
+                session.as_deref().unwrap_or("(unpersisted)")
+            );
+        }
     }
     Ok(())
 }
@@ -3126,6 +3372,8 @@ struct TtySink {
     /// The redaction chokepoint: every displayed string routes through it before
     /// it is shown (a no-op when off). When redacting, it also forces buffering.
     channel: Arc<RedactionChannel>,
+    /// Optional operator notifier: cost-cap warnings also go to Telegram.
+    notifier: Option<Notifier>,
 }
 
 impl TtySink {
@@ -3144,7 +3392,14 @@ impl TtySink {
             answer: String::new(),
             reasoning: String::new(),
             channel,
+            notifier: None,
         }
+    }
+
+    /// Attach the run's operator notifier (cost warnings go to Telegram too).
+    fn with_notifier(mut self, notifier: Notifier) -> Self {
+        self.notifier = Some(notifier);
+        self
     }
     /// Render `s` for display through the redaction chokepoint (a no-op when off).
     fn red(&self, s: &str) -> String {
@@ -3300,6 +3555,34 @@ impl EventSink for TtySink {
         // Lossy last resort — surface it more prominently than a fold.
         let body = format!("[trimmed] dropped {dropped} oldest message(s) to fit the window");
         eprintln!("{}", style::line(Role::Error, &body, self.color));
+    }
+    fn on_cost_warning(&mut self, spent_usd: f64, cap_usd: f64, percent: u32) {
+        self.end_reasoning();
+        if self.quiet {
+            return;
+        }
+        let body = format!("[cost] {percent}% of cap — ${spent_usd:.2} of ${cap_usd:.2}");
+        eprintln!("{}", style::line(Role::Usage, &body, self.color));
+        if let Some(notifier) = &self.notifier {
+            let notifier = notifier.clone();
+            tokio::spawn(async move {
+                notifier
+                    .send(NotifyEvent::CostWarning {
+                        percent,
+                        spent_usd,
+                        cap_usd,
+                    })
+                    .await;
+            });
+        }
+    }
+    fn on_refusal(&mut self, category: &str) {
+        self.end_reasoning();
+        if self.quiet {
+            return;
+        }
+        let body = format!("[refusal] model refused (category: {category})");
+        eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
 }
 
@@ -3500,6 +3783,26 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn effective_cost_cap_takes_the_minimum_and_refuses_at_zero() {
+        assert_eq!(effective_cost_cap(50.0, None, 0.0).unwrap(), Some(50.0));
+        assert_eq!(effective_cost_cap(0.0, None, 0.0).unwrap(), None);
+        assert_eq!(
+            effective_cost_cap(50.0, Some(100.0), 60.0).unwrap(),
+            Some(40.0)
+        );
+        assert_eq!(
+            effective_cost_cap(10.0, Some(100.0), 60.0).unwrap(),
+            Some(10.0)
+        );
+        assert_eq!(
+            effective_cost_cap(0.0, Some(100.0), 60.0).unwrap(),
+            Some(40.0)
+        );
+        assert!(effective_cost_cap(0.0, Some(100.0), 100.0).is_err());
+        assert!(effective_cost_cap(50.0, Some(100.0), 120.0).is_err());
     }
 
     #[test]

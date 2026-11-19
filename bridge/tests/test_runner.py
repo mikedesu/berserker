@@ -60,6 +60,22 @@ class ToolNameTests(unittest.TestCase):
         self.assertFalse(bridge._our_tool("mcp__other__shell"))
 
 
+class BudgetTests(unittest.TestCase):
+    def test_positive_budget_is_a_float(self):
+        self.assertEqual(runner._sdk_budget(50), 50.0)
+        self.assertEqual(runner._sdk_budget(0.25), 0.25)
+
+    def test_zero_and_null_disable_the_cap(self):
+        self.assertIsNone(runner._sdk_budget(0))
+        self.assertIsNone(runner._sdk_budget(0.0))
+        self.assertIsNone(runner._sdk_budget(None))
+
+    def test_rejects_negative_and_non_numeric(self):
+        for bad in (-1, "5", True, []):
+            with self.assertRaises(runner.BridgeError):
+                runner._sdk_budget(bad)
+
+
 class HeaderTests(unittest.TestCase):
     def test_workspace_header_is_added_and_replaced(self):
         with mock.patch.dict(

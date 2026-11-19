@@ -32,6 +32,15 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
+    /// Per-run cost cap in USD (0 disables; Mythos default $50). Mythos only —
+    /// HTTP profiles have no enforceable cost signal.
+    #[arg(long = "max-cost", global = true, value_name = "USD")]
+    pub max_cost: Option<f64>,
+
+    /// Mythos reasoning effort: low | medium | high | xhigh | max (default high).
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub effort: Option<String>,
+
     /// Buffer the full reply and print it at once, instead of streaming tokens live.
     #[arg(long, global = true)]
     pub no_stream: bool,
@@ -325,6 +334,18 @@ pub enum Commands {
     Schedule {
         #[command(subcommand)]
         action: ScheduleCmd,
+    },
+    /// Show the spend ledger (offline; no model call).
+    ///
+    /// With no flags: the current UTC month by profile and session. `--session`
+    /// narrows to one session; `--all` includes every month.
+    Spend {
+        /// Only rows for this session id (see `berserker sessions`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Every month, not just the current one.
+        #[arg(long)]
+        all: bool,
     },
 }
 

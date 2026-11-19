@@ -40,6 +40,7 @@ class EncodeTests(unittest.TestCase):
             protocol.thinking_delta("y"),
             protocol.tool_call("c1", "shell", {"cmd": "id"}),
             protocol.tools_pending(1),
+            protocol.refusal("cyber"),
             protocol.turn_done(),
             protocol.error("boom", fatal=True),
         ]
@@ -60,6 +61,7 @@ class TurnDoneTests(unittest.TestCase):
         ):
             self.assertEqual(event["usage"][key], 0)
         self.assertIsNone(event["error"])
+        self.assertIsNone(event["error_kind"])
 
     def test_stop_reason_is_normalized(self):
         cases = {

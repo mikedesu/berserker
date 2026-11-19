@@ -64,9 +64,8 @@ class Bridge:
         effort = _string(request.get("effort")) or DEFAULT_EFFORT
         if effort not in protocol.EFFORT_LEVELS:
             raise BridgeError(f"unknown effort level: {effort!r}")
-        budget = request.get("max_budget_usd", DEFAULT_MAX_BUDGET_USD)
-        if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0:
-            raise BridgeError("max_budget_usd must be a positive number")
+        budget = request.get("max_budget_usd")
+        sdk_budget = _sdk_budget(budget)
 
         tools = request.get("tools") or []
         mcp_servers: dict[str, Any] = {}
@@ -123,7 +122,7 @@ class Bridge:
         tool_timeout = os.environ.get("MCP_TOOL_TIMEOUT") or "1800000"
         options = ClaudeAgentOptions(
             model=model,
-            max_budget_usd=float(budget),
+            max_budget_usd=sdk_budget,
             # Berserker's tools arrive as SDK custom tools (in-process MCP);
             # built-in Claude Code tools stay disabled.
             tools=[],
@@ -238,13 +237,27 @@ class Bridge:
         saw_thinking = False
         saw_result = False
         expected_calls = 0
+        raw_stop_reason = None
+        refusal_category = None
+        saw_refusal = False
         self._started = 0
 
         async for message in self._client.receive_response():
             if isinstance(message, StreamEvent):
                 # The raw Anthropic stream event deliberately is not logged or
-                # forwarded: only the delta text crosses the bridge.
+                # forwarded: only the delta text and the refusal signal cross
+                # the bridge.
                 event = message.event or {}
+                if event.get("type") == "message_delta":
+                    delta = event.get("delta") or {}
+                    if isinstance(delta.get("stop_reason"), str):
+                        raw_stop_reason = delta["stop_reason"]
+                    details = delta.get("stop_details")
+                    if isinstance(details, dict):
+                        category = details.get("category")
+                        if isinstance(category, str) and category:
+                            refusal_category = category
+                    continue
                 if event.get("type") != "content_block_delta":
                     continue
                 delta = event.get("delta") or {}
@@ -285,7 +298,21 @@ class Bridge:
                 if message.is_error:
                     error_text = message.result or "; ".join(message.errors or [])
                     error_text = error_text or f"request failed: {message.subtype}"
-                stop_reason = message.stop_reason or message.terminal_reason
+                error_kind = (
+                    "cost_cap"
+                    if "max_budget" in (message.subtype or "")
+                    else None
+                )
+                stop_reason = (
+                    message.stop_reason or raw_stop_reason or message.terminal_reason
+                )
+                if not saw_refusal and (
+                    stop_reason == "refusal" or refusal_category is not None
+                ):
+                    await self._emit(
+                        protocol.refusal(refusal_category or "unspecified")
+                    )
+                    saw_refusal = True
                 await self._emit(
                     protocol.turn_done(
                         usage=protocol.usage_from_sdk(message.usage),
@@ -293,6 +320,7 @@ class Bridge:
                         stop_reason=stop_reason,
                         session_id=message.session_id,
                         error=error_text,
+                        error_kind=error_kind,
                     )
                 )
         if not saw_result:
@@ -408,6 +436,20 @@ def main() -> int:
 
 def _string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _sdk_budget(value: Any) -> float | None:
+    """`init.max_budget_usd`: positive USD, `0`/null = no cap, anything else bad."""
+
+    if value is None or value == 0:
+        return None
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 0
+    ):
+        return float(value)
+    raise BridgeError("max_budget_usd must be a positive number, 0, or null")
 
 
 def _tool_specs(tools: Any) -> list[tuple[str, str, dict[str, Any]]]:

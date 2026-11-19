@@ -14,8 +14,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
+use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -26,12 +27,14 @@ use super::{
     EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
     Usage,
 };
+use crate::session::SpendLedger;
 
-/// Default per-run cap. Slice 7e-iii adds the flag, ledger, and warnings; the
-/// sidecar enforces this one through the SDK's own `max_budget_usd`.
+/// Default per-run cap for Mythos. `0` (or an unset config) disables it.
 pub const DEFAULT_MAX_BUDGET_USD: f64 = 50.0;
 /// Operator decision (2026-11-18): Mythos effort defaults to `high`.
 pub const DEFAULT_EFFORT: &str = "high";
+/// Selectable Mythos effort levels (the SDK's `EffortLevel`).
+pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub const DEFAULT_MODEL: &str = "claude-mythos-5-2";
 
 /// Which credential the sidecar may use. 7e-i ships only the proven stored-Claude-
@@ -52,14 +55,20 @@ impl CredentialSource {
 }
 
 /// Everything the Rust side needs to start a bridge.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeConfig {
     pub model: String,
+    /// Provider profile name written to the spend ledger.
+    pub profile: String,
     /// Resolved workspace selector; `None` fails before any process is spawned.
     pub workspace_id: Option<String>,
-    pub max_budget_usd: f64,
+    /// Total per-run cap in USD. `None` = no cap; each SDK session gets the
+    /// remaining allowance after restarts.
+    pub max_budget_usd: Option<f64>,
     pub effort: String,
     pub credential_source: CredentialSource,
+    /// Best-effort spend ledger; `None` in tests and when the DB is unavailable.
+    pub ledger: Option<SpendLedger>,
     /// `None` uses the `uv run --project <bridge>` recipe. Tests inject a fake
     /// sidecar here; `Some(argv)` is run verbatim.
     pub command: Option<Vec<String>>,
@@ -67,14 +76,31 @@ pub struct BridgeConfig {
     pub bridge_dir: Option<PathBuf>,
 }
 
+impl std::fmt::Debug for BridgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render the workspace selector or the ledger in debug output.
+        f.debug_struct("BridgeConfig")
+            .field("model", &self.model)
+            .field("profile", &self.profile)
+            .field("max_budget_usd", &self.max_budget_usd)
+            .field("effort", &self.effort)
+            .field("credential_source", &self.credential_source)
+            .field("command", &self.command)
+            .field("bridge_dir", &self.bridge_dir)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BridgeConfig {
     pub fn new(model: impl Into<String>) -> Self {
         BridgeConfig {
             model: model.into(),
+            profile: "mythos".into(),
             workspace_id: None,
-            max_budget_usd: DEFAULT_MAX_BUDGET_USD,
+            max_budget_usd: Some(DEFAULT_MAX_BUDGET_USD),
             effort: DEFAULT_EFFORT.into(),
             credential_source: CredentialSource::Stored,
+            ledger: None,
             command: None,
             bridge_dir: None,
         }
@@ -85,6 +111,8 @@ impl BridgeConfig {
 pub struct MythosBridge {
     cfg: BridgeConfig,
     inner: Arc<Mutex<Inner>>,
+    /// Set by the orchestration once a persisted session exists.
+    session_id: Arc<StdMutex<Option<String>>>,
 }
 
 impl MythosBridge {
@@ -92,7 +120,18 @@ impl MythosBridge {
         MythosBridge {
             cfg,
             inner: Arc::new(Mutex::new(Inner::default())),
+            session_id: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    /// Attach this run to a persisted session for the spend ledger.
+    pub fn set_session_id(&self, id: &str) {
+        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+    }
+
+    /// The total per-run cap in force, if any (for the operator stop line).
+    pub fn cap_usd(&self) -> Option<f64> {
+        self.cfg.max_budget_usd
     }
 }
 
@@ -110,6 +149,14 @@ struct Inner {
     /// The SDK turn is blocked waiting for these tool results.
     paused: bool,
     pending_calls: Vec<String>,
+    /// Run-cumulative spend, preserved across sidecar restarts.
+    spent_usd: f64,
+    /// Spend accumulated by SDK sessions before the current one.
+    session_base_usd: f64,
+    /// The current SDK session's last reported cumulative cost.
+    last_sdk_cost_usd: f64,
+    warned_50: bool,
+    warned_80: bool,
 }
 
 struct Process {
@@ -125,6 +172,10 @@ impl Inner {
             let _ = process.child.kill().await;
             let _ = process.child.wait().await;
         }
+        // A new SDK session restarts its own cost counter; carry the run total
+        // forward so the cap and the ledger stay correct across restarts.
+        self.session_base_usd = self.spent_usd;
+        self.last_sdk_cost_usd = 0.0;
         self.system_prompt = None;
         self.installed_tools = None;
         self.sent.clear();
@@ -139,6 +190,13 @@ impl Inner {
         system_prompt: Option<&str>,
         tools: &[ToolSpec],
     ) -> Result<(), ProviderError> {
+        // Each SDK client gets only the remaining run allowance.
+        let remaining = cfg
+            .max_budget_usd
+            .map(|cap| (cap - self.spent_usd).max(0.0));
+        if remaining == Some(0.0) {
+            return Err(bridge_error("Mythos cost cap exhausted"));
+        }
         let mut child = spawn_sidecar(cfg)?;
         let stdin = child
             .stdin
@@ -167,7 +225,7 @@ impl Inner {
             "system_prompt": system_prompt,
             "tools": tool_specs,
             "workspace_id": cfg.workspace_id,
-            "max_budget_usd": cfg.max_budget_usd,
+            "max_budget_usd": remaining,
             "effort": cfg.effort,
             "credential_source": cfg.credential_source.as_str(),
         });
@@ -297,6 +355,10 @@ enum BridgeEvent {
         #[serde(default)]
         count: u32,
     },
+    Refusal {
+        #[serde(default = "unspecified_refusal")]
+        category: String,
+    },
     TurnDone {
         #[serde(default)]
         usage: Option<Usage>,
@@ -308,12 +370,18 @@ enum BridgeEvent {
         session_id: Option<String>,
         #[serde(default)]
         error: Option<String>,
+        #[serde(default)]
+        error_kind: Option<String>,
     },
     Error {
         message: String,
         #[serde(default)]
         fatal: bool,
     },
+}
+
+fn unspecified_refusal() -> String {
+    "unspecified".into()
 }
 
 impl Provider for MythosBridge {
@@ -331,9 +399,31 @@ impl Provider for MythosBridge {
             ));
         }
 
+        let cap = self.cfg.max_budget_usd;
+        {
+            let spent = self.inner.lock().await.spent_usd;
+            if let Some(cap) = cap
+                && spent >= cap
+            {
+                let events: Vec<Result<StreamEvent, ProviderError>> = vec![
+                    Ok(StreamEvent::Cost {
+                        spent_usd: spent,
+                        cap_usd: Some(cap),
+                        warning_percent: None,
+                    }),
+                    Ok(StreamEvent::Finish(FinishReason::CostCap)),
+                ];
+                return Ok(Box::pin(stream::iter(events)));
+            }
+        }
+
         let mut inner = self.inner.lock().await;
         inner.prepare(&self.cfg, messages, tools).await?;
         let inner = self.inner.clone();
+        let ledger = self.cfg.ledger.clone();
+        let profile = self.cfg.profile.clone();
+        let model = self.cfg.model.clone();
+        let session_id = self.session_id.clone();
 
         let stream = async_stream::try_stream! {
             let mut assistant_text = String::new();
@@ -381,16 +471,20 @@ impl Provider for MythosBridge {
                         yield StreamEvent::Finish(FinishReason::ToolCalls);
                         return;
                     }
+                    Ok(BridgeEvent::Refusal { category }) => {
+                        yield StreamEvent::Refusal { category };
+                    }
                     Ok(BridgeEvent::TurnDone {
                         usage,
                         cost_usd,
                         stop_reason,
-                        session_id,
+                        session_id: sdk_session,
                         error,
+                        error_kind,
                     }) => {
                         tracing::debug!(
                             cost_usd = ?cost_usd,
-                            session_id = ?session_id,
+                            session_id = ?sdk_session,
                             stop_reason = ?stop_reason,
                             "mythos turn complete"
                         );
@@ -398,6 +492,69 @@ impl Provider for MythosBridge {
                         guard.turn_active = false;
                         guard.paused = false;
                         guard.pending_calls.clear();
+
+                        // Cumulative SDK cost -> run-cumulative spend, 50/80
+                        // warnings, and one ledger row for this turn's delta.
+                        let mut warning = None;
+                        if let Some(cost) = cost_usd {
+                            // A conversation reset zeroes the SDK's running total;
+                            // bank the previous session instead of losing spend.
+                            if cost < guard.last_sdk_cost_usd {
+                                guard.session_base_usd += guard.last_sdk_cost_usd;
+                                guard.last_sdk_cost_usd = 0.0;
+                            }
+                            let delta = (cost - guard.last_sdk_cost_usd).max(0.0);
+                            guard.last_sdk_cost_usd = cost;
+                            guard.spent_usd = guard.session_base_usd + cost;
+                            if let Some(cap) = cap {
+                                let pct = if cap > 0.0 {
+                                    (guard.spent_usd / cap * 100.0) as u32
+                                } else {
+                                    0
+                                };
+                                if pct >= 80 && !guard.warned_80 {
+                                    guard.warned_80 = true;
+                                    guard.warned_50 = true;
+                                    warning = Some(80);
+                                } else if pct >= 50 && !guard.warned_50 {
+                                    guard.warned_50 = true;
+                                    warning = Some(50);
+                                }
+                            }
+                            if delta > 0.0
+                                && let Some(ledger) = &ledger
+                            {
+                                let sid = session_id
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if let Err(e) = ledger.record(
+                                    &profile,
+                                    &model,
+                                    sid.as_deref(),
+                                    &usage.unwrap_or_default(),
+                                    delta,
+                                ) {
+                                    tracing::warn!(error = %e, "failed to record Mythos spend");
+                                }
+                            }
+                        }
+                        let spent = guard.spent_usd;
+
+                        if error_kind.as_deref() == Some("cost_cap") {
+                            // The operator decision: stop at once, no write-up.
+                            // The agent turns this into StopReason::CostCap.
+                            yield StreamEvent::Cost {
+                                spent_usd: spent,
+                                cap_usd: cap,
+                                warning_percent: warning,
+                            };
+                            if let Some(usage) = usage {
+                                yield StreamEvent::Usage(usage);
+                            }
+                            yield StreamEvent::Finish(FinishReason::CostCap);
+                            return;
+                        }
                         if let Some(error) = error {
                             // An SDK error result leaves the turn state uncertain:
                             // restart cleanly on the next call.
@@ -406,6 +563,13 @@ impl Provider for MythosBridge {
                         }
                         if !assistant_text.is_empty() {
                             guard.sent.push(Message::assistant(assistant_text.clone()));
+                        }
+                        if cost_usd.is_some() {
+                            yield StreamEvent::Cost {
+                                spent_usd: spent,
+                                cap_usd: cap,
+                                warning_percent: warning,
+                            };
                         }
                         if let Some(usage) = usage {
                             yield StreamEvent::Usage(usage);
@@ -918,6 +1082,131 @@ mod tests {
             &[Message::user("hi")],
             &[Message::user("bye")],
         ));
+    }
+
+    fn cost_events(events: &[StreamEvent]) -> Vec<(f64, Option<u32>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Cost {
+                    spent_usd,
+                    warning_percent,
+                    ..
+                } => Some((*spent_usd, *warning_percent)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cost_cap_finishes_cleanly_without_an_error() {
+        let mut cfg = fake_sidecar();
+        cfg.max_budget_usd = Some(0.05);
+        let provider = MythosBridge::new(cfg);
+        let events = collect(&provider, &[Message::user("cost-cap")]).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Finish(FinishReason::CostCap)))
+        );
+        assert_eq!(
+            cost_events(&events).first().map(|(_, p)| *p),
+            Some(Some(80))
+        );
+        assert!(contents(&events) == "spent");
+    }
+
+    #[tokio::test]
+    async fn exhaustion_before_a_request_is_a_synthetic_cost_stop() {
+        let mut cfg = fake_sidecar();
+        cfg.max_budget_usd = Some(0.01);
+        cfg.ledger = None;
+        let provider = MythosBridge::new(cfg);
+        // First call spends more than the cap.
+        let _ = collect(&provider, &[Message::user("spend")]).await;
+        // The second call must not reach the sidecar at all.
+        let events = collect(
+            &provider,
+            &[
+                Message::user("spend"),
+                Message::assistant("spend1"),
+                Message::user("again"),
+            ],
+        )
+        .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Finish(FinishReason::CostCap)))
+        );
+        assert!(
+            cost_events(&events)
+                .first()
+                .is_some_and(|(spent, _)| *spent >= 5.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_is_surfaced_and_finishes_with_content_filter() {
+        let provider = MythosBridge::new(fake_sidecar());
+        let events = collect(&provider, &[Message::user("refuse")]).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Refusal { category } if category == "cyber"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Finish(FinishReason::ContentFilter)))
+        );
+    }
+
+    #[tokio::test]
+    async fn cost_warnings_cross_once_at_fifty_and_eighty() {
+        let mut cfg = fake_sidecar();
+        cfg.max_budget_usd = Some(10.0);
+        let provider = MythosBridge::new(cfg);
+        let first = collect(&provider, &[Message::user("spend")]).await;
+        assert_eq!(cost_events(&first), vec![(5.0, Some(50))]);
+        let second = collect(
+            &provider,
+            &[
+                Message::user("spend"),
+                Message::assistant("spend1"),
+                Message::user("spend"),
+            ],
+        )
+        .await;
+        assert_eq!(cost_events(&second), vec![(6.0, None)]);
+        let third = collect(
+            &provider,
+            &[
+                Message::user("spend"),
+                Message::assistant("spend1"),
+                Message::user("spend"),
+                Message::assistant("spend2"),
+                Message::user("spend"),
+            ],
+        )
+        .await;
+        assert_eq!(cost_events(&third), vec![(9.0, Some(80))]);
+    }
+
+    #[tokio::test]
+    async fn ledger_records_the_turn_delta_with_the_session_id() {
+        let store = crate::session::Store::open_memory().unwrap();
+        let mut cfg = fake_sidecar();
+        cfg.max_budget_usd = Some(10.0);
+        cfg.ledger = Some(crate::session::SpendLedger::new(store.clone()));
+        let provider = MythosBridge::new(cfg);
+        provider.set_session_id("s1");
+        let _ = collect(&provider, &[Message::user("spend")]).await;
+        let rows = store.spend_rows(Some("s1"), None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].profile, "mythos");
+        assert!((rows[0].cost_usd - 5.0).abs() < 1e-9);
+        assert_eq!(rows[0].session_id.as_deref(), Some("s1"));
     }
 
     #[tokio::test]

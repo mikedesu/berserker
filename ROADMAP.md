@@ -1774,11 +1774,15 @@ green; the operator's live text smoke passed.** The Python sidecar lives in `bri
 `Profile::Mythos` + the `--mythos`/`--deepseek` clap group, with `[provider] workspace_id` /
 `$ANTHROPIC_WORKSPACE_ID` / the Claude CLI config file as the selector.
 
-**★ STATUS 2026-11-19: Slice 7e-ii is BUILT (uncommitted), offline tests green.** Berserker's tools
-now round-trip through the bridge: the sidecar registers them as SDK custom tools, mints the call id,
-pauses the SDK turn (`tools_pending`), and resumes on berserker's `tool_result`. Execution stays in
-Rust behind the unchanged permission chokepoint. `run` is allowed under `--mythos`; autonomy, resume,
-and the TUI remain gated to 7e-iv. The live tool round trip is still the operator's smoke.
+**★ STATUS 2026-11-19: Slice 7e-ii is COMMITTED (`6f5df52`); the operator's live tool smoke passed.**
+Berserker's tools round-trip through the bridge, execution stays in Rust behind the unchanged
+permission chokepoint, and `run` is allowed under `--mythos`.
+
+**★ STATUS 2026-11-19: Slice 7e-iii is BUILT (uncommitted), offline tests green.** Mythos now has a
+real per-run cap (`--max-cost` / `[provider] max_cost_usd`, default $50), monthly budget with a
+SQLite spend ledger and offline `berserker spend`, 50/80 warnings (display + Telegram), clean
+`CostCap` stops with no settlement turn, surfaced refusals with no reroute, and `--effort`.
+The live cap/refusal smokes are still the operator's.
 
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
@@ -2152,16 +2156,45 @@ first; only the calls used in `repl.py` are verified.
 
   **Slice 7e-iii — spend, refusals, effort (the operator decisions from Slice 7d).** Runnable:
   `berserker --mythos --max-cost 0.05 run "…"` stops at the cap with a clear line.
-  - [ ] Per-run cap: default **$50** for Mythos, `--max-cost` / config. Use the SDK's own budget
-        option (`max_budget_usd`, already used in `repl.py`) plus berserker's check between turns.
-        On the cap: **stop at once, no write-up turn**; session resumable; Telegram notice when the
-        relay is up. Warnings at 50% and 80%, each with a Telegram notice.
-  - [ ] Spend ledger + `berserker spend` + `monthly_cap_usd`, as specified in Slice 7d-iv-b. The
-        SDK reports the real cost per turn (`total_cost_usd`), so no rate card is needed here.
-  - [ ] Refusals are surfaced, never rerouted: a distinct line with the category; headless runs
-        stop as `Terminal::Blocked("model refusal: <category>")` with a Telegram notice.
-  - [ ] Effort: `--effort` / `[provider] effort`, `low` | `medium` | `high` | `xhigh` | `max`,
-        default `high` (verify how the SDK takes it).
+  *(Detailed 2026-11-19 before code. Under the bridge, cost is the SDK's real `total_cost_usd`
+  (cumulative per SDK session); each completed turn contributes its delta, so no rate card is used
+  and a tool-using SDK turn aggregates its model calls with an exact sum.)*
+  - [x] **Per-run cap.** `--max-cost <USD>` / env `BERSERKER_MAX_COST_USD` / `[provider]
+        max_cost_usd`; Mythos default **$50**; `0` disables. `--max-cost` with a non-Mythos profile
+        is an error (no rate card → unenforceable). Pass `max_budget_usd` to the SDK and stop on its
+        `error_max_budget_usd` result: sidecar maps it to `Finish(CostCap)`, not a generic error.
+        New `FinishReason::CostCap` → `StopReason::CostCap`; the agent returns **before** recording
+        the turn or running any tool call. `run`/`hunt`/`loop` stop with **no settlement/write-up**;
+        hunt/loop use a new `BudgetHit::Cost`; session stays resumable; a stop line prints spent /
+        cap; the existing Telegram `Ended` notice carries "cost cap reached".
+  - [x] **Warnings** at 50% and 80% of the effective cap, once each. The bridge computes them from
+        the run-cumulative cost (SDK `total_cost_usd` deltas, preserved across restarts) and emits
+        `StreamEvent::Cost`; activity-line sinks (`TtySink`, `TuiSink`) print it and send a Telegram
+        notice through the notifier they already carry; `chat`/`repl` print it only.
+  - [x] **Spend ledger.** `spend` table in the session DB: `created` (UTC), `session_id` (nullable),
+        `profile`, `model`, token counters, `cost_usd`. The bridge writes one row per completed SDK
+        turn (cumulative-cost delta), best-effort: a ledger failure warns, never kills a run. The
+        orchestration sets the session id on the provider when a session exists; chat/repl rows are
+        null. `berserker spend` (offline) prints the current UTC month by profile and session;
+        `--session <id>` and `--all` widen it.
+  - [x] **Monthly budget.** `[provider] monthly_cap_usd` (no baked default), calendar month UTC;
+        the reset day is deferred (note it). `build_provider` sums Mythos ledger rows for the month,
+        refuses to start at/over the cap, and lowers the effective cap to the remaining balance.
+        The same `CostCap` stop applies when the month runs out.
+  - [x] **Refusals.** Capture `stop_details.category` from the raw `message_delta` (the SDK
+        `ResultMessage` does not expose it) and `stop_reason == "refusal"`. Sidecar emits
+        `refusal {category}`; the bridge maps it to `StreamEvent::Refusal` and still finishes with
+        `ContentFilter`. The agent returns `StopReason::Refused` **before** running tools or
+        recording a partial turn. `run` prints a distinct line; `hunt`/`loop` end as
+        `Terminal::Blocked("model refusal: <category>")`; Telegram `Ended` carries it. Never reroute.
+  - [x] **Effort.** `--effort` / env / `[provider] effort`, `low` | `medium` | `high` | `xhigh` |
+        `max`, default **high**. Validated before the sidecar starts; `--effort` with a non-Mythos
+        profile is an error. The sidecar already passes it to `ClaudeAgentOptions.effort`.
+  - [x] **Tests:** cap selection (min of per-run and monthly remaining, 0 = off), store ledger sums
+        by month/profile/session, startup refusal at the monthly cap, protocol encode/decode for the
+        new events, cost-stop path skips tools and settlement, refusal skips tools, effort
+        validation. Fake sidecar only; live smoke remains operator-run.
+        *(Built 2026-11-19: 455 lib + 16 bin green, 20 Python tests green, clippy clean. Calendar-month ledger only; the configurable reset day is deferred. Live cap/refusal smokes remain operator-run.)*
 
   **Slice 7e-iv — sessions, TUI, autonomy.** Runnable: the TUI, `resume`, `hunt`, and `loop` work
   with `--mythos`.

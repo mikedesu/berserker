@@ -276,6 +276,14 @@ impl EventSink for TeeSink<'_> {
         self.display.on_trim(dropped);
         self.log.on_trim(dropped);
     }
+    fn on_cost_warning(&mut self, spent_usd: f64, cap_usd: f64, percent: u32) {
+        // The display sink owns the line + Telegram notice; the transcript log
+        // intentionally stays a model-conversation record.
+        self.display.on_cost_warning(spent_usd, cap_usd, percent);
+    }
+    fn on_refusal(&mut self, category: &str) {
+        self.display.on_refusal(category);
+    }
 }
 
 // --- small display helpers (mirror main.rs's; kept local so the module stands
