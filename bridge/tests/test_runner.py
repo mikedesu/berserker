@@ -1,5 +1,8 @@
+import asyncio
 import os
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from berserker_bridge import runner
@@ -97,6 +100,59 @@ class HeaderTests(unittest.TestCase):
             headers = runner._custom_headers("wrkspc_new")
         self.assertIn("x-other: keep", headers)
         self.assertIn("anthropic-workspace-id: wrkspc_new", headers)
+
+
+class TextChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_configures_literal_text_without_tools(self):
+        client = SimpleNamespace(connect=mock.AsyncMock(), disconnect=mock.AsyncMock())
+        options = mock.Mock()
+        sdk = SimpleNamespace(
+            ClaudeAgentOptions=options,
+            ClaudeSDKClient=mock.Mock(return_value=client),
+            get_session_info=mock.Mock(return_value=object()),
+        )
+        request = {
+            "text_chat": True,
+            "resume": "42f89cee-0c10-478e-8968-e3f3900642e3",
+            "workspace_id": "fixture-workspace",
+        }
+        bridge = runner.Bridge(mock.AsyncMock())
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}), mock.patch.dict(os.environ, {}):
+            self.assertTrue(await bridge.initialize(request))
+        settings = options.call_args.kwargs
+        self.assertEqual(settings["resume"], request["resume"])
+        self.assertTrue(settings["verbatim_prompts"])
+        for key in ("tools", "allowed_tools", "setting_sources"):
+            self.assertEqual(settings[key], [])
+        self.assertEqual(settings["mcp_servers"], {})
+        self.assertTrue(settings["strict_mcp_config"])
+        client.connect.assert_awaited_once()
+        await bridge.close()
+
+    async def test_resume_rejects_tool_sessions(self):
+        sdk = SimpleNamespace(ClaudeAgentOptions=mock.Mock(), ClaudeSDKClient=mock.Mock())
+        bridge = runner.Bridge(mock.AsyncMock())
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            for request in (
+                {"text_chat": True, "tools": [spec("tool")]},
+                {"resume": "fixture-session"},
+            ):
+                with self.assertRaises(runner.BridgeError):
+                    await bridge.initialize(request)
+        sdk.ClaudeSDKClient.assert_not_called()
+
+    async def test_interrupt_waits_for_the_prompt_to_reach_the_sdk(self):
+        client = SimpleNamespace(interrupt=mock.AsyncMock())
+        bridge = runner.Bridge(mock.AsyncMock())
+        bridge._client = client
+        bridge.text_chat = True
+        bridge.query_sent.clear()
+        interrupt = asyncio.create_task(bridge.interrupt())
+        await asyncio.sleep(0)
+        client.interrupt.assert_not_awaited()
+        bridge.query_sent.set()
+        await interrupt
+        client.interrupt.assert_awaited_once()
 
 
 if __name__ == "__main__":

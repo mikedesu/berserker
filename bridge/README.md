@@ -42,6 +42,15 @@ entry becomes an SDK custom tool; its model-facing name is
 SDK budget. The Rust side sends only the run's **remaining** allowance after a
 sidecar restart, so the per-run cap survives a history-rewrite restart.
 
+Saved text chats send `text_chat: true` with an empty `tools` list. They can
+include a `resume` session ID from the last completed reply. The sidecar replies
+with `ready` and a `resumed` boolean before accepting the prompt. When the SDK
+session file is missing, berserker replays the saved text transcript. Resuming
+restores the SDK's prior spend, which berserker subtracts when recording new charges.
+
+On cancellation, berserker sends `interrupt`, collects any reported charge,
+and closes the SDK client. The transcript retains completed exchanges.
+
 `tool_result` answers one `tool_call` frame by the sidecar-minted `call_id`. It
 is delivered immediately (not queued behind the blocked turn) and resolves the
 handler's future, which resumes the SDK turn.
@@ -49,6 +58,7 @@ handler's future, which resumes the SDK turn.
 ## Events (sidecar -> berserker)
 
 ```json
+{"type":"ready","resumed":false}
 {"type":"text_delta","text":"..."}
 {"type":"thinking_delta","text":"..."}
 {"type":"tool_call","call_id":"mythos-...","name":"shell","arguments":{}}

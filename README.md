@@ -51,6 +51,13 @@ In an interactive TUI session, type `/` for the command palette (`/help`, `/skil
 `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a double
 Ctrl-C or `/quit`.
 
+`berserker --mythos` opens a saved text chat. Find its ID with `berserker sessions`
+and reopen it with `berserker --mythos resume <id>`. Use `--no-tui` for the plain
+terminal interface. During a reply, Ctrl-C cancels immediately. In the TUI,
+press Esc twice within two seconds to cancel. `/clear` starts a fresh chat and
+keeps the previous one in `sessions`.
+The Claude Agent SDK manages chat context. [Bridge setup](bridge/README.md)
+
 ## Commands
 
 | Command | What it does |

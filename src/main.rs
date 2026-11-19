@@ -33,6 +33,7 @@ use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
 use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
+use berserker::mythos_chat::MythosChat;
 use berserker::pricing;
 use berserker::provider::{
     AnyProvider, BridgeConfig, FinishReason, Message, MythosBridge, OpenAiCompatible, Profile,
@@ -166,11 +167,8 @@ async fn run() -> Result<()> {
     // banner in its conversation pane (`tui::run` → `push_banner`); a stderr copy here
     // would be restored "behind" the TUI on exit (double banner). So this stderr copy is
     // only for the plain paths (chat/repl, `--no-tui`, piped stdout).
-    if banner_wanted(&cli.command)
-        && !cli.quiet
-        && std::io::stderr().is_terminal()
-        && !tui_will_render(&cli.command, cli.no_tui)
-    {
+    let use_tui = tui_will_render(&cli.command, cli.no_tui);
+    if banner_wanted(&cli.command) && !cli.quiet && std::io::stderr().is_terminal() && !use_tui {
         for l in berserker::style::active().banner.lines() {
             eprintln!("{}", style::paint(Role::Dim, l, stderr_color()));
         }
@@ -179,13 +177,26 @@ async fn run() -> Result<()> {
     // Bare `berserker` (no subcommand) ⇒ an interactive session: the full-screen TUI on a
     // terminal, or the plain REPL when piped / `--no-tui`. (clap errored before; running
     // the tool with no args should just start a chat.)
-    // Slice 7e-i: Mythos reaches only chat/repl; its tool round trip lands in 7e-ii.
-    mythos_capability_gate(&cfg, &cli.command, cli.no_tui)?;
+    mythos_capability_gate(&cfg, &cli.command)?;
+    let chat_tui = use_tui.then_some(!cli.no_markdown);
     let command = match cli.command {
         Some(c) => c,
+        None if cfg.profile == Profile::Mythos => {
+            let chat = MythosChat::create(mythos_bridge_config(&cfg)?, open_store()?)?;
+            return run_saved_mythos_chat(
+                chat,
+                &cfg,
+                None,
+                display,
+                channel,
+                chat_tui,
+                cli.log.as_deref(),
+            )
+            .await;
+        }
         None => {
             let provider = build_provider(&cfg)?;
-            if !cli.no_tui && std::io::stdout().is_terminal() {
+            if use_tui {
                 run_agent(
                     provider,
                     &cfg,
@@ -326,6 +337,28 @@ async fn run() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("no session with id '{id}' (see: berserker sessions)")
                 })?;
+            let saved_chat = store.is_mythos_chat(&id).context("checking session type")?;
+            if cfg.profile == Profile::Mythos || saved_chat {
+                anyhow::ensure!(
+                    saved_chat,
+                    "Mythos resume is available for chats started with `berserker --mythos`"
+                );
+                anyhow::ensure!(
+                    cfg.profile == Profile::Mythos,
+                    "open this chat with `berserker --mythos resume {id}`"
+                );
+                let chat = MythosChat::resume(mythos_bridge_config(&cfg)?, store, id, &meta.model)?;
+                return run_saved_mythos_chat(
+                    chat,
+                    &cfg,
+                    instruction,
+                    display,
+                    channel,
+                    chat_tui,
+                    cli.log.as_deref(),
+                )
+                .await;
+            }
             let mut messages = store.load_messages(&id).context("loading transcript")?;
             let persisted = messages.len();
             eprintln!(
@@ -441,39 +474,9 @@ fn effective_cost_cap(per_run: f64, monthly: Option<f64>, month_spent: f64) -> R
 /// Build the provider client, failing fast if a key is required but absent.
 fn build_provider(cfg: &Config) -> Result<AnyProvider> {
     if cfg.profile == Profile::Mythos {
-        let workspace_id = resolve_workspace_id(cfg.workspace_id.as_deref());
-        if workspace_id.is_none() {
-            anyhow::bail!(
-                "no Anthropic workspace id for Mythos — set [provider] workspace_id, \
-                 $ANTHROPIC_WORKSPACE_ID, or workspace_id in \
-                 ~/.config/anthropic/configs/default.json"
-            );
-        }
-
-        // Spend ledger + effective cap. A monthly cap needs the ledger, so a DB
-        // failure is fatal there; otherwise the run continues unledgered.
-        let ledger = match open_store() {
-            Ok(store) => Some(SpendLedger::new(store)),
-            Err(e) if cfg.monthly_cap_usd.is_some() => {
-                return Err(e).context("opening the spend ledger for the monthly cap");
-            }
-            Err(e) => {
-                eprintln!("[spend] ledger unavailable ({e}); this run will not be recorded");
-                None
-            }
-        };
-        let month_spent = ledger
-            .as_ref()
-            .and_then(|l| l.month_total(cfg.profile.as_str()).ok())
-            .unwrap_or(0.0);
-        let effective_cap = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
-
-        let mut bridge = BridgeConfig::new(cfg.model.clone());
-        bridge.workspace_id = workspace_id;
-        bridge.max_budget_usd = effective_cap;
-        bridge.effort = cfg.effort.clone();
-        bridge.ledger = ledger;
-        return Ok(AnyProvider::Mythos(MythosBridge::new(bridge)));
+        return Ok(AnyProvider::Mythos(MythosBridge::new(
+            mythos_bridge_config(cfg)?,
+        )));
     }
     if cfg.api_key.is_none() && cfg.profile.requires_key() {
         let vars = cfg.profile.key_env_vars().join(" or ");
@@ -489,28 +492,53 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
     )))
 }
 
-/// Slice 7e capability gate: tools work for `run` (7e-ii), but autonomy, session
-/// resume, and the TUI still land in 7e-iv. Refuse those explicitly rather than
-/// half-running them. `chat`/`repl` and `run` are allowed; utility commands never
-/// build a provider.
-fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>, no_tui: bool) -> Result<()> {
+fn mythos_bridge_config(cfg: &Config) -> Result<BridgeConfig> {
+    let workspace_id = resolve_workspace_id(cfg.workspace_id.as_deref());
+    anyhow::ensure!(
+        workspace_id.is_some(),
+        "no Anthropic workspace id for Mythos — set [provider] workspace_id, \
+         $ANTHROPIC_WORKSPACE_ID, or workspace_id in \
+         ~/.config/anthropic/configs/default.json"
+    );
+    let ledger = match open_store() {
+        Ok(store) => Some(SpendLedger::new(store)),
+        Err(e) if cfg.monthly_cap_usd.is_some() => {
+            return Err(e).context("opening the spend ledger for the monthly cap");
+        }
+        Err(e) => {
+            eprintln!("[spend] ledger unavailable ({e}); this run will not be recorded");
+            None
+        }
+    };
+    let month_spent = ledger
+        .as_ref()
+        .and_then(|l| l.month_total(cfg.profile.as_str()).ok())
+        .unwrap_or(0.0);
+    let mut bridge = BridgeConfig::new(cfg.model.clone());
+    bridge.workspace_id = workspace_id;
+    bridge.max_budget_usd = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
+    bridge.effort = cfg.effort.clone();
+    bridge.ledger = ledger;
+    Ok(bridge)
+}
+
+/// Mythos supports interactive text sessions and `run`. Resume checks the stored
+/// session type separately, before it constructs a provider.
+fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>) -> Result<()> {
     if cfg.profile != Profile::Mythos {
         return Ok(());
     }
-    let needs_tools = match command {
-        // Bare invocation: the TUI path is agentic; piped/--no-tui is the REPL.
-        None => tui_will_render(command, no_tui),
-        Some(Commands::Loop { .. } | Commands::Hunt { .. } | Commands::Resume { .. }) => true,
-        Some(Commands::Schedule {
-            action: ScheduleCmd::Run { .. },
-        }) => true,
-        _ => false,
-    };
-    if needs_tools {
-        anyhow::bail!(
-            "Mythos autonomy, resume, and the TUI land in Slice 7e-iv; \
-             use `berserker --mythos run \"...\"`, `chat`, or `repl` for now"
-        );
+    if matches!(
+        command,
+        Some(
+            Commands::Loop { .. }
+                | Commands::Hunt { .. }
+                | Commands::Schedule {
+                    action: ScheduleCmd::Run { .. },
+                }
+        )
+    ) {
+        anyhow::bail!("unattended runs are unavailable with the Mythos profile");
     }
     Ok(())
 }
@@ -785,6 +813,167 @@ async fn run_repl(
     Ok(())
 }
 
+async fn run_saved_mythos_chat(
+    mut chat: MythosChat,
+    cfg: &Config,
+    first_prompt: Option<String>,
+    display: DisplayOpts,
+    channel: Arc<RedactionChannel>,
+    tui_markdown: Option<bool>,
+    log_path: Option<&std::path::Path>,
+) -> Result<()> {
+    anyhow::ensure!(
+        first_prompt
+            .as_deref()
+            .is_none_or(|text| !text.trim().is_empty()),
+        "enter a message for Mythos"
+    );
+    let log = log_path
+        .map(|path| LogSink::open(path, channel.clone(), &cfg.model))
+        .transpose()?;
+    let result = if let Some(markdown) = tui_markdown {
+        berserker::tui::run_mythos_chat(
+            &mut chat,
+            first_prompt,
+            berserker::tui::ChatTuiConfig {
+                markdown,
+                show_thinking: !display.no_thinking && !display.quiet,
+                channel,
+                model: cfg.model.clone(),
+                log,
+                history_path: input_history_path(),
+            },
+        )
+        .await
+        .map(|usage| {
+            if !display.quiet && usage.total_tokens > 0 {
+                report_usage(cfg, Some(usage));
+            }
+        })
+    } else {
+        run_mythos_terminal(&mut chat, cfg, first_prompt, display, channel, log).await
+    };
+    chat.close().await;
+    if !display.quiet {
+        let id = chat.id();
+        eprintln!("[session] {id} saved · run berserker --mythos resume {id} to continue");
+    }
+    result
+}
+
+async fn run_mythos_terminal(
+    chat: &mut MythosChat,
+    cfg: &Config,
+    first_prompt: Option<String>,
+    display: DisplayOpts,
+    channel: Arc<RedactionChannel>,
+    mut log: Option<LogSink>,
+) -> Result<()> {
+    for message in chat.messages().iter().step_by(2) {
+        if let Some(text) = &message.content {
+            channel.note_operator_input(text);
+        }
+    }
+    if let Some(prompt) = first_prompt {
+        return run_mythos_terminal_turn(chat, cfg, &prompt, display, &channel, log.as_mut()).await;
+    }
+    if !display.quiet {
+        eprintln!(
+            "[session] {} · /exit or Ctrl-D to quit, /reset to start a new chat",
+            chat.id()
+        );
+    }
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        if !display.quiet {
+            eprint!("\nberserker> ");
+            let _ = std::io::stderr().flush();
+        }
+        let Some(line) = lines.next_line().await? else {
+            break;
+        };
+        match line.trim() {
+            "" => {}
+            "/exit" | "/quit" => break,
+            "/reset" | "/clear" => {
+                chat.reset().await?;
+                if !display.quiet {
+                    eprintln!("[session] {} · new chat", chat.id());
+                }
+            }
+            "/compact" => eprintln!("The Claude Agent SDK manages context for Mythos chat."),
+            prompt => {
+                if let Err(error) =
+                    run_mythos_terminal_turn(chat, cfg, prompt, display, &channel, log.as_mut())
+                        .await
+                {
+                    eprintln!("{}", channel.render(&format!("[error] {error:#}")));
+                    chat.close().await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_mythos_terminal_turn(
+    chat: &mut MythosChat,
+    cfg: &Config,
+    prompt: &str,
+    display: DisplayOpts,
+    channel: &Arc<RedactionChannel>,
+    mut log: Option<&mut LogSink>,
+) -> Result<()> {
+    channel.note_operator_input(prompt);
+    let mut terminal = TtySink::new(display, channel.clone());
+    let outcome = if let Some(log) = log.as_deref_mut() {
+        log.log_user(prompt);
+        let mut sink = TeeSink {
+            display: &mut terminal,
+            log,
+        };
+        mythos_turn_or_interrupt(chat, prompt, &mut sink).await
+    } else {
+        mythos_turn_or_interrupt(chat, prompt, &mut terminal).await
+    };
+    if !matches!(&outcome, Ok(Some(_))) {
+        terminal.answer.clear();
+        terminal.reasoning.clear();
+    }
+    terminal.finish();
+    if let Some(log) = log {
+        if let Ok(Some(outcome)) = &outcome {
+            log.log_tokens(&outcome.usage, &cfg.model);
+        }
+        log.flush_turn();
+    }
+    if let Some(outcome) = outcome? {
+        if !display.quiet && outcome.stop == StopReason::CostCap {
+            eprintln!("[cost] cap reached — stopping this turn");
+        }
+        if !display.quiet {
+            report_usage(cfg, Some(outcome.usage));
+        }
+    } else if !display.quiet {
+        eprintln!("[cancelled]");
+    }
+    Ok(())
+}
+
+async fn mythos_turn_or_interrupt(
+    chat: &mut MythosChat,
+    prompt: &str,
+    sink: &mut dyn EventSink,
+) -> Result<Option<RunOutcome>> {
+    tokio::select! {
+        result = chat.turn(prompt, sink) => result.map(Some),
+        _ = tokio::signal::ctrl_c() => {
+            chat.cancel(sink).await;
+            Ok(None)
+        }
+    }
+}
+
 /// Run one agentic task: the model may call tools to accomplish it. `messages` is
 /// the starting transcript (a fresh task, or a resumed session's history). When
 /// `persist` is `Some((store, id, persisted))`, the run is saved: any seed
@@ -930,6 +1119,7 @@ async fn run_agent(
                 model: cfg.model.clone(),
                 log,
                 auto: None,
+                allow_automation: cfg.profile != Profile::Mythos,
                 skills: discovered,
                 // Interactive run/resume has no autonomy lifecycle, so no code-driven
                 // pushes — but the `tg_*` tools (if telegram is live) still work.
@@ -1627,6 +1817,7 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
                     interval,
                     hunt: false,
                 }),
+                allow_automation: true,
                 skills: discovered,
                 notifier: notifier.clone(),
                 tg_inbound,
@@ -2047,6 +2238,7 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
                     interval,
                     hunt: true,
                 }),
+                allow_automation: true,
                 skills: discovered,
                 notifier: notifier.clone(),
                 tg_inbound,
@@ -3729,13 +3921,18 @@ mod tests {
                 task: "x".into(),
                 session: false,
             },
+            Commands::Resume {
+                id: "s1".into(),
+                instruction: None,
+            },
         ];
         for command in allowed {
             assert!(
-                mythos_capability_gate(&cfg, &Some(command), false).is_ok(),
-                "text/run command must be allowed"
+                mythos_capability_gate(&cfg, &Some(command)).is_ok(),
+                "interactive command must be allowed"
             );
         }
+        assert!(mythos_capability_gate(&cfg, &None).is_ok());
         let blocked = [
             Commands::Loop {
                 task: "x".into(),
@@ -3751,18 +3948,14 @@ mod tests {
                 max_wall: None,
                 deadline: None,
             },
-            Commands::Resume {
-                id: "s1".into(),
-                instruction: None,
-            },
             Commands::Schedule {
                 action: ScheduleCmd::Run { tick: 30 },
             },
         ];
         for command in blocked {
             assert!(
-                mythos_capability_gate(&cfg, &Some(command), false).is_err(),
-                "agentic command must be refused until 7e-iv"
+                mythos_capability_gate(&cfg, &Some(command)).is_err(),
+                "unattended command must be refused"
             );
         }
         // Non-Mythos profiles are never gated.
@@ -3778,8 +3971,7 @@ mod tests {
                 &Some(Commands::Run {
                     task: "x".into(),
                     session: false
-                }),
-                false
+                })
             )
             .is_ok()
         );

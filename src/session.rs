@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
+use uuid::Uuid;
 
-use crate::provider::Message;
+use crate::provider::{Message, Profile};
 
 /// Schema. `messages.tokens` and a `digests` table are added by Phase 3 Slice 2
 /// via [`migrate`]; `CREATE TABLE IF NOT EXISTS` never alters an existing table.
@@ -45,6 +46,12 @@ CREATE TABLE IF NOT EXISTS messages (
   PRIMARY KEY (session_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
+CREATE TABLE IF NOT EXISTS mythos_chats (
+  session_id  TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  revision    INTEGER NOT NULL DEFAULT 0,
+  sdk_id      TEXT,
+  sdk_cost_usd REAL
+);
 CREATE TABLE IF NOT EXISTS digests (
   session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   covers_through INTEGER NOT NULL,
@@ -156,6 +163,19 @@ pub struct SessionMeta {
     pub created: String,
     pub updated: String,
     pub last_step: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChatCheckpoint {
+    pub sdk_id: Uuid,
+    /// The SDK restores its cumulative cost when this conversation is resumed.
+    pub sdk_cost_usd: f64,
+}
+
+pub(crate) struct SavedMythosChat {
+    pub messages: Vec<Message>,
+    pub revision: i64,
+    pub checkpoint: Option<ChatCheckpoint>,
 }
 
 /// A compaction digest: a summary that stands in for raw messages `0..=covers_through`.
@@ -663,13 +683,113 @@ impl Store {
         model: &str,
         profile: &str,
     ) -> rusqlite::Result<()> {
-        let now = now_rfc3339();
-        self.lock().execute(
-            "INSERT INTO sessions (id, task, model, profile, status, created, updated, last_step)
-             VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, 0)",
-            params![id, task, model, profile, now],
+        insert_session(&self.lock(), id, task, model, profile)
+    }
+
+    pub(crate) fn create_mythos_chat(&self, id: &str, model: &str) -> rusqlite::Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        insert_session(&tx, id, "Mythos chat", model, Profile::Mythos.as_str())?;
+        tx.execute("INSERT INTO mythos_chats (session_id) VALUES (?1)", [id])?;
+        tx.commit()
+    }
+
+    pub fn is_mythos_chat(&self, id: &str) -> rusqlite::Result<bool> {
+        self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM mythos_chats WHERE session_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn load_mythos_chat(&self, id: &str) -> rusqlite::Result<Option<SavedMythosChat>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let saved = tx
+            .query_row(
+                "SELECT revision, sdk_id, sdk_cost_usd FROM mythos_chats WHERE session_id = ?1",
+                [id],
+                |row| {
+                    let sdk_id: Option<String> = row.get(1)?;
+                    let sdk_id = sdk_id.and_then(|id| Uuid::try_parse(&id).ok());
+                    let cost: Option<f64> = row.get(2)?;
+                    let cost = cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+                    Ok((row.get(0)?, sdk_id.zip(cost)))
+                },
+            )
+            .optional()?;
+        let Some((revision, checkpoint)) = saved else {
+            return Ok(None);
+        };
+        Ok(Some(SavedMythosChat {
+            messages: read_transcript(&tx, id)?,
+            revision,
+            checkpoint: checkpoint.map(|(sdk_id, sdk_cost_usd)| ChatCheckpoint {
+                sdk_id,
+                sdk_cost_usd,
+            }),
+        }))
+    }
+
+    /// Invalidate the SDK checkpoint before sending a turn. If the process dies
+    /// or the turn is cancelled, the committed local transcript is still intact.
+    pub(crate) fn begin_mythos_chat_turn(&self, id: &str, revision: i64) -> rusqlite::Result<bool> {
+        let changed = self.lock().execute(
+            "UPDATE mythos_chats SET revision = revision + 1, sdk_id = NULL, sdk_cost_usd = NULL
+             WHERE session_id = ?1 AND revision = ?2",
+            params![id, revision],
         )?;
-        Ok(())
+        Ok(changed == 1)
+    }
+
+    /// Commit the exchange and its SDK checkpoint together. A competing writer
+    /// with a stale revision cannot replace a completed turn.
+    pub(crate) fn finish_mythos_chat_turn(
+        &self,
+        id: &str,
+        revision: i64,
+        status: SessionStatus,
+        exchange: Option<(&[Message; 2], Option<ChatCheckpoint>)>,
+    ) -> rusqlite::Result<bool> {
+        let checkpoint = exchange.and_then(|(_, checkpoint)| checkpoint);
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE mythos_chats SET revision = revision + 1, sdk_id = ?3, sdk_cost_usd = ?4
+             WHERE session_id = ?1 AND revision = ?2",
+            params![
+                id,
+                revision,
+                checkpoint.map(|saved| saved.sdk_id.to_string()),
+                checkpoint.map(|saved| saved.sdk_cost_usd),
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let settled = if let Some((messages, _)) = exchange {
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq) + 1, 0) FROM messages WHERE session_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            for (offset, msg) in messages.iter().enumerate() {
+                let json = serde_json::to_string(msg).map_err(to_sqlite_err)?;
+                tx.execute(
+                    "INSERT INTO messages (session_id, seq, role, json) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, seq + offset as i64, msg.role, json],
+                )?;
+            }
+            1
+        } else {
+            0
+        };
+        tx.execute(
+            "UPDATE sessions SET status = ?2, updated = ?3, last_step = last_step + ?4 WHERE id = ?1",
+            params![id, status.as_str(), now_rfc3339(), settled],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Load one session's metadata, if it exists.
@@ -713,14 +833,7 @@ impl Store {
 
     /// The full transcript for a session, in order.
     pub fn load_messages(&self, id: &str) -> rusqlite::Result<Vec<Message>> {
-        let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
-        let rows = stmt.query_map(params![id], |row| {
-            let json: String = row.get(0)?;
-            serde_json::from_str::<Message>(&json).map_err(to_sqlite_err)
-        })?;
-        rows.collect()
+        read_transcript(&self.lock(), id)
     }
 
     /// How many messages are stored for a session (the next free `seq`).
@@ -1268,6 +1381,31 @@ fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
         updated: row.get("updated")?,
         last_step: row.get("last_step")?,
     })
+}
+
+fn insert_session(
+    conn: &Connection,
+    id: &str,
+    task: &str,
+    model: &str,
+    profile: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (id, task, model, profile, status, created, updated, last_step)
+         VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, 0)",
+        params![id, task, model, profile, now_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn read_transcript(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message>> {
+    let mut stmt =
+        conn.prepare("SELECT json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")?;
+    let rows = stmt.query_map([id], |row| {
+        let json: String = row.get(0)?;
+        serde_json::from_str::<Message>(&json).map_err(to_sqlite_err)
+    })?;
+    rows.collect()
 }
 
 /// Additive, idempotent migrations for databases created by an earlier version.

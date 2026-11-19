@@ -16,6 +16,7 @@ pub mod history;
 pub mod logging;
 pub mod markdown;
 pub mod memory;
+pub mod mythos_chat;
 pub mod pricing;
 pub mod prompt;
 pub mod provider;

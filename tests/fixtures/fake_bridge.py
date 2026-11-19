@@ -18,6 +18,7 @@ import sys
 TOOLS: set[str] = set()
 MODE = "idle"
 RESULTS: dict[str, str] = {}
+TEXT_SESSION = "42f89cee-0c10-478e-8968-e3f3900642e3"
 
 
 def emit(kind: str, **fields: object) -> None:
@@ -42,7 +43,7 @@ def turn_done(
         },
         cost_usd=cost,
         stop_reason={"end_turn": "stop"}.get(stop, stop),
-        session_id="fake-session",
+        session_id=TEXT_SESSION,
         error=error,
         error_kind=error_kind,
     )
@@ -61,6 +62,7 @@ def finish_tool_turn(ids: list[str]) -> None:
 def main() -> int:
     global MODE, RESULTS
     turns = 0
+    resumed = False
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -72,9 +74,19 @@ def main() -> int:
             TOOLS.clear()
             for spec in request.get("tools") or []:
                 TOOLS.add(spec["function"]["name"])
+            if request.get("text_chat"):
+                if TOOLS:
+                    emit("error", message="text chat unexpectedly has tools", fatal=True)
+                    return 1
+                resumed = request.get("resume") == TEXT_SESSION
+                emit("ready", resumed=resumed)
             continue
         if kind in {"shutdown", "eof"}:
             return 0
+        if kind == "interrupt" and MODE == "waiting-for-interrupt":
+            MODE = "idle"
+            turn_done(stop="interrupted", cost=0.02)
+            continue
         if kind == "tool_result":
             call_id = request.get("call_id")
             if MODE == "await-tool":
@@ -99,9 +111,15 @@ def main() -> int:
             emit("error", message="fake failure", fatal=False)
             return 1
         turns += 1
-        if text.startswith("Replay") or text.startswith("The conversation so far"):
+        if text == "wait for interrupt":
+            MODE = "waiting-for-interrupt"
+            emit("text_delta", text="partial answer")
+        elif text.startswith("Replay") or text.startswith("The conversation so far"):
             emit("text_delta", text="replayed")
             turn_done()
+        elif resumed:
+            emit("text_delta", text=f"resumed:{text}")
+            turn_done(cost=0.0001 * (1 + turns))
         elif text.startswith("use-tool"):
             if "shell" not in TOOLS:
                 emit("error", message="no shell tool installed", fatal=True)

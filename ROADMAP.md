@@ -1778,11 +1778,11 @@ green; the operator's live text smoke passed.** The Python sidecar lives in `bri
 Berserker's tools round-trip through the bridge, execution stays in Rust behind the unchanged
 permission chokepoint, and `run` is allowed under `--mythos`.
 
-**★ STATUS 2026-11-19: Slice 7e-iii is BUILT (uncommitted), offline tests green.** Mythos now has a
+**★ STATUS 2026-11-19: Slice 7e-iii is committed (`b780988`).** Mythos now has a
 real per-run cap (`--max-cost` / `[provider] max_cost_usd`, default $50), monthly budget with a
 SQLite spend ledger and offline `berserker spend`, 50/80 warnings (display + Telegram), clean
 `CostCap` stops with no settlement turn, surfaced refusals with no reroute, and `--effort`.
-The live cap/refusal smokes are still the operator's.
+The operator's live cap and ledger checks passed. Refusal handling has offline coverage.
 
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
@@ -2196,14 +2196,16 @@ first; only the calls used in `repl.py` are verified.
         validation. Fake sidecar only; live smoke remains operator-run.
         *(Built 2026-11-19: 455 lib + 16 bin green, 20 Python tests green, clippy clean. Calendar-month ledger only; the configurable reset day is deferred. Live cap/refusal smokes remain operator-run.)*
 
-  **Slice 7e-iv — sessions, TUI, autonomy.** Runnable: the TUI, `resume`, `hunt`, and `loop` work
-  with `--mythos`.
-  - [ ] Store the SDK session id on the berserker session; `resume` reattaches to it. berserker
-        still records the visible transcript for display and `sessions`.
-  - [ ] Ctrl-C / Esc interrupts the SDK turn cleanly.
-  - [ ] Context: the SDK compacts on its own under this backend. Decide what `/compact`,
-        `context_usage`, and the `[context]` line show (map to the SDK, or mark not applicable).
-  - [ ] `hunt` / `loop` / scheduled runs drive the bridge backend through the same orchestration.
+  **Slice 7e-iv — saved Mythos chat.** `berserker --mythos` opens a saved text chat and
+  `berserker --mythos resume <id>` restores it. The operator verified live conversation resume and
+  interruption.
+  - [x] Save the visible transcript and SDK session ID together after each completed exchange.
+        Reattach to the SDK session when available and replay the transcript otherwise.
+  - [x] Send an SDK interrupt on Ctrl-C or two consecutive Esc presses within two seconds in the
+        TUI. Keep completed exchanges.
+  - [x] Show SDK-managed context in the TUI and on `/compact`. The view reports turn token usage.
+
+  Unattended Mythos modes remain gated.
 
   **Slice 7e-v — packaging, docs, safety.** Runnable: a fresh `make install` gives a working
   `berserker --mythos`.

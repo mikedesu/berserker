@@ -16,7 +16,7 @@ pub struct Cli {
     pub profile: Option<String>,
 
     /// Use Claude Mythos through the Claude Agent SDK bridge (same as
-    /// `--profile mythos`). 7e-ii: chat/repl/run; autonomy and TUI land in 7e-iv.
+    /// `--profile mythos`). A bare invocation opens a saved text chat.
     #[arg(long, global = true, conflicts_with_all = ["profile", "deepseek"])]
     pub mythos: bool,
 
@@ -167,9 +167,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub slayer: bool,
 
-    /// Disable the full-screen TUI for `run`/`resume` and use plain streaming
-    /// output. (The TUI is also skipped automatically when stdout is not a
-    /// terminal, or when `--redacted` is set.)
+    /// Use the plain terminal interface. The TUI requires stdout to be a terminal.
     #[arg(long = "no-tui", global = true)]
     pub no_tui: bool,
 

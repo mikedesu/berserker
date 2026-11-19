@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 import os
 import sys
@@ -42,6 +43,9 @@ class Bridge:
     def __init__(self, emit) -> None:
         self._emit = emit
         self._client = None
+        self.text_chat = False
+        self.query_sent = asyncio.Event()
+        self.query_sent.set()
         # Tool calls awaiting berserker's results, keyed by the id we minted.
         self._pending: dict[str, asyncio.Future] = {}
         # Handlers that have emitted their tool_call for the current turn.
@@ -53,7 +57,7 @@ class Bridge:
     def connected(self) -> bool:
         return self._client is not None
 
-    async def initialize(self, request: dict[str, Any]) -> None:
+    async def initialize(self, request: dict[str, Any]) -> bool:
         # Lazy import: the SDK is only needed when a real init arrives, and the
         # protocol tests must run without it.
         from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
@@ -68,6 +72,17 @@ class Bridge:
         sdk_budget = _sdk_budget(budget)
 
         tools = request.get("tools") or []
+        text_chat = request.get("text_chat") is True
+        resume = _string(request.get("resume"))
+        if (text_chat and tools) or (resume is not None and not text_chat):
+            raise BridgeError("session resume is available for text-only chat")
+        if resume is not None:
+            from claude_agent_sdk import get_session_info
+
+            # Check local availability before sending a prompt. Rust replays the
+            # committed transcript if the SDK's session file is unavailable.
+            if get_session_info(resume) is None:
+                resume = None
         mcp_servers: dict[str, Any] = {}
         allowed_tools: list[str] = []
         if tools:
@@ -136,6 +151,8 @@ class Bridge:
             permission_mode="dontAsk",
             include_partial_messages=True,
             effort=effort,
+            resume=resume,
+            verbatim_prompts=text_chat,
             env={
                 "ANTHROPIC_CUSTOM_HEADERS": _custom_headers(workspace_id),
                 "MCP_TOOL_TIMEOUT": tool_timeout,
@@ -145,6 +162,8 @@ class Bridge:
         client = ClaudeSDKClient(options=options)
         await client.connect()
         self._client = client
+        self.text_chat = text_chat
+        return resume is not None
 
     def _tool_handler(self, name: str):
         """Build one SDK custom-tool handler for a berserker tool.
@@ -232,7 +251,10 @@ class Bridge:
             ToolUseBlock,
         )
 
-        await self._client.query(text)
+        try:
+            await self._client.query(text)
+        finally:
+            self.query_sent.set()
         saw_text = False
         saw_thinking = False
         saw_result = False
@@ -303,9 +325,10 @@ class Bridge:
                     if "max_budget" in (message.subtype or "")
                     else None
                 )
-                stop_reason = (
-                    message.stop_reason or raw_stop_reason or message.terminal_reason
-                )
+                if message.terminal_reason in ("aborted_streaming", "aborted_tools"):
+                    stop_reason = message.terminal_reason
+                else:
+                    stop_reason = message.stop_reason or raw_stop_reason or message.terminal_reason
                 if not saw_refusal and (
                     stop_reason == "refusal" or refusal_category is not None
                 ):
@@ -329,6 +352,8 @@ class Bridge:
     async def interrupt(self) -> None:
         if self._client is None:
             return
+        if self.text_chat:
+            await self.query_sent.wait()
         await self._client.interrupt()
 
     async def close(self) -> None:
@@ -353,6 +378,11 @@ async def read_requests(queue: asyncio.Queue, bridge: Bridge, emit) -> None:
         line = await loop.run_in_executor(None, sys.stdin.readline)
         if not line:
             await queue.put({"type": "eof"})
+            if bridge.text_chat:
+                # A terminal or parent process can disappear mid-turn. EOF
+                # should stop the text request as well as close the sidecar.
+                with suppress(Exception):
+                    await asyncio.wait_for(bridge.interrupt(), timeout=2)
             return
         line = line.strip()
         if not line:
@@ -375,6 +405,10 @@ async def read_requests(queue: asyncio.Queue, bridge: Bridge, emit) -> None:
             await queue.put(request)
             return
         else:
+            if kind == "user" and bridge.text_chat and _string(request.get("text")):
+                # Stdin can deliver a prompt and an interrupt back to back.
+                # Wait for the prompt to reach the SDK before interrupting it.
+                bridge.query_sent.clear()
             await queue.put(request)
 
 
@@ -399,7 +433,9 @@ async def run(stream_out=sys.stdout) -> int:
                 break
             if kind == "init":
                 try:
-                    await bridge.initialize(request)
+                    resumed = await bridge.initialize(request)
+                    if request.get("text_chat") is True:
+                        await emitter.emit({"type": "ready", "resumed": resumed})
                 except Exception as exc:  # noqa: BLE001 - fatal: no SDK session
                     await emitter.emit(
                         protocol.error(f"{type(exc).__name__}: {exc}", fatal=True)

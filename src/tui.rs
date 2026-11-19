@@ -17,6 +17,7 @@
 //! unseeded target appears), and a `⚠ REDACTED` badge rides the title bar. The
 //! model + session store keep full fidelity (redaction is render-only).
 
+use std::future::Future;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -49,6 +50,7 @@ use crate::autonomy::{
     Verdict,
 };
 use crate::logging::LogSink;
+use crate::mythos_chat::MythosChat;
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
 use crate::schedule::{self, ScheduleArgs};
@@ -65,6 +67,7 @@ const MIN_HEIGHT: u16 = 15;
 /// Heights of the fixed bottom panes (including borders).
 const ACTIVITY_HEIGHT: u16 = 6;
 const INPUT_HEIGHT: u16 = 4;
+const ESC_CANCEL_WINDOW: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Events + sink
@@ -262,6 +265,15 @@ pub enum Action {
     None,
 }
 
+#[derive(Default)]
+enum EscapeToCancel {
+    #[default]
+    Once,
+    Twice {
+        deadline: Option<Instant>,
+    },
+}
+
 /// The render model. `apply` folds loop events in; the editor + scroll are driven
 /// by [`Action`]s. The interesting logic is testable without a terminal.
 pub struct App {
@@ -323,6 +335,7 @@ pub struct App {
     /// Idle quit-confirmation state: `true` after a first Ctrl-C, so a second
     /// consecutive Ctrl-C exits and any other key cancels. See [`App::request_quit`].
     quit_armed: bool,
+    escape_to_cancel: EscapeToCancel,
     /// A transient in-progress notice (e.g. a manual `/compact` fold) shown as an
     /// animated spinner line at the bottom of the **activity** pane. `None` = nothing
     /// in progress. Static label text only (no target data).
@@ -373,6 +386,7 @@ impl Default for App {
             palette_sel: 0,
             turn_usage: Usage::default(),
             quit_armed: false,
+            escape_to_cancel: EscapeToCancel::default(),
             busy_note: None,
             history: Vec::new(),
             history_pos: None,
@@ -414,6 +428,23 @@ impl App {
     /// consecutive Ctrl-C). A no-op when nothing is armed.
     fn disarm_quit(&mut self) {
         self.quit_armed = false;
+    }
+
+    fn running_action(&mut self, key: KeyEvent, now: Instant) -> Action {
+        if let EscapeToCancel::Twice { deadline } = &mut self.escape_to_cancel {
+            if key.code == KeyCode::Esc {
+                if key.kind != KeyEventKind::Press {
+                    return Action::None;
+                }
+                if deadline.take().is_some_and(|until| now < until) {
+                    return Action::Cancel;
+                }
+                *deadline = Some(now + ESC_CANCEL_WINDOW);
+                return Action::None;
+            }
+            *deadline = None;
+        }
+        classify(key, Mode::Running, true)
     }
 
     /// Fold one loop event into the state.
@@ -886,7 +917,7 @@ enum PaletteRun {
 /// Pure. Note the key model: once there is a text box, **`q` can't quit** — the only
 /// quit is a *double* `Ctrl-C` while idle (see [`App::request_quit`]). `Esc` clears a
 /// non-empty input and otherwise does nothing (it never quits); during a turn
-/// `Ctrl-C`/`Esc` *cancel* the turn.
+/// `Ctrl-C`/`Esc` request cancellation (the chat can require confirmation for `Esc`).
 pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1118,11 +1149,15 @@ fn activity_text(app: &App) -> Text<'static> {
 fn footer_line(app: &App) -> Line<'static> {
     // A pending quit confirmation (first idle Ctrl-C) takes over the hint and is
     // highlighted, so the operator sees that one more Ctrl-C exits.
-    let armed = !app.auto && matches!(app.mode, Mode::Idle) && app.quit_armed;
+    let quit_armed = !app.auto && app.mode == Mode::Idle && app.quit_armed;
+    let cancel_armed = app.mode == Mode::Running
+        && matches!(app.escape_to_cancel, EscapeToCancel::Twice { deadline: Some(until) } if Instant::now() < until);
     // The spinner animates in every "running" state (a turn, or an auto loop/hunt iteration).
     let spin = app.spinner();
-    let hint: String = if armed {
+    let hint: String = if quit_armed {
         " press Ctrl-C again to quit · any other key cancels ".to_string()
+    } else if cancel_armed {
+        " press Esc again to cancel · Ctrl-C cancels immediately ".to_string()
     } else if app.auto {
         let kind = if app.hunt { "hunt" } else { "auto-loop" };
         format!(" {spin} {kind} · Ctrl-C stop · Tab pane · PgUp/PgDn scroll ")
@@ -1130,11 +1165,15 @@ fn footer_line(app: &App) -> Line<'static> {
         match app.mode {
             Mode::Idle => " Enter send · Ctrl-C ×2 quit · Tab pane · PgUp/PgDn scroll ".to_string(),
             Mode::Running => {
-                format!(" {spin} working · Ctrl-C cancel · Tab pane · PgUp/PgDn scroll ")
+                let cancel_keys = match app.escape_to_cancel {
+                    EscapeToCancel::Once => "Ctrl-C cancel",
+                    EscapeToCancel::Twice { .. } => "Esc ×2 or Ctrl-C cancel",
+                };
+                format!(" {spin} working · {cancel_keys} · Tab pane · PgUp/PgDn scroll ")
             }
         }
     };
-    let hint_style = if armed {
+    let hint_style = if quit_armed || cancel_armed {
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
@@ -1446,7 +1485,7 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn new() -> Result<Self> {
+    fn new(keyboard_flags: KeyboardEnhancementFlags) -> Result<Self> {
         enable_raw_mode()?;
         // The kitty keyboard protocol lets supporting terminals disambiguate
         // Shift+Enter (and friends) from plain Enter; without it they are the same
@@ -1467,10 +1506,7 @@ impl TerminalGuard {
         // keystrokes. Disabled again on teardown.
         crossterm::execute!(out, EnableBracketedPaste)?;
         if enhanced {
-            crossterm::execute!(
-                out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
+            crossterm::execute!(out, PushKeyboardEnhancementFlags(keyboard_flags))?;
         }
         let terminal = Terminal::new(CrosstermBackend::new(out))?;
         Ok(TerminalGuard { terminal, enhanced })
@@ -1531,6 +1567,8 @@ pub struct TuiConfig {
     pub log: Option<LogSink>,
     /// `Some` ⇒ autonomous loop mode (auto-advance on the budget); `None` ⇒ interactive.
     pub auto: Option<AutoConfig>,
+    /// Allow commands in the palette that start or schedule unattended runs.
+    pub allow_automation: bool,
     /// Discovered skills, for the slash-command palette (one `/<skill-name>` each).
     /// Empty ⇒ only the built-in commands; the palette still works.
     pub skills: Vec<SkillMeta>,
@@ -1748,6 +1786,7 @@ pub async fn run<P: Provider>(
         model,
         log,
         mut auto,
+        allow_automation,
         skills,
         notifier,
         mut tg_inbound,
@@ -1768,6 +1807,10 @@ pub async fn run<P: Provider>(
     app.model = model;
     app.log = log;
     app.commands = slash::build_commands(&skills);
+    if !allow_automation {
+        app.commands
+            .retain(|c| !matches!(c.name.as_str(), "goal" | "loop" | "schedule"));
+    }
     // Seed Up/Down recall with prior sessions' typed submissions (shell-style). Appends
     // happen on submit (see `record_input`). Best-effort: no file ⇒ empty history.
     if let Some(p) = &history_path {
@@ -1813,7 +1856,7 @@ pub async fn run<P: Provider>(
     if let Some(note) = tg_startup_note {
         app.note(Role::Prompt, &note);
     }
-    let mut guard = TerminalGuard::new()?;
+    let mut guard = TerminalGuard::new(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)?;
     let mut input = EventStream::new();
     let mut summary = TurnsSummary::default();
     // The seed task (if any) is an unanswered user message; bare `berserker` starts with
@@ -1833,8 +1876,12 @@ pub async fn run<P: Provider>(
             pending_turn = false;
             app.mode = Mode::Running;
             guard.draw(&app)?;
-            let turn_end = run_turn(
-                agent, messages, &mut sink, &mut app, &mut rx, &mut input, &mut guard,
+            let turn_end = wait_for_turn(
+                agent.run(messages, &mut sink),
+                &mut app,
+                &mut rx,
+                &mut input,
+                &mut guard,
             )
             .await?;
             match &turn_end {
@@ -2411,18 +2458,214 @@ pub async fn run<P: Provider>(
     Ok(summary)
 }
 
-/// Run exactly one agent turn, redrawing on events and honoring scroll/cancel.
-/// Returns when the turn completes, fails, or the operator cancels it.
-async fn run_turn<P: Provider>(
-    agent: &Agent<P>,
-    messages: &mut Vec<Message>,
-    sink: &mut TuiSink,
+pub struct ChatTuiConfig {
+    pub markdown: bool,
+    pub show_thinking: bool,
+    pub channel: Arc<RedactionChannel>,
+    pub model: String,
+    pub log: Option<LogSink>,
+    pub history_path: Option<PathBuf>,
+}
+
+/// Text chat shares the display and editor while submitting a single request
+/// per operator message. The saved transcript is rendered before the first turn.
+pub async fn run_mythos_chat(
+    chat: &mut MythosChat,
+    first_prompt: Option<String>,
+    cfg: ChatTuiConfig,
+) -> Result<Usage> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut sink = TuiSink { tx, notifier: None };
+    let mut app = App::new();
+    app.markdown = cfg.markdown;
+    app.show_thinking = cfg.show_thinking;
+    app.channel = cfg.channel;
+    app.model = cfg.model;
+    app.log = cfg.log;
+    app.mode = Mode::Idle;
+    app.commands = chat_commands();
+    if let Some(path) = &cfg.history_path {
+        app.history = crate::history::load(path);
+    }
+    app.push_banner(&crate::style::active().banner);
+    app.note(
+        Role::Dim,
+        format!("Mythos chat {} · context managed by the SDK", chat.id()),
+    );
+    for message in chat.messages() {
+        if let Some(content) = &message.content {
+            if message.role == "user" {
+                app.channel.note_operator_input(content);
+                app.push_user(content);
+            } else {
+                app.append_conv(ConvKind::Answer, content);
+            }
+        }
+    }
+    let mut guard = TerminalGuard::new(
+        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+    )?;
+    let mut input = EventStream::new();
+    let mut pending = first_prompt;
+    let mut last_answer = None;
+    loop {
+        if let Some(prompt) = pending.take().filter(|text| !text.trim().is_empty()) {
+            app.channel.note_operator_input(&prompt);
+            app.push_user(&prompt);
+            app.log_user_turn(&prompt);
+            app.escape_to_cancel = EscapeToCancel::Twice { deadline: None };
+            app.mode = Mode::Running;
+            guard.draw(&app)?;
+            let end = wait_for_turn(
+                chat.turn(&prompt, &mut sink),
+                &mut app,
+                &mut rx,
+                &mut input,
+                &mut guard,
+            )
+            .await?;
+            match end {
+                TurnEnd::Done(outcome) => {
+                    add_usage(&mut app.usage, &outcome.usage);
+                    app.note_tokens(&outcome.usage);
+                    app.log_turn_end(Some(&outcome.usage));
+                    if outcome.stop == StopReason::CostCap {
+                        app.note(Role::Usage, "cost cap reached");
+                    }
+                    if outcome.stop == StopReason::Done {
+                        last_answer = Some(outcome.final_text);
+                    }
+                }
+                TurnEnd::Cancelled | TurnEnd::Failed => {
+                    chat.cancel(&mut sink).await;
+                    while let Ok(event) = rx.try_recv() {
+                        app.apply(event);
+                    }
+                    if matches!(end, TurnEnd::Cancelled) {
+                        app.push_note_conv("— response interrupted —");
+                        app.note(Role::Blocked, "turn cancelled by operator");
+                    }
+                    app.log_turn_end(None);
+                }
+            }
+            app.turn_usage = Usage::default();
+            app.mode = Mode::Idle;
+        }
+        guard.draw(&app)?;
+        let Some(Ok(event)) = input.next().await else {
+            break;
+        };
+        match event {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                let ctrl_c =
+                    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+                if !ctrl_c {
+                    app.disarm_quit();
+                }
+                if app.palette_open() && !ctrl_c {
+                    match slash::palette_key(key.code) {
+                        PaletteAction::Up => app.palette_move(-1),
+                        PaletteAction::Down => app.palette_move(1),
+                        PaletteAction::Dismiss => app.clear_input(),
+                        PaletteAction::Complete => app.palette_complete(),
+                        PaletteAction::Edit => {
+                            app.edit(key);
+                            app.palette_reset();
+                        }
+                        PaletteAction::Run => match app.palette_run() {
+                            PaletteRun::Quit => break,
+                            PaletteRun::Clear => {
+                                chat.reset().await?;
+                                last_answer = None;
+                                app.clear_conversation();
+                                app.note(Role::Dim, format!("Mythos chat {}", chat.id()));
+                            }
+                            PaletteRun::Submit(text) => pending = Some(text),
+                            PaletteRun::Compact => app.note(
+                                Role::Dim,
+                                "The Claude Agent SDK manages context for Mythos chat.",
+                            ),
+                            _ => {}
+                        },
+                    }
+                } else if key.modifiers.is_empty()
+                    && key.code == KeyCode::Up
+                    && app.input_at_first_line()
+                {
+                    app.history_prev();
+                } else if key.modifiers.is_empty()
+                    && key.code == KeyCode::Down
+                    && app.input_at_last_line()
+                {
+                    app.history_next();
+                } else {
+                    match classify(key, Mode::Idle, app.input_empty()) {
+                        Action::RequestQuit if app.request_quit() => break,
+                        Action::Submit if app.backslash_before_cursor() => {
+                            app.newline_continuation()
+                        }
+                        Action::Submit => pending = Some(app.take_input()),
+                        Action::ClearInput => app.clear_input(),
+                        Action::ScrollUp(n) => app.scroll(n as i32),
+                        Action::ScrollDown(n) => app.scroll(-(n as i32)),
+                        Action::FocusNext => app.focus = app.focus.next(),
+                        Action::Edit => app.edit(key),
+                        _ => {}
+                    }
+                }
+                if let Some(text) = pending.as_deref().filter(|text| !text.trim().is_empty()) {
+                    record_input(&mut app, &cfg.history_path, text);
+                }
+            }
+            Event::Paste(data) => {
+                app.disarm_quit();
+                app.input.insert_str(&data);
+            }
+            _ => {}
+        }
+    }
+    drop(guard);
+    if let Some(answer) = last_answer.filter(|text| !text.trim().is_empty()) {
+        println!("{}", app.channel.render(&answer));
+    }
+    Ok(app.usage)
+}
+
+fn chat_commands() -> Vec<SlashCommand> {
+    slash::build_commands(&[])
+        .into_iter()
+        .filter_map(|mut cmd| match cmd.name.as_str() {
+            "clear" | "help" | "quit" => Some(cmd),
+            "compact" => {
+                cmd.summary = "show how Mythos manages context".into();
+                Some(cmd)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn mythos_chat_palette_contains_only_text_session_commands() {
+    let commands = chat_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>(),
+        ["help", "compact", "clear", "quit"]
+    );
+}
+
+/// Redraw on turn events and honor scroll and cancellation for either UI.
+async fn wait_for_turn<E: std::fmt::Display>(
+    fut: impl Future<Output = Result<RunOutcome, E>>,
     app: &mut App,
     rx: &mut UnboundedReceiver<UiEvent>,
     input: &mut EventStream,
     guard: &mut TerminalGuard,
 ) -> Result<TurnEnd> {
-    let fut = agent.run(messages, sink);
     tokio::pin!(fut);
 
     // Advance the Running spinner on a timer so it animates even when no agent event
@@ -2460,15 +2703,17 @@ async fn run_turn<P: Provider>(
                     Some(Ok(Event::Key(key)))
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
-                        match classify(key, Mode::Running, true) {
+                        match app.running_action(key, Instant::now()) {
                             Action::Cancel => return Ok(TurnEnd::Cancelled),
-                            Action::ScrollUp(n) => { app.scroll(n as i32); guard.draw(app)?; }
-                            Action::ScrollDown(n) => { app.scroll(-(n as i32)); guard.draw(app)?; }
-                            Action::FocusNext => { app.focus = app.focus.next(); guard.draw(app)?; }
+                            Action::ScrollUp(n) => app.scroll(n as i32),
+                            Action::ScrollDown(n) => app.scroll(-(n as i32)),
+                            Action::FocusNext => app.focus = app.focus.next(),
                             _ => {}
                         }
+                        guard.draw(app)?;
                     }
                     Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
+                    Some(Err(_)) | None => return Ok(TurnEnd::Cancelled),
                     _ => {}
                 }
             }
@@ -2927,6 +3172,58 @@ mod tests {
             classify(key(KeyCode::Char('x')), Mode::Running, true),
             Action::None
         );
+    }
+
+    #[test]
+    fn mythos_escape_confirms_on_a_second_press() {
+        let mut app = App {
+            escape_to_cancel: EscapeToCancel::Twice { deadline: None },
+            ..App::default()
+        };
+        let now = Instant::now();
+        let esc = key(KeyCode::Esc);
+        assert!(footer_str(&app).contains("Esc ×2"));
+        assert_eq!(app.running_action(esc, now), Action::None);
+        assert!(footer_str(&app).contains("press Esc again to cancel"));
+
+        let repeat = KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..esc
+        };
+        assert_eq!(app.running_action(repeat, now), Action::None);
+        assert_eq!(
+            app.running_action(esc, now + Duration::from_millis(200)),
+            Action::Cancel
+        );
+        assert!(!footer_str(&app).contains("press Esc again"));
+    }
+
+    #[test]
+    fn mythos_escape_confirmation_expires_or_clears_after_another_key() {
+        let mut app = App {
+            escape_to_cancel: EscapeToCancel::Twice { deadline: None },
+            ..App::default()
+        };
+        let now = Instant::now();
+        let esc = key(KeyCode::Esc);
+        assert_eq!(app.running_action(esc, now), Action::None);
+        let after_expiry = now + ESC_CANCEL_WINDOW;
+        assert_eq!(app.running_action(esc, after_expiry), Action::None);
+        assert_eq!(
+            app.running_action(key(KeyCode::Tab), after_expiry),
+            Action::FocusNext
+        );
+        assert_eq!(app.running_action(esc, after_expiry), Action::None);
+    }
+
+    #[test]
+    fn mythos_ctrl_c_cancels_without_escape_confirmation() {
+        let mut app = App {
+            escape_to_cancel: EscapeToCancel::Twice { deadline: None },
+            ..App::default()
+        };
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.running_action(ctrl_c, Instant::now()), Action::Cancel);
     }
 
     #[test]

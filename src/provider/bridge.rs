@@ -6,15 +6,14 @@
 //! JSON-lines protocol: it starts and supervises the sidecar and maps its events
 //! onto the existing [`Provider`] stream, so `chat`/`repl` need no special case.
 //!
-//! Tools are deliberately not wired yet (Slice 7e-ii): [`MythosBridge`] refuses a
-//! request that advertises any tools, and the sidecar registers none with the SDK.
-//! The SDK's built-in tools stay disabled and user/project Claude Code settings
-//! are never loaded, so nothing can bypass berserker's permission chokepoint.
+//! The SDK's built-in tools and user/project settings are disabled. Saved chat
+//! sessions also omit custom tools and send input to the SDK verbatim.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use futures_util::stream;
 use serde::Deserialize;
@@ -22,12 +21,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use super::{
     EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
     Usage,
 };
-use crate::session::SpendLedger;
+use crate::session::{ChatCheckpoint, SpendLedger};
 
 /// Default per-run cap for Mythos. `0` (or an unset config) disables it.
 pub const DEFAULT_MAX_BUDGET_USD: f64 = 50.0;
@@ -74,6 +74,7 @@ pub struct BridgeConfig {
     pub command: Option<Vec<String>>,
     /// Explicit bridge project directory, overriding discovery.
     pub bridge_dir: Option<PathBuf>,
+    text_chat: bool,
 }
 
 impl std::fmt::Debug for BridgeConfig {
@@ -103,6 +104,7 @@ impl BridgeConfig {
             ledger: None,
             command: None,
             bridge_dir: None,
+            text_chat: false,
         }
     }
 }
@@ -122,6 +124,74 @@ impl MythosBridge {
             inner: Arc::new(Mutex::new(Inner::default())),
             session_id: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    pub(crate) fn for_text_chat(
+        mut cfg: BridgeConfig,
+        checkpoint: Option<ChatCheckpoint>,
+        history: &[Message],
+    ) -> Self {
+        cfg.text_chat = true;
+        let mut bridge = Self::new(cfg);
+        if let Some(checkpoint) = checkpoint {
+            bridge.inner = Arc::new(Mutex::new(Inner {
+                resume: Some((checkpoint, history.to_vec())),
+                ..Inner::default()
+            }));
+        }
+        bridge
+    }
+
+    pub(crate) async fn text_chat_checkpoint(&self) -> Option<ChatCheckpoint> {
+        self.inner.lock().await.checkpoint
+    }
+
+    /// Interrupt the SDK and allow it to report the final charge before closing
+    /// the conversation. The next turn starts from the settled local history.
+    pub(crate) async fn close_text_chat(&self) -> Option<(f64, f64, u32)> {
+        debug_assert!(self.cfg.text_chat);
+        let mut inner = self.inner.lock().await;
+        inner.resume = None;
+        let result = if inner.turn_active {
+            if let Some(process) = &mut inner.process {
+                tokio::time::timeout(Duration::from_secs(2), interrupt_turn(process))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut warning = None;
+        let cap = self.cfg.max_budget_usd;
+        if let Some((usage, Some(cost))) = result {
+            let (delta, percent) = inner.account_cost(cost, cap);
+            record_charge(
+                self.cfg.ledger.as_ref(),
+                &self.cfg.profile,
+                &self.cfg.model,
+                &self.session_id,
+                usage,
+                delta,
+            );
+            warning = percent.zip(cap).map(|(p, cap)| (inner.spent_usd, cap, p));
+        }
+        if let Some(process) = &mut inner.process {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                send(process, &json!({"type": "shutdown"})).await?;
+                process
+                    .child
+                    .wait()
+                    .await
+                    .map_err(|e| bridge_error(e.to_string()))?;
+                Ok::<_, ProviderError>(())
+            })
+            .await;
+        }
+        inner.stop().await;
+        warning
     }
 
     /// Attach this run to a persisted session for the spend ledger.
@@ -151,12 +221,13 @@ struct Inner {
     pending_calls: Vec<String>,
     /// Run-cumulative spend, preserved across sidecar restarts.
     spent_usd: f64,
-    /// Spend accumulated by SDK sessions before the current one.
-    session_base_usd: f64,
     /// The current SDK session's last reported cumulative cost.
     last_sdk_cost_usd: f64,
     warned_50: bool,
     warned_80: bool,
+    /// Supplied only when opening a saved text chat, along with its settled prefix.
+    resume: Option<(ChatCheckpoint, Vec<Message>)>,
+    checkpoint: Option<ChatCheckpoint>,
 }
 
 struct Process {
@@ -172,9 +243,7 @@ impl Inner {
             let _ = process.child.kill().await;
             let _ = process.child.wait().await;
         }
-        // A new SDK session restarts its own cost counter; carry the run total
-        // forward so the cap and the ledger stay correct across restarts.
-        self.session_base_usd = self.spent_usd;
+        // The run total is independent of the SDK session's cumulative baseline.
         self.last_sdk_cost_usd = 0.0;
         self.system_prompt = None;
         self.installed_tools = None;
@@ -182,6 +251,7 @@ impl Inner {
         self.turn_active = false;
         self.paused = false;
         self.pending_calls.clear();
+        self.checkpoint = None;
     }
 
     async fn start(
@@ -189,7 +259,8 @@ impl Inner {
         cfg: &BridgeConfig,
         system_prompt: Option<&str>,
         tools: &[ToolSpec],
-    ) -> Result<(), ProviderError> {
+        resume: Option<ChatCheckpoint>,
+    ) -> Result<bool, ProviderError> {
         // Each SDK client gets only the remaining run allowance.
         let remaining = cfg
             .max_budget_usd
@@ -228,6 +299,8 @@ impl Inner {
             "max_budget_usd": remaining,
             "effort": cfg.effort,
             "credential_source": cfg.credential_source.as_str(),
+            "text_chat": cfg.text_chat,
+            "resume": resume.map(|saved| saved.sdk_id.to_string()),
         });
         let mut process = Process {
             child,
@@ -236,11 +309,92 @@ impl Inner {
         };
         send(&mut process, &init).await?;
 
+        let resumed = if cfg.text_chat {
+            match read_event(&mut process).await? {
+                BridgeEvent::Ready { resumed } => resumed,
+                BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
+                _ => {
+                    return Err(bridge_error(
+                        "expected the Mythos text bridge to acknowledge init",
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+        if resumed {
+            let saved = resume.ok_or_else(|| bridge_error("unexpected SDK session resume"))?;
+            self.last_sdk_cost_usd = saved.sdk_cost_usd;
+        }
         self.process = Some(process);
         self.system_prompt = system_prompt.map(str::to_string);
         self.installed_tools = Some(tools_signature(tools)?);
         self.sent.clear();
-        Ok(())
+        Ok(resumed)
+    }
+
+    fn account_cost(&mut self, cost: f64, cap: Option<f64>) -> (f64, Option<u32>) {
+        let delta = if cost >= self.last_sdk_cost_usd {
+            cost - self.last_sdk_cost_usd
+        } else {
+            // A reset starts a new SDK cost counter.
+            cost
+        };
+        self.last_sdk_cost_usd = cost;
+        self.spent_usd += delta;
+        let percent = cap
+            .filter(|cap| *cap > 0.0)
+            .map_or(0, |cap| (self.spent_usd / cap * 100.0) as u32);
+        let warning = if percent >= 80 && !self.warned_80 {
+            self.warned_80 = true;
+            self.warned_50 = true;
+            Some(80)
+        } else if percent >= 50 && !self.warned_50 {
+            self.warned_50 = true;
+            Some(50)
+        } else {
+            None
+        };
+        (delta, warning)
+    }
+}
+
+fn record_charge(
+    ledger: Option<&SpendLedger>,
+    profile: &str,
+    model: &str,
+    session_id: &StdMutex<Option<String>>,
+    usage: Option<Usage>,
+    delta: f64,
+) {
+    if delta > 0.0
+        && let Some(ledger) = ledger
+    {
+        let id = session_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Err(e) = ledger.record(
+            profile,
+            model,
+            id.as_deref(),
+            &usage.unwrap_or_default(),
+            delta,
+        ) {
+            tracing::warn!(error = %e, "failed to record Mythos spend");
+        }
+    }
+}
+
+async fn interrupt_turn(
+    process: &mut Process,
+) -> Result<(Option<Usage>, Option<f64>), ProviderError> {
+    send(process, &json!({"type": "interrupt"})).await?;
+    loop {
+        match read_event(process).await? {
+            BridgeEvent::TurnDone {
+                usage, cost_usd, ..
+            } => return Ok((usage, cost_usd)),
+            BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
+            _ => {}
+        }
     }
 }
 
@@ -268,6 +422,12 @@ fn spawn_sidecar(cfg: &BridgeConfig) -> Result<Child, ProviderError> {
     // The proven recipe: the SDK must fall back to the Claude Code login key,
     // not a possibly-unrelated env key. Never pass key material to the sidecar.
     command.env_remove("ANTHROPIC_API_KEY");
+    #[cfg(unix)]
+    if cfg.text_chat {
+        // The terminal sends Ctrl-C to its foreground process group. Let Rust
+        // receive it and send the SDK interrupt over the pipe.
+        command.process_group(0);
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -339,6 +499,9 @@ fn tools_signature(tools: &[ToolSpec]) -> Result<String, ProviderError> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgeEvent {
+    Ready {
+        resumed: bool,
+    },
     TextDelta {
         text: String,
     },
@@ -391,6 +554,10 @@ impl Provider for MythosBridge {
         tools: &[ToolSpec],
         _tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError> {
+        let text_chat = self.cfg.text_chat;
+        if text_chat && !tools.is_empty() {
+            return Err(bridge_error("saved Mythos chat accepts text only"));
+        }
         if self.cfg.workspace_id.is_none() {
             return Err(bridge_error(
                 "no Anthropic workspace id: set [provider] workspace_id, \
@@ -448,6 +615,9 @@ impl Provider for MythosBridge {
                         yield StreamEvent::Reasoning(text);
                     }
                     Ok(BridgeEvent::ToolCall { call_id, name, arguments }) => {
+                        if text_chat {
+                            Err(bridge_error("unexpected tool call in saved Mythos chat"))?;
+                        }
                         segment_calls.push(call_id.clone());
                         yield StreamEvent::ToolCallDelta {
                             index: tool_index,
@@ -458,6 +628,9 @@ impl Provider for MythosBridge {
                         tool_index += 1;
                     }
                     Ok(BridgeEvent::ToolsPending { count }) => {
+                        if text_chat {
+                            Err(bridge_error("unexpected tool pause in saved Mythos chat"))?;
+                        }
                         let mut guard = inner.lock().await;
                         if segment_calls.len() != count as usize {
                             guard.stop().await;
@@ -484,7 +657,6 @@ impl Provider for MythosBridge {
                     }) => {
                         tracing::debug!(
                             cost_usd = ?cost_usd,
-                            session_id = ?sdk_session,
                             stop_reason = ?stop_reason,
                             "mythos turn complete"
                         );
@@ -495,50 +667,11 @@ impl Provider for MythosBridge {
 
                         // Cumulative SDK cost -> run-cumulative spend, 50/80
                         // warnings, and one ledger row for this turn's delta.
-                        let mut warning = None;
-                        if let Some(cost) = cost_usd {
-                            // A conversation reset zeroes the SDK's running total;
-                            // bank the previous session instead of losing spend.
-                            if cost < guard.last_sdk_cost_usd {
-                                guard.session_base_usd += guard.last_sdk_cost_usd;
-                                guard.last_sdk_cost_usd = 0.0;
-                            }
-                            let delta = (cost - guard.last_sdk_cost_usd).max(0.0);
-                            guard.last_sdk_cost_usd = cost;
-                            guard.spent_usd = guard.session_base_usd + cost;
-                            if let Some(cap) = cap {
-                                let pct = if cap > 0.0 {
-                                    (guard.spent_usd / cap * 100.0) as u32
-                                } else {
-                                    0
-                                };
-                                if pct >= 80 && !guard.warned_80 {
-                                    guard.warned_80 = true;
-                                    guard.warned_50 = true;
-                                    warning = Some(80);
-                                } else if pct >= 50 && !guard.warned_50 {
-                                    guard.warned_50 = true;
-                                    warning = Some(50);
-                                }
-                            }
-                            if delta > 0.0
-                                && let Some(ledger) = &ledger
-                            {
-                                let sid = session_id
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clone();
-                                if let Err(e) = ledger.record(
-                                    &profile,
-                                    &model,
-                                    sid.as_deref(),
-                                    &usage.unwrap_or_default(),
-                                    delta,
-                                ) {
-                                    tracing::warn!(error = %e, "failed to record Mythos spend");
-                                }
-                            }
-                        }
+                        let warning = cost_usd.and_then(|cost| {
+                            let (delta, warning) = guard.account_cost(cost, cap);
+                            record_charge(ledger.as_ref(), &profile, &model, &session_id, usage, delta);
+                            warning
+                        });
                         let spent = guard.spent_usd;
 
                         if error_kind.as_deref() == Some("cost_cap") {
@@ -563,6 +696,12 @@ impl Provider for MythosBridge {
                         }
                         if !assistant_text.is_empty() {
                             guard.sent.push(Message::assistant(assistant_text.clone()));
+                        }
+                        if text_chat {
+                            guard.checkpoint = sdk_session
+                                .and_then(|id| Uuid::try_parse(&id).ok())
+                                .zip(cost_usd)
+                                .map(|(sdk_id, sdk_cost_usd)| ChatCheckpoint { sdk_id, sdk_cost_usd });
                         }
                         if cost_usd.is_some() {
                             yield StreamEvent::Cost {
@@ -593,6 +732,9 @@ impl Provider for MythosBridge {
                         guard.stop().await;
                         Err(err)?;
                     }
+                    Ok(BridgeEvent::Ready { .. }) => {
+                        Err(bridge_error("unexpected Mythos bridge init acknowledgement"))?;
+                    }
                 }
             }
         };
@@ -615,6 +757,7 @@ impl Inner {
         if convo.is_empty() {
             return Err(bridge_error("no user message to send to Mythos"));
         }
+        self.checkpoint = None;
         let tools_sig = tools_signature(tools)?;
 
         // The SDK turn is blocked inside a tool handler: deliver the results
@@ -636,12 +779,25 @@ impl Inner {
         if self.turn_active {
             self.stop().await;
         }
-        if self.process.is_none()
+        let fresh = self.process.is_none()
             || self.system_prompt != system_prompt
-            || self.installed_tools.as_deref() != Some(tools_sig.as_str())
-        {
+            || self.installed_tools.as_deref() != Some(tools_sig.as_str());
+        if fresh {
+            let resume = self.resume.take().filter(|(_, history)| {
+                convo.len() == history.len() + 1 && prefix_matches(history, &convo)
+            });
             self.stop().await;
-            self.start(cfg, system_prompt.as_deref(), tools).await?;
+            let resumed = self
+                .start(
+                    cfg,
+                    system_prompt.as_deref(),
+                    tools,
+                    resume.as_ref().map(|(checkpoint, _)| *checkpoint),
+                )
+                .await?;
+            if resumed && let Some((_, history)) = resume {
+                self.sent = history;
+            }
         }
 
         let new_turn = convo.len() == self.sent.len() + 1
@@ -657,21 +813,24 @@ impl Inner {
                 return Err(bridge_error("empty user message"));
             }
             let guard = self.process.as_mut().expect("started above");
+            self.turn_active = true;
             send(guard, &json!({"type": "user", "text": text})).await?;
             self.sent = convo;
-            self.turn_active = true;
             return Ok(());
         }
 
         // History diverged from what the sidecar knows. Restart and replay the
         // visible transcript as one user prompt; the SDK still owns the turn.
-        self.stop().await;
-        self.start(cfg, system_prompt.as_deref(), tools).await?;
+        if !fresh || !cfg.text_chat {
+            self.stop().await;
+            self.start(cfg, system_prompt.as_deref(), tools, None)
+                .await?;
+        }
         let replay = replay_transcript(&convo);
         let guard = self.process.as_mut().expect("started above");
+        self.turn_active = true;
         send(guard, &json!({"type": "user", "text": replay})).await?;
         self.sent = convo;
-        self.turn_active = true;
         Ok(())
     }
 
