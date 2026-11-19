@@ -2341,6 +2341,25 @@ first; only the calls used in `repl.py` are verified.
         explicit per-run cost cap. Confirm useful tool-driven progress, PARK behavior where
         applicable, Telegram end state, interruption, and `--mythos resume <id>` continuation;
         record the spend and outcome. This is the full setup test the operator intends to perform.
+  - [ ] Run that acceptance hunt with a dedicated `CLAUDE_CONFIG_DIR` logged into the Console
+        account (`claude auth login --console`), while ordinary Claude Code remains logged into the
+        subscription account in its default config directory. The bridge already preserves this
+        environment variable; prefix only the Mythos command rather than exporting it globally.
+
+  **7e-vi-d1 — Mythos TUI spend footer acceptance fix (plan, 2026-11-19).**
+  - [x] Add an ordinary provider-spend callback to the agent display sink and forward every Mythos
+        `StreamEvent::Cost` through it in both tool-bearing agent sessions and saved Mythos chats.
+        Keep 50/80-percent warning events separate so activity lines and Telegram notices remain
+        one-shot rather than firing on every completed SDK turn.
+  - [x] Seed cost-reporting TUI sessions at `$0.000000`, retain the latest SDK-reported cumulative
+        run spend in `App`, and render that authoritative value in the footer without the estimate
+        marker. Preserve the existing `~$…` token estimate as the fallback for statically priced
+        HTTP models; never guess a Mythos token rate or double-count across tool/assessment turns.
+  - [x] Pin the reducer and footer behavior with tests covering zero-spend startup, normal spend
+        updates below warning thresholds, exact-over-estimated precedence, and saved-chat delivery.
+        Run fmt, clippy `-D warnings`, the full Rust suite, and bridge tests without a live model call.
+        *(Built 2026-11-19: 480 library + 26 binary tests, 26 Python bridge tests,
+        fmt and clippy `-D warnings` clean; no live call.)*
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

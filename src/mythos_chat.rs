@@ -189,6 +189,7 @@ impl MythosChat {
                         warning_percent,
                     } => {
                         cost_usd = Some(spent_usd);
+                        sink.on_cost(spent_usd, cap_usd);
                         if let Some((cap, percent)) = cap_usd.zip(warning_percent) {
                             sink.on_cost_warning(spent_usd, cap, percent);
                         }
@@ -371,6 +372,9 @@ impl MythosChat {
 
     async fn close_and_report(&self, sink: &mut dyn EventSink) -> ClosedChat {
         let closed = self.provider.close_saved_chat().await;
+        if let Some(spent) = closed.spent_usd {
+            sink.on_cost(spent, self.provider.cap_usd());
+        }
         if let Some((spent, cap, percent)) = closed.cost_warning {
             sink.on_cost_warning(spent, cap, percent);
         }
@@ -396,6 +400,14 @@ mod tests {
     struct Quiet;
     impl EventSink for Quiet {}
 
+    #[derive(Default)]
+    struct Costs(Vec<(f64, Option<f64>)>);
+    impl EventSink for Costs {
+        fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
+            self.0.push((spent_usd, cap_usd));
+        }
+    }
+
     fn fixture(store: &Store) -> BridgeConfig {
         let mut config = BridgeConfig::new(MODEL);
         config.workspace_id = Some("fixture-workspace".into());
@@ -412,18 +424,22 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let mut chat = MythosChat::create(fixture(&store), store.clone()).unwrap();
         let id = chat.id().to_string();
+        let mut costs = Costs::default();
         assert_eq!(
-            chat.turn("first", &mut Quiet).await.unwrap().final_text,
+            chat.turn("first", &mut costs).await.unwrap().final_text,
             "hello"
         );
+        assert_eq!(costs.0, [(0.0001, Some(50.0))]);
         chat.close().await;
 
         let mut resumed =
             MythosChat::resume(fixture(&store), store.clone(), id.clone(), MODEL).unwrap();
         assert_eq!(resumed.messages().len(), 2);
-        let outcome = resumed.turn("second", &mut Quiet).await.unwrap();
+        let mut costs = Costs::default();
+        let outcome = resumed.turn("second", &mut costs).await.unwrap();
         assert_eq!(outcome.final_text, "resumed:second");
         assert_eq!(outcome.cost_usd, Some(0.0001));
+        assert_eq!(costs.0, [(0.0001, Some(50.0))]);
         assert_eq!(store.message_count(&id).unwrap(), 4);
         let charges = store.spend_rows(Some(&id), None).unwrap();
         assert_eq!(

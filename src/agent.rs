@@ -51,6 +51,10 @@ pub trait EventSink {
     /// within this turn). Emitted per step so a live display (e.g. the TUI footer's
     /// cost estimate) can update mid-turn instead of only when the turn finishes.
     fn on_usage(&mut self, _usage: &Usage) {}
+    /// Provider-reported cumulative spend for this run. Unlike [`Self::on_cost_warning`],
+    /// this fires on every cost-bearing provider turn so a live display can show the
+    /// authoritative value even below a warning threshold.
+    fn on_cost(&mut self, _spent_usd: f64, _cap_usd: Option<f64>) {}
     /// Context was folded: `folded` messages were replaced by a digest of about
     /// `summary_tokens` tokens. Emitted once per compaction.
     fn on_compaction(&mut self, _folded: usize, _summary_tokens: u64) {}
@@ -691,6 +695,7 @@ impl<P: Provider> Agent<P> {
                         warning_percent,
                     } => {
                         cost_usd = Some(*spent_usd);
+                        sink.on_cost(*spent_usd, *cap_usd);
                         if let Some(percent) = warning_percent {
                             sink.on_cost_warning(*spent_usd, cap_usd.unwrap_or(0.0), *percent);
                         }
@@ -827,6 +832,25 @@ impl<P: Provider> Agent<P> {
     /// or refusal is returned as a terminal outcome so the orchestrator cannot
     /// accidentally parse it as an assessment and continue spending.
     pub async fn complete_text(&self, messages: &[Message]) -> Result<TextOutcome, AgentError> {
+        self.complete_text_inner(messages, None).await
+    }
+
+    /// [`Self::complete_text`] with provider spend forwarded to a live display.
+    /// Assessment content remains private to the autonomy engine; only provider
+    /// spend and any threshold warning are surfaced through `sink`.
+    pub async fn complete_text_with_sink(
+        &self,
+        messages: &[Message],
+        sink: &mut dyn EventSink,
+    ) -> Result<TextOutcome, AgentError> {
+        self.complete_text_inner(messages, Some(sink)).await
+    }
+
+    async fn complete_text_inner(
+        &self,
+        messages: &[Message],
+        mut sink: Option<&mut dyn EventSink>,
+    ) -> Result<TextOutcome, AgentError> {
         let mut full = Vec::with_capacity(messages.len() + 1);
         full.push(Message::system(self.system.render()));
         full.extend_from_slice(messages);
@@ -843,7 +867,19 @@ impl<P: Provider> Agent<P> {
             match event? {
                 StreamEvent::Content(text) => out.push_str(&text),
                 StreamEvent::Usage(u) => usage = u,
-                StreamEvent::Cost { spent_usd, .. } => cost_usd = Some(spent_usd),
+                StreamEvent::Cost {
+                    spent_usd,
+                    cap_usd,
+                    warning_percent,
+                } => {
+                    cost_usd = Some(spent_usd);
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.on_cost(spent_usd, cap_usd);
+                        if let Some(percent) = warning_percent {
+                            sink.on_cost_warning(spent_usd, cap_usd.unwrap_or(0.0), percent);
+                        }
+                    }
+                }
                 StreamEvent::Refusal { category } => refusal = Some(category),
                 StreamEvent::Finish(reason) => finish = reason,
                 _ => {}
@@ -1027,6 +1063,20 @@ mod tests {
     struct NullSink;
     impl EventSink for NullSink {}
 
+    #[derive(Default)]
+    struct CostSink {
+        costs: Vec<(f64, Option<f64>)>,
+        warnings: Vec<u32>,
+    }
+    impl EventSink for CostSink {
+        fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
+            self.costs.push((spent_usd, cap_usd));
+        }
+        fn on_cost_warning(&mut self, _: f64, _: f64, percent: u32) {
+            self.warnings.push(percent);
+        }
+    }
+
     /// A provider that replays one scripted event sequence per `chat_stream` call.
     struct FakeProvider {
         scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
@@ -1152,6 +1202,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_spend_reaches_the_sink_below_warning_thresholds() {
+        let provider = FakeProvider::new(vec![vec![
+            StreamEvent::Content("done".into()),
+            StreamEvent::Cost {
+                spent_usd: 0.25,
+                cap_usd: Some(10.0),
+                warning_percent: None,
+            },
+            StreamEvent::Finish(FinishReason::Stop),
+        ]]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("q")];
+        let mut sink = CostSink::default();
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(sink.costs, [(0.25, Some(10.0))]);
+        assert!(sink.warnings.is_empty());
+    }
+
+    #[tokio::test]
     async fn loop_executes_tool_then_finishes() {
         let ran = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
@@ -1268,8 +1343,9 @@ mod tests {
             Box::new(AllowAll),
             test_ctx(),
         );
+        let mut sink = CostSink::default();
         let outcome = agent
-            .complete_text(&[Message::user("assess")])
+            .complete_text_with_sink(&[Message::user("assess")], &mut sink)
             .await
             .unwrap();
         assert_eq!(outcome.content, "assessment");
@@ -1277,6 +1353,8 @@ mod tests {
         assert_eq!(outcome.cost_usd, Some(1.25));
         assert_eq!(outcome.stop, StopReason::Done);
         assert_eq!(outcome.refusal, None);
+        assert_eq!(sink.costs, [(1.25, Some(10.0))]);
+        assert!(sink.warnings.is_empty());
     }
 
     #[tokio::test]

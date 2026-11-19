@@ -1153,6 +1153,7 @@ async fn run_agent(
                 show_thinking: !display.no_thinking,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
+                provider_reports_cost: cfg.profile == Profile::Mythos,
                 log,
                 auto: None,
                 allow_automation: true,
@@ -1856,6 +1857,7 @@ async fn run_loop_with_store(
                 show_thinking: !display.no_thinking,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
+                provider_reports_cost: cfg.profile == Profile::Mythos,
                 log,
                 auto: Some(berserker::tui::AutoConfig {
                     budget,
@@ -2289,6 +2291,7 @@ async fn run_hunt_with_store(
                 show_thinking: !display.no_thinking,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
+                provider_reports_cost: cfg.profile == Profile::Mythos,
                 log,
                 auto: Some(berserker::tui::AutoConfig {
                     budget,

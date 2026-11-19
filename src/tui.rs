@@ -102,6 +102,11 @@ pub enum UiEvent {
     },
     /// The current turn's running token usage (for the live footer cost).
     Usage(Usage),
+    /// Provider-reported cumulative run spend. This is authoritative (Mythos),
+    /// unlike the static token-rate estimate used for supported HTTP models.
+    ProviderCost {
+        spent_usd: f64,
+    },
     Compaction {
         folded: usize,
         summary_tokens: u64,
@@ -185,6 +190,9 @@ impl EventSink for TuiSink {
                     .await;
             });
         }
+    }
+    fn on_cost(&mut self, spent_usd: f64, _cap_usd: Option<f64>) {
+        self.send(UiEvent::ProviderCost { spent_usd });
     }
     fn on_refusal(&mut self, category: &str) {
         self.send(UiEvent::Refusal {
@@ -328,6 +336,10 @@ pub struct App {
     /// The model id, used only to price `usage` (`pricing::estimate_usd`). Empty in
     /// `App::default`/tests (⇒ no cost shown); set by [`run`] from the config.
     model: String,
+    /// Authoritative provider-reported cumulative run spend. `Some(0.0)` seeds a
+    /// cost-reporting provider before its first completed turn; every later event
+    /// replaces it rather than being added (the SDK value is already cumulative).
+    provider_cost_usd: Option<f64>,
     /// Optional session-log tee (`--log`). Every applied event is mirrored here
     /// (redacted inside the sink); typed turns + per-turn token totals are logged
     /// explicitly. `None` ⇒ no logging.
@@ -402,6 +414,7 @@ impl Default for App {
             channel: Arc::new(RedactionChannel::disabled()),
             usage: Usage::default(),
             model: String::new(),
+            provider_cost_usd: None,
             log: None,
             auto: false,
             hunt: false,
@@ -494,7 +507,9 @@ impl App {
                     summary_tokens,
                 } => l.on_compaction(*folded, *summary_tokens),
                 UiEvent::Trim { dropped } => l.on_trim(*dropped),
-                UiEvent::CostWarning { .. } | UiEvent::Refusal { .. } => {}
+                UiEvent::CostWarning { .. }
+                | UiEvent::Refusal { .. }
+                | UiEvent::ProviderCost { .. } => {}
                 UiEvent::Usage(_) => {} // token totals are logged at the turn boundary
             }
         }
@@ -554,6 +569,7 @@ impl App {
             // The turn's running usage — drives the live footer cost (added on top of
             // `usage`, the total of completed turns).
             UiEvent::Usage(u) => self.turn_usage = u,
+            UiEvent::ProviderCost { spent_usd } => self.provider_cost_usd = Some(spent_usd),
         }
     }
 
@@ -1223,24 +1239,25 @@ fn footer_line(app: &App) -> Line<'static> {
         };
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
     }
-    // Running cost estimate (session-cumulative). Shown whenever the model is
-    // priceable — from the very first frame (at ~$0.000000) and growing as turns
-    // report usage — rather than only after the first turn finishes. That matters
-    // for a long autonomous hunt, whose first iteration can run for minutes before
-    // it reports any usage; the earlier `usage > 0` gate made the cost look absent
-    // for that whole stretch. No target data — safe to leave unmasked, like ctx.
-    // Price completed turns (`usage`) **plus** the current turn's running usage
-    // (`turn_usage`), so the estimate climbs step-by-step during a long multi-step
-    // turn instead of only jumping when the turn finishes. At a turn boundary the
-    // authoritative total is folded into `usage` and `turn_usage` is reset, so there
-    // is no double-count.
-    let mut priced = app.usage;
-    add_usage(&mut priced, &app.turn_usage);
-    if let Some(cost) = crate::pricing::estimate_usd(&app.model, &priced) {
-        // Running cost gets its own highlight (yellow/gold) so it stands out from
-        // the dim footer chrome; still not target data, so it is never redacted.
+    // Prefer real cumulative provider spend (Mythos) over a static token-rate
+    // estimate. A cost-reporting session is seeded at $0 so its first long turn
+    // never looks costless; each SDK event replaces that value because it is already
+    // cumulative across tool, assessment, and settlement calls. For HTTP models,
+    // price completed turns (`usage`) plus the current turn's running usage
+    // (`turn_usage`) using the existing rate card. No target data — safe to leave
+    // unmasked, like context usage.
+    let cost = if let Some(cost) = app.provider_cost_usd {
+        Some((cost, false))
+    } else {
+        let mut priced = app.usage;
+        add_usage(&mut priced, &app.turn_usage);
+        crate::pricing::estimate_usd(&app.model, &priced).map(|cost| (cost, true))
+    };
+    if let Some((cost, estimated)) = cost {
+        // Cost gets its own highlight (yellow/gold) so it stands out from the dim
+        // footer chrome. `~` distinguishes a rate-card estimate from SDK spend.
         spans.push(Span::styled(
-            format!("· ~${cost:.6} "),
+            format!("· {}${cost:.6} ", if estimated { "~" } else { "" }),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -1604,6 +1621,9 @@ pub struct TuiConfig {
     pub show_thinking: bool,
     pub channel: Arc<RedactionChannel>,
     pub model: String,
+    /// Seed an authoritative `$0.000000` footer that provider cost events replace.
+    /// False keeps the static `~$…` rate-card estimate behavior.
+    pub provider_reports_cost: bool,
     pub log: Option<LogSink>,
     /// `Some` ⇒ autonomous loop mode (auto-advance on the budget); `None` ⇒ interactive.
     pub auto: Option<AutoConfig>,
@@ -1827,6 +1847,7 @@ pub async fn run<P: Provider>(
         show_thinking,
         channel,
         model,
+        provider_reports_cost,
         log,
         mut auto,
         allow_automation,
@@ -1848,6 +1869,9 @@ pub async fn run<P: Provider>(
     app.show_thinking = show_thinking;
     app.channel = channel;
     app.model = model;
+    if provider_reports_cost {
+        app.provider_cost_usd = Some(0.0);
+    }
     app.log = log;
     app.commands = slash::build_commands(&skills);
     if !allow_automation {
@@ -2024,6 +2048,8 @@ pub async fn run<P: Provider>(
                                     let assessed = assess_or_interrupt(
                                         agent,
                                         messages.as_slice(),
+                                        &mut sink,
+                                        &mut rx,
                                         &mut input,
                                         &mut app,
                                         &mut guard,
@@ -2594,6 +2620,7 @@ pub async fn run_mythos_chat(
     app.show_thinking = cfg.show_thinking;
     app.channel = cfg.channel;
     app.model = cfg.model;
+    app.provider_cost_usd = Some(0.0);
     app.log = cfg.log;
     app.mode = Mode::Idle;
     app.commands = chat_commands();
@@ -2941,15 +2968,32 @@ fn provider_stop_terminal(stop: StopReason, refusal: Option<&str>) -> Option<Loo
 async fn assess_or_interrupt<P: Provider>(
     agent: &Agent<P>,
     messages: &[Message],
+    sink: &mut TuiSink,
+    rx: &mut UnboundedReceiver<UiEvent>,
     input: &mut EventStream,
     app: &mut App,
     guard: &mut TerminalGuard,
 ) -> Result<Option<Result<TextOutcome, AgentError>>> {
-    let fut = agent.complete_text(messages);
+    let fut = agent.complete_text_with_sink(messages, sink);
     tokio::pin!(fut);
     loop {
         tokio::select! {
-            res = &mut fut => return Ok(Some(res)),
+            res = &mut fut => {
+                while let Ok(event) = rx.try_recv() {
+                    app.apply(event);
+                }
+                guard.draw(app)?;
+                return Ok(Some(res));
+            }
+            maybe = rx.recv() => {
+                if let Some(event) = maybe {
+                    app.apply(event);
+                    while let Ok(event) = rx.try_recv() {
+                        app.apply(event);
+                    }
+                    guard.draw(app)?;
+                }
+            }
             maybe = input.next() => match maybe {
                 Some(Ok(Event::Key(key)))
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -3538,6 +3582,45 @@ mod tests {
             !footer_str(&app).contains('$'),
             "priced an unknown model in the footer"
         );
+    }
+
+    #[test]
+    fn authoritative_provider_spend_starts_at_zero_and_replaces_the_estimate() {
+        let mut app = App::new();
+        app.model = "deepseek-flash".to_string();
+        app.usage = Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+            ..Default::default()
+        };
+        app.provider_cost_usd = Some(0.0);
+        let initial = footer_str(&app);
+        assert!(initial.contains("· $0.000000"), "cost missing: {initial}");
+        assert!(
+            !initial.contains("~$"),
+            "estimate won precedence: {initial}"
+        );
+
+        app.apply(UiEvent::ProviderCost { spent_usd: 1.25 });
+        let updated = footer_str(&app);
+        assert!(updated.contains("· $1.250000"), "cost stale: {updated}");
+        assert!(
+            !updated.contains("~$"),
+            "estimate won precedence: {updated}"
+        );
+        assert!(
+            app.activity.is_empty(),
+            "ordinary spend updates must not create warning lines"
+        );
+
+        app.apply(UiEvent::CostWarning {
+            percent: 50,
+            spent_usd: 5.0,
+            cap_usd: 10.0,
+        });
+        assert_eq!(app.activity.len(), 1);
+        assert!(app.activity[0].1.contains("50% of cap"));
     }
 
     // -- Slice 4d: whole-TUI redaction + the badge --------------------------
