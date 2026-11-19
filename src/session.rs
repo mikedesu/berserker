@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS mythos_chats (
   session_id  TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   revision    INTEGER NOT NULL DEFAULT 0,
   sdk_id      TEXT,
-  sdk_cost_usd REAL
+  sdk_cost_usd REAL,
+  promoted    INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS digests (
   session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -694,12 +695,29 @@ impl Store {
         tx.commit()
     }
 
-    pub fn is_mythos_chat(&self, id: &str) -> rusqlite::Result<bool> {
+    /// Whether this is a legacy saved Mythos chat that has not yet been moved to
+    /// the ordinary full-tool transcript path.
+    pub fn mythos_chat_needs_promotion(&self, id: &str) -> rusqlite::Result<bool> {
         self.lock().query_row(
-            "SELECT EXISTS (SELECT 1 FROM mythos_chats WHERE session_id = ?1)",
+            "SELECT EXISTS (
+                SELECT 1 FROM mythos_chats WHERE session_id = ?1 AND promoted = 0
+             )",
             [id],
             |row| row.get(0),
         )
+    }
+
+    /// Permanently move a legacy saved Mythos chat onto the generic agent path.
+    /// The committed transcript stays in `messages`; only the SDK checkpoint is
+    /// discarded. Bumping the revision makes any concurrent legacy driver stale.
+    pub fn promote_mythos_chat(&self, id: &str) -> rusqlite::Result<bool> {
+        let changed = self.lock().execute(
+            "UPDATE mythos_chats
+             SET promoted = 1, revision = revision + 1, sdk_id = NULL, sdk_cost_usd = NULL
+             WHERE session_id = ?1 AND promoted = 0",
+            [id],
+        )?;
+        Ok(changed == 1)
     }
 
     pub(crate) fn load_mythos_chat(&self, id: &str) -> rusqlite::Result<Option<SavedMythosChat>> {
@@ -707,7 +725,8 @@ impl Store {
         let tx = conn.transaction()?;
         let saved = tx
             .query_row(
-                "SELECT revision, sdk_id, sdk_cost_usd FROM mythos_chats WHERE session_id = ?1",
+                "SELECT revision, sdk_id, sdk_cost_usd FROM mythos_chats
+                 WHERE session_id = ?1 AND promoted = 0",
                 [id],
                 |row| {
                     let sdk_id: Option<String> = row.get(1)?;
@@ -736,7 +755,7 @@ impl Store {
     pub(crate) fn begin_mythos_chat_turn(&self, id: &str, revision: i64) -> rusqlite::Result<bool> {
         let changed = self.lock().execute(
             "UPDATE mythos_chats SET revision = revision + 1, sdk_id = NULL, sdk_cost_usd = NULL
-             WHERE session_id = ?1 AND revision = ?2",
+             WHERE session_id = ?1 AND revision = ?2 AND promoted = 0",
             params![id, revision],
         )?;
         Ok(changed == 1)
@@ -756,7 +775,7 @@ impl Store {
         let tx = conn.transaction()?;
         let changed = tx.execute(
             "UPDATE mythos_chats SET revision = revision + 1, sdk_id = ?3, sdk_cost_usd = ?4
-             WHERE session_id = ?1 AND revision = ?2",
+             WHERE session_id = ?1 AND revision = ?2 AND promoted = 0",
             params![
                 id,
                 revision,
@@ -1447,7 +1466,17 @@ fn read_transcript(conn: &Connection, id: &str) -> rusqlite::Result<Vec<Message>
 /// Additive, idempotent migrations for databases created by an earlier version.
 /// New tables (e.g. `digests`) go in `SCHEMA` with `IF NOT EXISTS` (run on every
 /// open); this seam is for future `ALTER TABLE ... ADD COLUMN` back-fills.
-fn migrate(_conn: &Connection) -> rusqlite::Result<()> {
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let mut columns = conn.prepare("PRAGMA table_info(mythos_chats)")?;
+    let names = columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !names.iter().any(|name| name == "promoted") {
+        conn.execute(
+            "ALTER TABLE mythos_chats ADD COLUMN promoted INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -1621,6 +1650,79 @@ mod tests {
         let meta = store.load_meta("s1").unwrap().unwrap();
         assert_eq!(meta.last_step, 3);
         assert_eq!(meta.status, SessionStatus::MaxSteps);
+    }
+
+    #[test]
+    fn promoting_legacy_mythos_chat_preserves_transcript_and_discards_checkpoint() {
+        let store = Store::open_memory().unwrap();
+        store.create_mythos_chat("legacy", "mythos-model").unwrap();
+        let transcript = [Message::user("hello"), Message::assistant("world")];
+        for (seq, message) in transcript.iter().enumerate() {
+            store.append_message("legacy", seq as i64, message).unwrap();
+        }
+        store
+            .lock()
+            .execute(
+                "UPDATE mythos_chats SET sdk_id = ?2, sdk_cost_usd = 1.25 WHERE session_id = ?1",
+                params!["legacy", Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+
+        assert!(store.mythos_chat_needs_promotion("legacy").unwrap());
+        assert!(store.promote_mythos_chat("legacy").unwrap());
+        assert!(!store.mythos_chat_needs_promotion("legacy").unwrap());
+        assert!(!store.promote_mythos_chat("legacy").unwrap());
+        assert!(store.load_mythos_chat("legacy").unwrap().is_none());
+        assert_eq!(store.load_messages("legacy").unwrap(), transcript);
+
+        let state: (i64, Option<String>, Option<f64>) = store
+            .lock()
+            .query_row(
+                "SELECT promoted, sdk_id, sdk_cost_usd FROM mythos_chats WHERE session_id = ?1",
+                ["legacy"],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (1, None, None));
+    }
+
+    #[test]
+    fn migration_marks_existing_mythos_chats_as_unpromoted() {
+        let path = std::env::temp_dir().join(format!(
+            "berserker-d4-migration-{}-{}.sqlite3",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    task TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    created TEXT NOT NULL,
+                    updated TEXT NOT NULL,
+                    last_step INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE mythos_chats (
+                    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    sdk_id TEXT,
+                    sdk_cost_usd REAL
+                 );
+                 INSERT INTO sessions
+                    (id, task, model, profile, status, created, updated, last_step)
+                 VALUES ('legacy', 'chat', 'm', 'mythos', 'done', 'now', 'now', 1);
+                 INSERT INTO mythos_chats (session_id) VALUES ('legacy');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.mythos_chat_needs_promotion("legacy").unwrap());
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

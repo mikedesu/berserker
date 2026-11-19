@@ -68,25 +68,24 @@ effort = "high"            # low | medium | high | xhigh | max
 
 ```sh
 berserker --mythos --max-cost 5 --effort low
-berserker --mythos --max-project-tool-calls 64
 berserker --mythos --max-cost 5 run "inspect the project and complete one bounded task"
 berserker --mythos --max-cost 5 hunt --goal "pursue one authorized lead" --max-iterations 3
 berserker --mythos loop "continue the bounded task" --max-wall 10m
 berserker spend
 ```
 
-The saved Mythos TUI and saved-chat resume are available; project listing/reading
-asks once per launch before excerpts leave the machine. `chat`, `repl`, and
-full-tool `run`, `loop`, `hunt`, and scheduled jobs are available. Ordinary
-tool-bearing sessions resume from their committed SQLite transcript (and digest)
-with `berserker --mythos resume <id>`; saved text chats retain their SDK-checkpoint
-resume path. Per-run cost caps survive internal sidecar restarts, and a cap/refusal
-stops autonomy without an extra settlement turn.
+Every model-facing mode uses the same Rust agent and full tool registry: bare
+interactive sessions, `chat`, `repl`, `run`, `loop`, `hunt`, `resume`, and scheduled
+jobs all expose shell, read/write/edit, grep, HTTP, context/compaction, and configured
+optional tools. `--read-only` is the explicit opt-out for `write_file`, `edit_file`,
+and `remember` (the documented shell-redirection caveat still applies).
 
-Each saved-chat reply may make up to 32 project-file tool calls across
-`list_project_files` and `read_project_file`. Override that per-reply allowance for a
-new or resumed saved Mythos chat with `--max-project-tool-calls <N>`; it does not alter
-the separate tool-step budget used by `run`, `loop`, or `hunt`.
+Bare `berserker --mythos` sessions are saved automatically and resume from their
+committed SQLite transcript (and digest) with `berserker --mythos resume <id>`.
+Legacy read-only Mythos text chats are promoted to this full-tool path on first
+resume; their completed transcript and session ID are retained, while the old
+SDK-only checkpoint is discarded. Per-run cost caps survive internal sidecar
+restarts, and a cap/refusal stops autonomy without an extra settlement turn.
 
 Mythos requests have a **30-day data-retention posture**. Assume prompts, target
 data, and tool results sent to Mythos are retained for that period. The sidecar
@@ -109,24 +108,22 @@ berserker --redacted                  # interactive, redacted livestream mode
 
 In an interactive TUI session, type `/` for the command palette (`/help`, `/skills`,
 `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a double
-Ctrl-C or `/quit`. The ordinary Mythos agent TUI (`--mythos run` or a generic
-Mythos session resume) also exposes `/goal`, `/loop`, and `/schedule`; the bare
-saved-text-chat TUI intentionally keeps its smaller chat-only palette.
+Ctrl-C or `/quit`. The Mythos TUI exposes the same full command palette and tool
+registry as every other provider, including for a bare `berserker --mythos` launch.
 
-`berserker --mythos` opens a saved text chat. Find its ID with `berserker sessions`
-and reopen it with `berserker --mythos resume <id>`. Use `--no-tui` for the plain
-terminal interface. During a reply, Ctrl-C cancels immediately. In the TUI,
-press Esc twice within two seconds to cancel. `/clear` starts a fresh chat and
-keeps the previous one in `sessions`.
-The Claude Agent SDK manages chat context. [Bridge setup](bridge/README.md)
+`berserker --mythos` opens an automatically saved full-tool agent session. Find its
+ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.
+Use `--no-tui` for the full-tool plain REPL. During a reply, Ctrl-C cancels
+immediately. In the TUI, press Esc twice within two seconds to cancel. Context
+budgeting and compaction are managed by the Rust agent. [Bridge setup](bridge/README.md)
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | *(none)* | Interactive session — TUI on a terminal, plain REPL when piped. |
-| `chat "<prompt>"` | One-shot, streamed reply. |
-| `repl` | Plain multi-turn chat. |
+| `chat "<prompt>"` | One-shot agentic reply; tools may run until it settles. |
+| `repl` | Plain full-tool multi-turn agent. |
 | `run "<task>"` | Agentic loop — the model calls tools (`shell`, read/write/edit, `grep`, `http_fetch`, …). `--session` persists it. |
 | `loop "<task>"` | Re-run a task on a budget until it or Ctrl-C stops it. |
 | `hunt --goal "<goal>"` | Autonomous goal-driven hunt; a code-owned stop engine decides continue / pivot / act / done / blocked. |

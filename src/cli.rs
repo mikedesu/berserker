@@ -1,6 +1,5 @@
 //! Command-line surface.
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -17,7 +16,7 @@ pub struct Cli {
     pub profile: Option<String>,
 
     /// Use Claude Mythos through the Claude Agent SDK bridge (same as
-    /// `--profile mythos`). A bare invocation opens a saved text chat.
+    /// `--profile mythos`). A bare invocation opens a saved full-tool session.
     #[arg(long, global = true, conflicts_with_all = ["profile", "deepseek"])]
     pub mythos: bool,
 
@@ -210,11 +209,6 @@ pub struct Cli {
     #[arg(long = "compact-at", global = true)]
     pub compact_at: Option<u64>,
 
-    /// Maximum project-file tool calls per reply in a saved Mythos chat (default 32).
-    /// Counts `list_project_files` and `read_project_file`; saved Mythos chat only.
-    #[arg(long = "max-project-tool-calls", global = true, value_name = "N")]
-    pub max_project_tool_calls: Option<NonZeroUsize>,
-
     /// Color theme: a built-in palette name (`evildojo` | `colorblind`). Overrides
     /// individual role glyphs/colors live in `~/.config/berserker/theme.toml`. Glyph-first,
     /// so output stays readable in monochrome; `NO_COLOR` is still honored.
@@ -229,12 +223,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Send a single prompt and stream the reply.
+    /// Run one agentic prompt with the full tool registry and stream the reply.
     Chat {
         /// The prompt to send.
         prompt: String,
     },
-    /// Start an interactive multi-turn chat (Ctrl-D or /exit to quit).
+    /// Start an interactive full-tool agent (Ctrl-D or /exit to quit).
     Repl,
     /// Run an agentic task: the model may call tools (shell, …) to accomplish it.
     Run {
@@ -467,12 +461,9 @@ mod tests {
     }
 
     #[test]
-    fn project_tool_call_limit_is_positive() {
-        let cli = Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "64"])
-            .unwrap();
-        assert_eq!(cli.max_project_tool_calls.map(NonZeroUsize::get), Some(64));
+    fn retired_saved_chat_limit_flag_is_rejected() {
         assert!(
-            Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "0",])
+            Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "64"])
                 .is_err()
         );
     }

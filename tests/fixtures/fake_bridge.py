@@ -6,6 +6,7 @@ tests can assert the Rust side's history and tool handling:
 - "Replay..." or a replayed transcript -> "replayed" (a restarted session)
 - "use-tool"            -> one tool_call + tools_pending, then echoes the result
 - "use-two-tools"       -> two tool_calls + tools_pending, then echoes both
+- "d4 write <path>"     -> write_file then edit_file, or reports read-only
 - "inspect project"     -> list the root, read src/main.rs, then echo the excerpt
 - "read fixture <path>" -> one scoped read, echoing the result or error
 - "inspect past project file limit" -> request enough reads to trigger wrap-up
@@ -26,6 +27,7 @@ TEXT_SESSION = "42f89cee-0c10-478e-8968-e3f3900642e3"
 PROJECT_TOOLS = {"list_project_files", "read_project_file"}
 CONTEXT_WINDOW = 0
 PROJECT_TOOL_CALL_LIMIT = 32
+D4_PATH = ""
 
 
 def emit(kind: str, **fields: object) -> None:
@@ -69,7 +71,7 @@ def finish_tool_turn(ids: list[str]) -> None:
 
 
 def main() -> int:
-    global MODE, RESULTS, CONTEXT_WINDOW, PROJECT_TOOL_CALL_LIMIT
+    global MODE, RESULTS, CONTEXT_WINDOW, PROJECT_TOOL_CALL_LIMIT, D4_PATH
     turns = 0
     resumed = False
     wrap_up = False
@@ -176,6 +178,28 @@ def main() -> int:
                 if all(key in RESULTS for key in ("c1", "c2")):
                     MODE = "idle"
                     finish_tool_turn(["c1", "c2"])
+            elif MODE == "d4-write" and call_id == "d4-write":
+                if request.get("is_error"):
+                    emit("error", message="d4 write failed", fatal=True)
+                    return 1
+                MODE = "d4-edit"
+                tool_call(
+                    "d4-edit",
+                    "edit_file",
+                    {
+                        "path": D4_PATH,
+                        "old_string": "before",
+                        "new_string": "after",
+                    },
+                )
+                emit("tools_pending", count=1)
+            elif MODE == "d4-edit" and call_id == "d4-edit":
+                if request.get("is_error"):
+                    emit("error", message="d4 edit failed", fatal=True)
+                    return 1
+                MODE = "idle"
+                emit("text_delta", text="write and edit complete")
+                turn_done()
             elif MODE in {"autonomy-progress", "autonomy-park"}:
                 expected = "progress" if MODE == "autonomy-progress" else "park"
                 if call_id != expected:
@@ -315,9 +339,24 @@ def main() -> int:
             MODE = "waiting-for-interrupt"
             emit("text_delta", text="partial answer")
         elif text.startswith("Replay") or text.startswith("The conversation so far"):
-            suffix = f":allowance:{max_budget}" if "allowance" in text else ""
-            emit("text_delta", text=f"replayed{suffix}")
-            turn_done()
+            final_user = text.rstrip().rsplit("USER: ", 1)[-1].strip()
+            if final_user.startswith("d4 write "):
+                if "write_file" not in TOOLS or "edit_file" not in TOOLS:
+                    emit("text_delta", text="write tools unavailable")
+                    turn_done()
+                    continue
+                D4_PATH = final_user.removeprefix("d4 write ").strip()
+                MODE = "d4-write"
+                tool_call(
+                    "d4-write",
+                    "write_file",
+                    {"path": D4_PATH, "content": "before"},
+                )
+                emit("tools_pending", count=1)
+            else:
+                suffix = f":allowance:{max_budget}" if "allowance" in text else ""
+                emit("text_delta", text=f"replayed{suffix}")
+                turn_done()
         elif text == "inspect project" or text.startswith(("read fixture ", "read and wait ")):
             if TOOLS != PROJECT_TOOLS:
                 emit("text_delta", text="project tools unavailable")
@@ -355,6 +394,19 @@ def main() -> int:
             tool_call("c1", "shell", {"command": "echo hi"})
             tool_call("c2", "read_file", {"path": "README.md"})
             emit("tools_pending", count=2)
+        elif text.startswith("d4 write "):
+            if "write_file" not in TOOLS or "edit_file" not in TOOLS:
+                emit("text_delta", text="write tools unavailable")
+                turn_done()
+                continue
+            D4_PATH = text.removeprefix("d4 write ").strip()
+            MODE = "d4-write"
+            tool_call(
+                "d4-write",
+                "write_file",
+                {"path": D4_PATH, "content": "before"},
+            )
+            emit("tools_pending", count=1)
         elif text.startswith("cost-cap"):
             emit("text_delta", text="spent")
             turn_done(

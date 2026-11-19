@@ -1916,8 +1916,13 @@ pub async fn run<P: Provider>(
     if let Some(note) = &project_context_note {
         app.push_note_conv(note);
     }
-    // Show the operator's seed task in the transcript.
-    if let Some(seed) = messages.last().and_then(|m| m.content.as_deref())
+    // Show the operator's seed task in the transcript. A settled resumed
+    // transcript ends in an assistant turn, so it opens idle instead of
+    // mis-rendering that answer as a new user prompt and re-running it.
+    if let Some(seed) = messages
+        .last()
+        .filter(|message| message.role == "user")
+        .and_then(|message| message.content.as_deref())
         && !seed.is_empty()
     {
         app.push_user(seed);
@@ -1936,7 +1941,7 @@ pub async fn run<P: Provider>(
     // default mode is Running (for the seed-task path, which runs a turn immediately);
     // with no seed we must flip to Idle up front, or the input editor stays hidden and
     // keys are classified as Running no-ops (a frozen-looking TUI).
-    let mut pending_turn = !messages.is_empty();
+    let mut pending_turn = transcript_needs_turn(messages);
     if !pending_turn {
         app.mode = Mode::Idle;
     }
@@ -2600,6 +2605,12 @@ pub async fn run<P: Provider>(
     Ok(summary)
 }
 
+fn transcript_needs_turn(messages: &[Message]) -> bool {
+    messages
+        .last()
+        .is_some_and(|message| message.role != "assistant")
+}
+
 pub struct ChatTuiConfig {
     pub markdown: bool,
     pub show_thinking: bool,
@@ -3197,6 +3208,17 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn settled_resume_opens_idle_but_unanswered_boundary_runs() {
+        assert!(!transcript_needs_turn(&[]));
+        assert!(!transcript_needs_turn(&[
+            Message::user("hello"),
+            Message::assistant("done"),
+        ]));
+        assert!(transcript_needs_turn(&[Message::user("continue")]));
+        assert!(transcript_needs_turn(&[Message::tool("call-1", "result")]));
     }
 
     #[test]

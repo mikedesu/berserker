@@ -14,14 +14,12 @@ mod cli;
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write as _};
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use futures_util::StreamExt;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
@@ -34,11 +32,10 @@ use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
 use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
-use berserker::mythos_chat::MythosChat;
 use berserker::pricing;
 use berserker::provider::{
-    AnyProvider, BridgeConfig, FinishReason, Message, MythosBridge, OpenAiCompatible, Profile,
-    Provider, StreamEvent, ToolChoice, Usage, resolve_workspace_id,
+    AnyProvider, BridgeConfig, Message, MythosBridge, OpenAiCompatible, Profile, Usage,
+    resolve_workspace_id,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::sandbox::{self, WriteSandbox};
@@ -132,11 +129,6 @@ async fn run() -> Result<()> {
             anyhow::bail!("--effort applies only to --mythos");
         }
     }
-    validate_project_tool_call_command(
-        cli.max_project_tool_calls,
-        cfg.profile,
-        cli.command.as_ref(),
-    )?;
     let stream = !cli.no_stream;
 
     // Install the active theme (Phase 6a) before anything renders or the redactor is built:
@@ -183,27 +175,22 @@ async fn run() -> Result<()> {
     // Bare `berserker` (no subcommand) ⇒ an interactive session: the full-screen TUI on a
     // terminal, or the plain REPL when piped / `--no-tui`. (clap errored before; running
     // the tool with no args should just start a chat.)
-    let chat_tui = use_tui.then_some(!cli.no_markdown);
     let command = match cli.command {
         Some(c) => c,
-        None if cfg.profile == Profile::Mythos => {
-            let chat = apply_project_tool_call_limit(
-                MythosChat::create(mythos_bridge_config(&cfg)?, open_store()?)?,
-                cli.max_project_tool_calls,
-            );
-            return run_saved_mythos_chat(
-                chat,
-                &cfg,
-                None,
-                display,
-                channel,
-                chat_tui,
-                cli.log.as_deref(),
-            )
-            .await;
-        }
         None => {
             let provider = build_provider(&cfg)?;
+            // Bare Mythos has always been an automatically saved conversation.
+            // Keep that contract while using the ordinary full-tool agent path.
+            let persist = if cfg.profile == Profile::Mythos {
+                let store = open_store()?;
+                let id = create_interactive_session(&store, &cfg)?;
+                if !display.quiet {
+                    eprintln!("[session] {id} — resume with: berserker --mythos resume {id}");
+                }
+                Some((store, id, 0usize))
+            } else {
+                None
+            };
             if use_tui {
                 run_agent(
                     provider,
@@ -219,11 +206,27 @@ async fn run() -> Result<()> {
                         markdown: !cli.no_markdown,
                         log_path: cli.log.clone(),
                     },
-                    None,
+                    persist,
                 )
                 .await?;
             } else {
-                run_repl(&provider, &cfg, stream, &channel).await?;
+                run_agent_repl(
+                    provider,
+                    &cfg,
+                    Vec::new(),
+                    RunOpts {
+                        display,
+                        prompted: cli.prompted,
+                        remember: !cli.no_remember,
+                        read_only: cli.read_only,
+                        channel: channel.clone(),
+                        tui: false,
+                        markdown: false,
+                        log_path: cli.log.clone(),
+                    },
+                    persist,
+                )
+                .await?;
             }
             return Ok(());
         }
@@ -231,16 +234,44 @@ async fn run() -> Result<()> {
 
     match command {
         Commands::Chat { prompt } => {
-            tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "chat");
             let provider = build_provider(&cfg)?;
-            channel.note_operator_input(&prompt);
-            let outcome =
-                stream_turn(&provider, &[Message::user(prompt)], stream, &channel).await?;
-            report_usage(&cfg, outcome.usage);
+            run_agent(
+                provider,
+                &cfg,
+                vec![Message::user(prompt)],
+                RunOpts {
+                    display,
+                    prompted: cli.prompted,
+                    remember: !cli.no_remember,
+                    read_only: cli.read_only,
+                    channel: channel.clone(),
+                    tui: false,
+                    markdown: false,
+                    log_path: cli.log.clone(),
+                },
+                None,
+            )
+            .await?;
         }
         Commands::Repl => {
             let provider = build_provider(&cfg)?;
-            run_repl(&provider, &cfg, stream, &channel).await?;
+            run_agent_repl(
+                provider,
+                &cfg,
+                Vec::new(),
+                RunOpts {
+                    display,
+                    prompted: cli.prompted,
+                    remember: !cli.no_remember,
+                    read_only: cli.read_only,
+                    channel: channel.clone(),
+                    tui: false,
+                    markdown: false,
+                    log_path: cli.log.clone(),
+                },
+                None,
+            )
+            .await?;
         }
         Commands::Run { task, session } => {
             let provider = build_provider(&cfg)?;
@@ -345,24 +376,19 @@ async fn run() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("no session with id '{id}' (see: berserker sessions)")
                 })?;
-            let saved_chat = store.is_mythos_chat(&id).context("checking session type")?;
-            let route = resume_route(cfg.profile, &meta.profile, saved_chat, &id)?;
-            validate_resumed_project_tool_call_limit(cli.max_project_tool_calls, route)?;
-            if route == ResumeRoute::SavedMythosChat {
-                let chat = apply_project_tool_call_limit(
-                    MythosChat::resume(mythos_bridge_config(&cfg)?, store, id, &meta.model)?,
-                    cli.max_project_tool_calls,
-                );
-                return run_saved_mythos_chat(
-                    chat,
-                    &cfg,
-                    instruction,
-                    display,
-                    channel,
-                    chat_tui,
-                    cli.log.as_deref(),
-                )
-                .await;
+            resume_route(cfg.profile, &meta.profile, &id)?;
+            let promoted = if store
+                .mythos_chat_needs_promotion(&id)
+                .context("checking legacy Mythos session state")?
+            {
+                store
+                    .promote_mythos_chat(&id)
+                    .context("promoting saved Mythos chat")?
+            } else {
+                false
+            };
+            if promoted && !display.quiet {
+                eprintln!("[session] promoted legacy Mythos chat {id} to the full-tool agent path");
             }
             let mut messages = store.load_messages(&id).context("loading transcript")?;
             let persisted = messages.len();
@@ -377,27 +403,31 @@ async fn run() -> Result<()> {
             for turn in settle_parked_on_resume(&store, &id).await {
                 messages.push(turn);
             }
+            let has_instruction = instruction.is_some();
             if let Some(instr) = instruction {
                 messages.push(Message::user(instr));
             }
             let provider = build_provider(&cfg)?;
-            run_agent(
-                provider,
-                &cfg,
-                messages,
-                RunOpts {
-                    display,
-                    prompted: cli.prompted,
-                    remember: !cli.no_remember,
-                    read_only: cli.read_only,
-                    channel: channel.clone(),
-                    tui: !cli.no_tui,
-                    markdown: !cli.no_markdown,
-                    log_path: cli.log.clone(),
-                },
-                Some((store, id, persisted)),
-            )
-            .await?;
+            let opts = RunOpts {
+                display,
+                prompted: cli.prompted,
+                remember: !cli.no_remember,
+                read_only: cli.read_only,
+                channel: channel.clone(),
+                tui: !cli.no_tui,
+                markdown: !cli.no_markdown,
+                log_path: cli.log.clone(),
+            };
+            // With no instruction, resume is an interactive conversation. On a
+            // terminal the normal TUI opens idle for a settled transcript; the
+            // plain path needs its own full-agent REPL instead of issuing a
+            // provider call against an already-completed exchange.
+            if !use_tui && !has_instruction {
+                run_agent_repl(provider, &cfg, messages, opts, Some((store, id, persisted)))
+                    .await?;
+            } else {
+                run_agent(provider, &cfg, messages, opts, Some((store, id, persisted))).await?;
+            }
         }
         Commands::Sessions => print_sessions(&open_store()?)?,
         Commands::Spend { session, all } => run_spend(session.as_deref(), all)?,
@@ -458,65 +488,10 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResumeRoute {
-    SavedMythosChat,
-    Transcript,
-}
-
-const PROJECT_TOOL_CALL_LIMIT_ROUTE_ERROR: &str = "--max-project-tool-calls applies only to a bare saved Mythos chat or `berserker --mythos resume <saved-chat-id>`";
-
-/// Reject a global saved-chat-only option before unrelated commands can silently
-/// ignore it. A resume is checked again after its persisted session kind is known.
-fn validate_project_tool_call_command(
-    limit: Option<NonZeroUsize>,
-    profile: Profile,
-    command: Option<&Commands>,
-) -> Result<()> {
-    anyhow::ensure!(
-        limit.is_none()
-            || profile == Profile::Mythos
-                && matches!(command, None | Some(Commands::Resume { .. })),
-        PROJECT_TOOL_CALL_LIMIT_ROUTE_ERROR
-    );
-    Ok(())
-}
-
-fn validate_resumed_project_tool_call_limit(
-    limit: Option<NonZeroUsize>,
-    route: ResumeRoute,
-) -> Result<()> {
-    anyhow::ensure!(
-        limit.is_none() || route == ResumeRoute::SavedMythosChat,
-        PROJECT_TOOL_CALL_LIMIT_ROUTE_ERROR
-    );
-    Ok(())
-}
-
-fn apply_project_tool_call_limit(chat: MythosChat, limit: Option<NonZeroUsize>) -> MythosChat {
-    match limit {
-        Some(limit) => chat.with_max_project_tool_calls(limit),
-        None => chat,
-    }
-}
-
-/// Select the recovery authority before building a provider. Saved Mythos chats
-/// alone may use their transactionally-bound SDK checkpoint; every ordinary
-/// run/loop/hunt session replays the committed SQLite transcript and digest.
-fn resume_route(
-    active: Profile,
-    stored_profile: &str,
-    saved_mythos_chat: bool,
-    id: &str,
-) -> Result<ResumeRoute> {
-    if saved_mythos_chat {
-        anyhow::ensure!(
-            active == Profile::Mythos,
-            "session {id} is a saved Mythos chat; resume it with `berserker --mythos resume {id}`"
-        );
-        return Ok(ResumeRoute::SavedMythosChat);
-    }
-
+/// Every resumable session now replays its committed SQLite transcript through
+/// the ordinary full-tool agent. Legacy saved Mythos chats are promoted by the
+/// caller after this provider-profile check.
+fn resume_route(active: Profile, stored_profile: &str, id: &str) -> Result<()> {
     anyhow::ensure!(
         active.as_str() == stored_profile,
         "session {id} uses provider profile '{stored_profile}'; resume it with {}",
@@ -526,7 +501,15 @@ fn resume_route(
             format!("`berserker --profile {stored_profile} resume {id}`")
         }
     );
-    Ok(ResumeRoute::Transcript)
+    Ok(())
+}
+
+fn create_interactive_session(store: &Store, cfg: &Config) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    store
+        .create_session(&id, "Interactive chat", &cfg.model, cfg.profile.as_str())
+        .context("creating interactive session")?;
+    Ok(id)
 }
 
 /// The cap actually enforced this run: the smaller of the per-run cap and the
@@ -707,134 +690,6 @@ fn make_channel(
     Ok(Arc::new(RedactionChannel::new(redactor, style, redacted)))
 }
 
-/// Result of streaming one assistant turn to the terminal.
-struct TurnOutcome {
-    content: String,
-    usage: Option<Usage>,
-    cancelled: bool,
-}
-
-/// Stream one completion. The answer goes to stdout — live when `stream`, or
-/// buffered and printed once at the end when not. Reasoning goes to stderr.
-/// Cancellable with Ctrl-C. Used by `chat`/`repl`, which advertise no tools.
-///
-/// When `channel` is redacting, output is **forced to buffer** (token-by-token
-/// streaming can't be safely redacted — a sensitive token could split across two
-/// chunks) and the complete reasoning block and answer are redacted before they
-/// are shown. The returned `content` stays **raw** — history/model fidelity is
-/// never redacted; only the display is.
-async fn stream_turn(
-    provider: &AnyProvider,
-    messages: &[Message],
-    stream: bool,
-    channel: &RedactionChannel,
-) -> Result<TurnOutcome> {
-    let mut events = provider
-        .chat_stream(messages, &[], ToolChoice::Auto)
-        .await
-        .context("starting completion stream")?;
-
-    // Redaction forces buffering so a token can never leak split across chunks.
-    let live_reasoning = !channel.is_on();
-    let live_content = stream && !channel.is_on();
-
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut usage = None;
-    let mut cancelled = false;
-    let mut in_reasoning = false;
-
-    let ctrlc = tokio::signal::ctrl_c();
-    tokio::pin!(ctrlc);
-
-    let mut out = std::io::stdout();
-    loop {
-        tokio::select! {
-            item = events.next() => match item {
-                Some(Ok(StreamEvent::Reasoning(r))) => {
-                    if live_reasoning {
-                        if !in_reasoning {
-                            eprint!("[thinking] ");
-                            in_reasoning = true;
-                        }
-                        eprint!("{r}");
-                        let _ = std::io::stderr().flush();
-                    } else {
-                        reasoning.push_str(&r); // buffered, masked + emitted whole below
-                    }
-                }
-                Some(Ok(StreamEvent::Content(c))) => {
-                    if in_reasoning {
-                        eprintln!();
-                        in_reasoning = false;
-                    }
-                    content.push_str(&c);
-                    if live_content {
-                        let _ = write!(out, "{c}");
-                        let _ = out.flush();
-                    }
-                }
-                Some(Ok(StreamEvent::Usage(u))) => usage = Some(u),
-                Some(Ok(StreamEvent::Cost { spent_usd, cap_usd, warning_percent })) => {
-                    if let Some(percent) = warning_percent {
-                        eprintln!(
-                            "[cost] {percent}% of cap — ${spent_usd:.2} of ${:.2}",
-                            cap_usd.unwrap_or(0.0)
-                        );
-                    }
-                }
-                Some(Ok(StreamEvent::Context { .. })) => {}
-                Some(Ok(StreamEvent::Refusal { category })) => {
-                    eprintln!("[refusal] model refused (category: {category})");
-                }
-                Some(Ok(StreamEvent::Finish(reason))) => {
-                    if reason == FinishReason::Length {
-                        tracing::warn!("response truncated (finish=length)");
-                    }
-                    if reason == FinishReason::CostCap {
-                        eprintln!("[cost] cap reached — stopping this turn");
-                    }
-                }
-                // No tools are advertised on this path; ignore any stray call.
-                Some(Ok(StreamEvent::ToolCallDelta { .. })) => {}
-                Some(Err(e)) => {
-                    let _ = writeln!(out);
-                    return Err(anyhow::Error::new(e)).context("while streaming completion");
-                }
-                None => break,
-            },
-            _ = &mut ctrlc => {
-                cancelled = true;
-                eprintln!("\n[cancelled]");
-                break;
-            }
-        }
-    }
-    if in_reasoning {
-        eprintln!();
-    }
-    // Buffered reasoning (redacted mode): emit the whole block, masked, as one
-    // `[thinking] … [/thinking]` so a split token can't leak.
-    if !live_reasoning && !cancelled && !reasoning.is_empty() {
-        eprintln!(
-            "[thinking]\n{}\n[/thinking]",
-            channel.render(reasoning.trim_end())
-        );
-    }
-    if !live_content && !cancelled {
-        // Buffered: print the whole answer at once (redacted in redacted mode).
-        let _ = write!(out, "{}", channel.render(&content));
-    }
-    let _ = writeln!(out); // newline after the answer
-    let _ = out.flush();
-
-    Ok(TurnOutcome {
-        content,
-        usage,
-        cancelled,
-    })
-}
-
 fn report_usage(cfg: &Config, usage: Option<Usage>) {
     if let Some(u) = usage {
         let cost = pricing::estimate_usd(&cfg.model, &u)
@@ -848,217 +703,231 @@ fn report_usage(cfg: &Config, usage: Option<Usage>) {
     }
 }
 
-/// Interactive multi-turn chat. History lives in memory; Ctrl-C cancels the
-/// current generation; Ctrl-D or `/exit` quits; `/reset` clears history.
-async fn run_repl(
-    provider: &AnyProvider,
+/// Plain interactive driver over the same full [`Agent`] used by `run`, the TUI,
+/// and autonomy. It owns stdin between turns, so out-of-workspace `Ask` decisions
+/// use the denying approver; in-workspace writes remain silent and fully enabled.
+async fn run_agent_repl(
+    provider: AnyProvider,
     cfg: &Config,
-    stream: bool,
-    channel: &RedactionChannel,
+    mut messages: Vec<Message>,
+    opts: RunOpts,
+    persist: Option<(Store, String, usize)>,
 ) -> Result<()> {
-    eprintln!(
-        "berserker repl — profile={} model={}. /exit or Ctrl-D to quit, /reset to clear.",
-        cfg.profile.as_str(),
-        cfg.model
-    );
-    let mut history: Vec<Message> = Vec::new();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-
-    loop {
-        eprint!("\nberserker> ");
-        let _ = std::io::stderr().flush();
-
-        let line = match lines.next_line().await? {
-            Some(l) => l,
-            None => {
-                eprintln!();
-                break; // EOF (Ctrl-D)
-            }
-        };
-        let input = line.trim();
-        match input {
-            "" => continue,
-            "/exit" | "/quit" => break,
-            "/reset" => {
-                history.clear();
-                eprintln!("[history cleared]");
-                continue;
-            }
-            _ => {}
-        }
-
-        history.push(Message::user(input.to_string()));
-        channel.note_operator_input(input);
-        let outcome = stream_turn(provider, &history, stream, channel).await?;
-        if !outcome.cancelled && !outcome.content.is_empty() {
-            history.push(Message::assistant(outcome.content.clone()));
-        } else {
-            // Cancelled or empty — drop the user turn so history stays coherent.
-            history.pop();
-        }
-        report_usage(cfg, outcome.usage);
+    let RunOpts {
+        display,
+        prompted,
+        remember,
+        read_only,
+        channel,
+        tui: _,
+        markdown: _,
+        log_path,
+    } = opts;
+    tracing::info!(profile = cfg.profile.as_str(), model = %cfg.model, "repl (agentic)");
+    let cost_cap_usd = provider.cost_cap_usd();
+    let discovered = discover_skills(cfg);
+    let telegram = connect_telegram(cfg).await;
+    let notifier = Notifier::new(telegram.clone(), "repl");
+    if let Some((_, id, _)) = &persist {
+        provider.set_session_id(id);
     }
-    Ok(())
-}
+    let (mut agent, _) = build_agent(
+        provider,
+        cfg,
+        AgentBuild {
+            prompted,
+            remember,
+            read_only,
+            stdin_approval: false,
+            loop_note: None,
+            park: None,
+            skills: discovered,
+            telegram,
+        },
+    )?;
 
-async fn run_saved_mythos_chat(
-    mut chat: MythosChat,
-    cfg: &Config,
-    first_prompt: Option<String>,
-    display: DisplayOpts,
-    channel: Arc<RedactionChannel>,
-    tui_markdown: Option<bool>,
-    log_path: Option<&std::path::Path>,
-) -> Result<()> {
-    anyhow::ensure!(
-        first_prompt
-            .as_deref()
-            .is_none_or(|text| !text.trim().is_empty()),
-        "enter a message for Mythos"
-    );
-    let log = log_path
-        .map(|path| LogSink::open(path, channel.clone(), &cfg.model))
-        .transpose()?;
-    let result = if let Some(markdown) = tui_markdown {
-        berserker::tui::run_mythos_chat(
-            &mut chat,
-            first_prompt,
-            berserker::tui::ChatTuiConfig {
-                markdown,
-                show_thinking: !display.no_thinking && !display.quiet,
-                channel,
-                model: cfg.model.clone(),
-                log,
-                history_path: input_history_path(),
-            },
-        )
-        .await
-        .map(|usage| {
-            if !display.quiet && usage.total_tokens > 0 {
-                report_usage(cfg, Some(usage));
-            }
-        })
-    } else {
-        run_mythos_terminal(&mut chat, cfg, first_prompt, display, channel, log).await
+    let mut recorder: Option<Arc<dyn Recorder>> = None;
+    if let Some((store, id, persisted)) = &persist {
+        for (seq, message) in messages.iter().enumerate().skip(*persisted) {
+            store
+                .append_message(id, seq as i64, message)
+                .with_context(|| format!("persisting seed message {seq}"))?;
+        }
+        store
+            .set_status(id, SessionStatus::Running)
+            .context("marking session running")?;
+        let sqlite: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+            store.clone(),
+            id.clone(),
+            messages.len() as i64,
+        ));
+        agent = agent.with_recorder(sqlite.clone());
+        recorder = Some(sqlite);
+        if let Some(digest) = store.latest_digest(id).ok().flatten() {
+            let covers = (digest.covers_through + 1).max(0) as usize;
+            agent = agent.with_fold(
+                covers,
+                Message::user(berserker::prompt::wrap_digest(&digest.text)),
+            );
+        }
+        if let Err(error) = store.snapshot_body(&effective_body(), None) {
+            tracing::warn!(error = %error, "failed to snapshot prompt body");
+        }
+    }
+
+    for message in &messages {
+        if message.role == "user"
+            && let Some(content) = message.content.as_deref()
+        {
+            channel.note_operator_input(content);
+        }
+    }
+    let mut log = match &log_path {
+        Some(path) => Some(LogSink::open(path, channel.clone(), &cfg.model)?),
+        None => None,
     };
-    chat.close().await;
-    if !display.quiet {
-        let id = chat.id();
-        eprintln!("[session] {id} saved · run berserker --mythos resume {id} to continue");
-    }
-    result
-}
-
-async fn run_mythos_terminal(
-    chat: &mut MythosChat,
-    cfg: &Config,
-    first_prompt: Option<String>,
-    display: DisplayOpts,
-    channel: Arc<RedactionChannel>,
-    mut log: Option<LogSink>,
-) -> Result<()> {
-    for message in chat.messages().iter().step_by(2) {
-        if let Some(text) = &message.content {
-            channel.note_operator_input(text);
-        }
-    }
-    if let Some(prompt) = first_prompt {
-        return run_mythos_terminal_turn(chat, cfg, &prompt, display, &channel, log.as_mut()).await;
-    }
     if !display.quiet {
         eprintln!(
-            "[session] {} · /exit or Ctrl-D to quit, /reset to start a new chat",
-            chat.id()
+            "berserker repl — profile={} model={}. Full tools enabled{}. /exit or Ctrl-D to quit, /reset to clear.",
+            cfg.profile.as_str(),
+            cfg.model,
+            if read_only {
+                " (read-only override)"
+            } else {
+                ""
+            }
         );
     }
+
+    // A crash may leave a user/tool turn unanswered. Settle that boundary before
+    // asking for more input; a completed assistant exchange opens idle.
+    let mut pending_turn = messages
+        .last()
+        .is_some_and(|message| message.role != "assistant");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
+        if pending_turn {
+            pending_turn = false;
+            let mut sink = TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
+            let outcome = if let Some(log) = log.as_mut() {
+                let mut tee = TeeSink {
+                    display: &mut sink,
+                    log,
+                };
+                tokio::select! {
+                    result = agent.run(&mut messages, &mut tee) => Some(result?),
+                    _ = tokio::signal::ctrl_c() => None,
+                }
+            } else {
+                tokio::select! {
+                    result = agent.run(&mut messages, &mut sink) => Some(result?),
+                    _ = tokio::signal::ctrl_c() => None,
+                }
+            };
+            sink.finish();
+            let Some(outcome) = outcome else {
+                if !display.quiet {
+                    eprintln!("[cancelled]");
+                }
+                continue;
+            };
+            if let Some(log) = log.as_mut() {
+                log.log_tokens(&outcome.usage, &cfg.model);
+                log.flush_turn();
+            }
+            if let Some((store, id, _)) = &persist {
+                let status = session_status(outcome.stop);
+                store
+                    .set_status(id, status)
+                    .context("finalizing session status")?;
+                store
+                    .set_last_step(id, outcome.steps as i64)
+                    .context("finalizing session step")?;
+            }
+            report_agent_stop(&outcome, cost_cap_usd, &notifier).await;
+            if !display.quiet {
+                report_usage(cfg, Some(outcome.usage));
+            }
+        }
+
         if !display.quiet {
             eprint!("\nberserker> ");
             let _ = std::io::stderr().flush();
         }
         let Some(line) = lines.next_line().await? else {
+            if !display.quiet {
+                eprintln!();
+            }
             break;
         };
-        match line.trim() {
-            "" => {}
+        let input = line.trim();
+        match input {
+            "" => continue,
             "/exit" | "/quit" => break,
             "/reset" | "/clear" => {
-                chat.reset().await?;
+                messages.clear();
                 if !display.quiet {
-                    eprintln!("[session] {} · new chat", chat.id());
+                    eprintln!("[history cleared for this process]");
                 }
+                continue;
             }
-            "/compact" => eprintln!("The Claude Agent SDK manages context for Mythos chat."),
-            prompt => {
-                if let Err(error) =
-                    run_mythos_terminal_turn(chat, cfg, prompt, display, &channel, log.as_mut())
-                        .await
-                {
-                    eprintln!("{}", channel.render(&format!("[error] {error:#}")));
-                    chat.close().await;
-                }
-            }
+            _ => {}
         }
+        channel.note_operator_input(input);
+        if let Some(log) = log.as_mut() {
+            log.log_user(input);
+        }
+        let message = Message::user(input.to_owned());
+        if let Some(recorder) = &recorder {
+            recorder.on_message(&message);
+        }
+        messages.push(message);
+        pending_turn = true;
+    }
+    if let Some((_, id, _)) = &persist
+        && !display.quiet
+    {
+        eprintln!("[session] {id} saved — resume with: berserker resume {id}");
     }
     Ok(())
 }
 
-async fn run_mythos_terminal_turn(
-    chat: &mut MythosChat,
-    cfg: &Config,
-    prompt: &str,
-    display: DisplayOpts,
-    channel: &Arc<RedactionChannel>,
-    mut log: Option<&mut LogSink>,
-) -> Result<()> {
-    channel.note_operator_input(prompt);
-    let mut terminal = TtySink::new(display, channel.clone());
-    let outcome = if let Some(log) = log.as_deref_mut() {
-        log.log_user(prompt);
-        let mut sink = TeeSink {
-            display: &mut terminal,
-            log,
-        };
-        mythos_turn_or_interrupt(chat, prompt, &mut sink).await
-    } else {
-        mythos_turn_or_interrupt(chat, prompt, &mut terminal).await
-    };
-    if !matches!(&outcome, Ok(Some(_))) {
-        terminal.answer.clear();
-        terminal.reasoning.clear();
+fn session_status(stop: StopReason) -> SessionStatus {
+    match stop {
+        StopReason::Done => SessionStatus::Done,
+        StopReason::MaxSteps => SessionStatus::MaxSteps,
+        StopReason::CostCap => SessionStatus::CostCap,
+        StopReason::Refused => SessionStatus::Refused,
     }
-    terminal.finish();
-    if let Some(log) = log {
-        if let Ok(Some(outcome)) = &outcome {
-            log.log_tokens(&outcome.usage, &cfg.model);
-        }
-        log.flush_turn();
-    }
-    if let Some(outcome) = outcome? {
-        if !display.quiet && outcome.stop == StopReason::CostCap {
-            eprintln!("[cost] cap reached — stopping this turn");
-        }
-        if !display.quiet {
-            report_usage(cfg, Some(outcome.usage));
-        }
-    } else if !display.quiet {
-        eprintln!("[cancelled]");
-    }
-    Ok(())
 }
 
-async fn mythos_turn_or_interrupt(
-    chat: &mut MythosChat,
-    prompt: &str,
-    sink: &mut dyn EventSink,
-) -> Result<Option<RunOutcome>> {
-    tokio::select! {
-        result = chat.turn(prompt, sink) => result.map(Some),
-        _ = tokio::signal::ctrl_c() => {
-            chat.cancel(sink).await;
-            Ok(None)
+async fn report_agent_stop(outcome: &RunOutcome, cost_cap_usd: Option<f64>, notifier: &Notifier) {
+    match outcome.stop {
+        StopReason::MaxSteps => eprintln!(
+            "[stopped] reached the tool-step budget after {} steps",
+            outcome.steps
+        ),
+        StopReason::CostCap => {
+            let reason = cost_stop_line(outcome.cost_usd, cost_cap_usd);
+            eprintln!("{reason}");
+            notifier
+                .send(NotifyEvent::Ended {
+                    reason,
+                    findings: 0,
+                })
+                .await;
         }
+        StopReason::Refused => {
+            let reason = refusal_stop_line(outcome.refusal.as_deref());
+            eprintln!("{reason}");
+            notifier
+                .send(NotifyEvent::Ended {
+                    reason,
+                    findings: 0,
+                })
+                .await;
+        }
+        StopReason::Done => {}
     }
 }
 
@@ -1282,12 +1151,7 @@ async fn run_agent(
     }
 
     if let Some((store, id, _)) = &persist {
-        let status = match outcome.stop {
-            StopReason::Done => SessionStatus::Done,
-            StopReason::MaxSteps => SessionStatus::MaxSteps,
-            StopReason::CostCap => SessionStatus::CostCap,
-            StopReason::Refused => SessionStatus::Refused,
-        };
+        let status = session_status(outcome.stop);
         store
             .set_status(id, status)
             .context("finalizing session status")?;
@@ -1296,32 +1160,7 @@ async fn run_agent(
             .context("finalizing session step")?;
     }
 
-    if outcome.stop == StopReason::MaxSteps {
-        eprintln!(
-            "[stopped] reached the tool-step budget after {} steps",
-            outcome.steps
-        );
-    }
-    if outcome.stop == StopReason::CostCap {
-        let reason = cost_stop_line(outcome.cost_usd, cost_cap_usd);
-        eprintln!("{reason}");
-        run_notifier
-            .send(NotifyEvent::Ended {
-                reason,
-                findings: 0,
-            })
-            .await;
-    }
-    if outcome.stop == StopReason::Refused {
-        let reason = refusal_stop_line(outcome.refusal.as_deref());
-        eprintln!("{reason}");
-        run_notifier
-            .send(NotifyEvent::Ended {
-                reason,
-                findings: 0,
-            })
-            .await;
-    }
+    report_agent_stop(&outcome, cost_cap_usd, &run_notifier).await;
     if let Some((_, id, _)) = &persist {
         eprintln!("[session] {id} saved — resume with: berserker resume {id}");
     }
@@ -4050,6 +3889,169 @@ mod tests {
         Ok(AnyProvider::Mythos(MythosBridge::new(bridge)))
     }
 
+    struct QuietSink;
+    impl EventSink for QuietSink {}
+
+    async fn run_d4_file_fixture(read_only: bool, path: &std::path::Path) -> Vec<Message> {
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let (agent, _) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only,
+                stdin_approval: false,
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+            },
+        )
+        .unwrap();
+        let mut messages = vec![Message::user(format!("d4 write {}", path.display()))];
+        agent.run(&mut messages, &mut QuietSink).await.unwrap();
+        messages
+    }
+
+    #[tokio::test]
+    async fn standard_agent_dispatches_write_and_edit_unless_read_only() {
+        let writable = std::env::temp_dir().join(format!(
+            "berserker-d4-write-{}-{}.txt",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let messages = run_d4_file_fixture(false, &writable).await;
+        assert_eq!(std::fs::read_to_string(&writable).unwrap(), "after");
+        let called = messages
+            .iter()
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .map(|call| call.function.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(called, ["write_file", "edit_file"]);
+        std::fs::remove_file(&writable).unwrap();
+
+        let blocked = std::env::temp_dir().join(format!(
+            "berserker-d4-read-only-{}-{}.txt",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let messages = run_d4_file_fixture(true, &blocked).await;
+        assert!(!blocked.exists());
+        assert!(
+            messages
+                .last()
+                .and_then(|message| message.content.as_deref())
+                .is_some_and(|text| text.contains("write tools unavailable"))
+        );
+        assert!(messages.iter().all(|message| message.tool_calls.is_none()));
+    }
+
+    #[tokio::test]
+    async fn full_tool_agent_keeps_write_access_across_interactive_turns() {
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let (agent, _) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+            },
+        )
+        .unwrap();
+        let paths = [
+            std::env::temp_dir().join(format!("berserker-d4-turn1-{}.txt", Uuid::new_v4())),
+            std::env::temp_dir().join(format!("berserker-d4-turn2-{}.txt", Uuid::new_v4())),
+        ];
+        let mut messages = Vec::new();
+        for path in &paths {
+            messages.push(Message::user(format!("d4 write {}", path.display())));
+            agent.run(&mut messages, &mut QuietSink).await.unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(|message| message.tool_calls.as_ref())
+                .flatten()
+                .filter(|call| call.function.name == "write_file")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn promoted_legacy_mythos_chat_replays_through_full_tool_agent() {
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let mut bridge = mythos_bridge_config_for_store(&cfg, &store).unwrap();
+        bridge.command = Some(vec![
+            "python3".into(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/fake_bridge.py")
+                .display()
+                .to_string(),
+        ]);
+        let mut legacy = berserker::mythos_chat::MythosChat::create(bridge, store.clone()).unwrap();
+        legacy.turn("hello", &mut QuietSink).await.unwrap();
+        legacy.close().await;
+        let id = legacy.id().to_owned();
+        assert_eq!(store.message_count(&id).unwrap(), 2);
+        assert!(store.mythos_chat_needs_promotion(&id).unwrap());
+        assert!(store.promote_mythos_chat(&id).unwrap());
+
+        let mut messages = store.load_messages(&id).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "berserker-d4-promoted-{}-{}.txt",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let user = Message::user(format!("d4 write {}", path.display()));
+        store
+            .append_message(&id, messages.len() as i64, &user)
+            .unwrap();
+        messages.push(user);
+        let provider = fake_mythos_provider(&cfg, &store).unwrap();
+        provider.set_session_id(&id);
+        let (agent, _) = build_agent(
+            provider,
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+            },
+        )
+        .unwrap();
+        let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+            store.clone(),
+            id.clone(),
+            messages.len() as i64,
+        ));
+        let agent = agent.with_recorder(recorder);
+        agent.run(&mut messages, &mut QuietSink).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(store.load_messages(&id).unwrap().len(), messages.len());
+        assert!(!store.mythos_chat_needs_promotion(&id).unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn autonomy_display() -> DisplayOpts {
         DisplayOpts {
             stream: false,
@@ -4594,43 +4596,6 @@ mod tests {
     }
 
     #[test]
-    fn project_tool_call_limit_is_saved_mythos_chat_only() {
-        let limit = NonZeroUsize::new(64);
-        assert!(validate_project_tool_call_command(limit, Profile::Mythos, None).is_ok());
-        assert!(
-            validate_project_tool_call_command(
-                limit,
-                Profile::Mythos,
-                Some(&Commands::Resume {
-                    id: "chat-1".into(),
-                    instruction: None,
-                }),
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_project_tool_call_command(
-                limit,
-                Profile::Mythos,
-                Some(&Commands::Run {
-                    task: "task".into(),
-                    session: false,
-                }),
-            )
-            .is_err()
-        );
-        assert!(validate_project_tool_call_command(limit, Profile::Deepseek, None).is_err());
-        assert!(
-            validate_resumed_project_tool_call_limit(limit, ResumeRoute::SavedMythosChat).is_ok()
-        );
-        assert!(validate_resumed_project_tool_call_limit(limit, ResumeRoute::Transcript).is_err());
-        assert!(
-            validate_project_tool_call_command(None, Profile::Deepseek, None).is_ok(),
-            "omitting the override must preserve every existing route"
-        );
-    }
-
-    #[test]
     fn effective_cost_cap_takes_the_minimum_and_refuses_at_zero() {
         assert_eq!(effective_cost_cap(50.0, None, 0.0).unwrap(), Some(50.0));
         assert_eq!(effective_cost_cap(0.0, None, 0.0).unwrap(), None);
@@ -4651,24 +4616,15 @@ mod tests {
     }
 
     #[test]
-    fn resume_routes_saved_chat_and_generic_mythos_by_stored_kind() {
-        assert_eq!(
-            resume_route(Profile::Mythos, "mythos", true, "chat-1").unwrap(),
-            ResumeRoute::SavedMythosChat
-        );
-        assert_eq!(
-            resume_route(Profile::Mythos, "mythos", false, "hunt-1").unwrap(),
-            ResumeRoute::Transcript
-        );
-        assert_eq!(
-            resume_route(Profile::Deepseek, "deepseek", false, "run-1").unwrap(),
-            ResumeRoute::Transcript
-        );
+    fn every_matching_session_resumes_through_the_transcript_agent() {
+        assert!(resume_route(Profile::Mythos, "mythos", "chat-1").is_ok());
+        assert!(resume_route(Profile::Mythos, "mythos", "hunt-1").is_ok());
+        assert!(resume_route(Profile::Deepseek, "deepseek", "run-1").is_ok());
     }
 
     #[test]
     fn resume_profile_mismatch_has_a_precise_command_hint() {
-        let mythos = resume_route(Profile::Deepseek, "mythos", false, "hunt-1")
+        let mythos = resume_route(Profile::Deepseek, "mythos", "hunt-1")
             .unwrap_err()
             .to_string();
         assert!(
@@ -4676,7 +4632,7 @@ mod tests {
             "{mythos}"
         );
 
-        let openai = resume_route(Profile::Mythos, "openai", false, "run-1")
+        let openai = resume_route(Profile::Mythos, "openai", "run-1")
             .unwrap_err()
             .to_string();
         assert!(
@@ -4684,13 +4640,24 @@ mod tests {
             "{openai}"
         );
 
-        let saved = resume_route(Profile::Deepseek, "mythos", true, "chat-1")
+        let saved = resume_route(Profile::Deepseek, "mythos", "chat-1")
             .unwrap_err()
             .to_string();
         assert!(
             saved.contains("berserker --mythos resume chat-1"),
             "{saved}"
         );
+    }
+
+    #[test]
+    fn bare_mythos_session_is_generic_and_persisted() {
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let id = create_interactive_session(&store, &cfg).unwrap();
+        let meta = store.load_meta(&id).unwrap().unwrap();
+        assert_eq!(meta.profile, "mythos");
+        assert_eq!(meta.task, "Interactive chat");
+        assert!(!store.mythos_chat_needs_promotion(&id).unwrap());
     }
 
     #[test]

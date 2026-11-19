@@ -10,8 +10,8 @@ running `--help` on the real binary, not inferred.
 
 | Subcommand | Purpose | Positional args |
 |---|---|---|
-| `chat` | Send a single prompt and stream the reply (no tools advertised) | `<PROMPT>` (required) |
-| `repl` | Interactive multi-turn chat; Ctrl-D or `/exit` to quit | none |
+| `chat` | Run one full-tool agentic prompt until the reply settles | `<PROMPT>` (required) |
+| `repl` | Interactive full-tool multi-turn agent; Ctrl-D or `/exit` to quit | none |
 | `run` | Agentic task: model may call tools (shell, …) | `<TASK>` (required) |
 | `loop` | Re-run a task on a loop until budget/Ctrl-C; transcript continued across iterations | `<TASK>` (required) |
 | `hunt` | Autonomously pursue a goal with a code-owned stop engine | `--goal <TEXT>` (required) |
@@ -75,14 +75,15 @@ Verified offline:
 | `--log <FILE>` | tee session to a plain-text transcript (append-only) |
 | `--context-window <TOKENS>` | override context window (0 = unknown, disables auto-compaction) |
 | `--compact-at <TOKENS>` | fold context at N tokens (capped by window ceiling) |
-| `--max-project-tool-calls <N>` | saved Mythos chat project-file calls per reply (default 32; positive integer) |
 
 `--redact-style` validates its value: `nope` →
 `Error: unknown --redact-style 'nope' (mask | pseudonym)`.
 
-## Tools exposed to `run` / `loop` / `hunt` / `resume`
+## Tools exposed to every model-facing mode
 
-Built in `build_registry` (`src/main.rs`); names from each tool's `name()`:
+Bare interactive sessions, `chat`, `repl`, `run`, `loop`, `hunt`, `resume`, and
+scheduled jobs all use `Agent` plus the standard registry built in `build_agent`
+(`src/main.rs`):
 
 - `shell` — always
 - `read_file` — always
@@ -90,9 +91,14 @@ Built in `build_registry` (`src/main.rs`); names from each tool's `name()`:
 - `http_fetch` — always (paced, scope-checked, attaches `X-Bug-Bounty`)
 - `write_file` — unless `--read-only`
 - `edit_file` — unless `--read-only`
-- `remember` — only with `--remember`, and never under `--read-only`
+- `remember` — on by default unless `--no-remember` or `--read-only`
+- `compact`, `context_usage` — always
+- configured skill, agent-bbs, and Telegram tools when their integrations are active
 
-`chat` and `repl` advertise no tools (single-turn streaming only).
+`--read-only` is the explicit opt-out for `write_file`, `edit_file`, and `remember`.
+It does not remove `shell`, whose documented redirect/write caveat still applies.
+Bare Mythos sessions persist automatically. Legacy limited Mythos chats are
+promoted to the full-tool transcript path on first resume.
 
 ## Other runtime behaviors
 
