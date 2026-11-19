@@ -21,6 +21,7 @@ pub mod prompt;
 pub mod provider;
 pub mod redact;
 pub mod sandbox;
+pub mod schedule;
 pub mod session;
 pub mod skills;
 pub mod slash;

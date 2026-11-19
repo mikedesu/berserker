@@ -76,6 +76,20 @@ CREATE TABLE IF NOT EXISTS findings (
   json       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_findings_session ON findings(session_id, created);
+CREATE TABLE IF NOT EXISTS schedules (
+  id              TEXT PRIMARY KEY NOT NULL,
+  kind            TEXT NOT NULL DEFAULT 'once',
+  spec            TEXT,
+  command         TEXT NOT NULL,
+  payload         TEXT NOT NULL,
+  args            TEXT NOT NULL DEFAULT '{}',
+  run_at          TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'pending',
+  created         TEXT NOT NULL,
+  last_run        TEXT,
+  last_session_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(status, run_at);
 ";
 
 /// Lifecycle of a persisted session. A session stays `Running` while in flight,
@@ -188,6 +202,104 @@ pub struct ParkedItem {
     pub status: ParkedStatus,
     pub created: String,
     pub resolved: Option<String>,
+}
+
+/// How a scheduled job recurs. Fail-safe parse → `Once`: an unrecognized kind fires
+/// **at most once** and never re-arms, so a corrupt row can't become a runaway
+/// recurring (paid, autonomous) run. One-shot is all Slice 7c-i's CLI can create;
+/// `Interval`/`Cron` arrive in 7c-iii/7c-iv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleKind {
+    /// Fire once at `run_at`, then `Done`.
+    Once,
+    /// Re-arm `spec` seconds after each fire.
+    Interval,
+    /// Re-arm from a cron expression in `spec`.
+    Cron,
+}
+
+impl ScheduleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduleKind::Once => "once",
+            ScheduleKind::Interval => "interval",
+            ScheduleKind::Cron => "cron",
+        }
+    }
+    pub fn parse(s: &str) -> ScheduleKind {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "interval" => ScheduleKind::Interval,
+            "cron" => ScheduleKind::Cron,
+            _ => ScheduleKind::Once,
+        }
+    }
+}
+
+/// The lifecycle of a scheduled job. Fail-safe parse → `Canceled` (inert): an
+/// unrecognized status is treated as settled, so it is never auto-fired. A job is
+/// `Pending` until due, briefly `Running` while its spawned run is in flight, then a
+/// terminal `Done`/`Failed` (one-shot) or back to `Pending` (recurring).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleStatus {
+    /// Armed; fires when `run_at <= now`.
+    Pending,
+    /// Its spawned run is executing now.
+    Running,
+    /// Fired successfully and does not recur.
+    Done,
+    /// Its spawned run returned an error.
+    Failed,
+    /// Removed/settled; never fires.
+    Canceled,
+}
+
+impl ScheduleStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduleStatus::Pending => "pending",
+            ScheduleStatus::Running => "running",
+            ScheduleStatus::Done => "done",
+            ScheduleStatus::Failed => "failed",
+            ScheduleStatus::Canceled => "canceled",
+        }
+    }
+    pub fn parse(s: &str) -> ScheduleStatus {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => ScheduleStatus::Pending,
+            "running" => ScheduleStatus::Running,
+            "done" => ScheduleStatus::Done,
+            "failed" => ScheduleStatus::Failed,
+            _ => ScheduleStatus::Canceled,
+        }
+    }
+}
+
+/// One scheduled job: a future `hunt`/`loop`/`run` the operator armed with
+/// `berserker schedule add`, fired by the foreground `berserker schedule run`
+/// daemon. `args` is an opaque JSON blob ([`crate::schedule::ScheduleArgs`] —
+/// budget + inner interval); the global posture (redaction, slayer, model, telegram)
+/// is inherited from the daemon's own invocation, not stored here. `run_at` is a
+/// fixed-width UTC RFC3339 instant so the due-check can compare it lexicographically.
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    pub id: String,
+    pub kind: ScheduleKind,
+    /// Interval seconds or cron expression; `None` for a one-shot.
+    pub spec: Option<String>,
+    /// What to launch: `hunt` | `loop` | `run`.
+    pub command: String,
+    /// The goal (`hunt`) or task (`loop`/`run`) text.
+    pub payload: String,
+    /// JSON [`crate::schedule::ScheduleArgs`] (budget + inner interval).
+    pub args: String,
+    /// Next fire time, fixed-width UTC RFC3339.
+    pub run_at: String,
+    pub status: ScheduleStatus,
+    pub created: String,
+    /// When it last fired, or `None` if it never has.
+    pub last_run: Option<String>,
+    /// The session id of the last spawned run, or `None`.
+    pub last_session_id: Option<String>,
 }
 
 /// Serialize/deserialize a string-backed enum through its `as_str`/`parse`, so an
@@ -826,6 +938,108 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Arm a scheduled job. The caller supplies a unique `id` (a UUID) and a
+    /// fixed-width UTC `run_at` (see [`crate::schedule::to_rfc3339_utc`]).
+    pub fn add_schedule(&self, s: &Schedule) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO schedules
+               (id, kind, spec, command, payload, args, run_at, status, created, last_run, last_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                s.id,
+                s.kind.as_str(),
+                s.spec,
+                s.command,
+                s.payload,
+                s.args,
+                s.run_at,
+                s.status.as_str(),
+                s.created,
+                s.last_run,
+                s.last_session_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All scheduled jobs, soonest `run_at` first (what `berserker schedule list` shows).
+    pub fn list_schedules(&self) -> rusqlite::Result<Vec<Schedule>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, spec, command, payload, args, run_at, status, created, last_run, last_session_id
+             FROM schedules ORDER BY run_at ASC",
+        )?;
+        let rows = stmt.query_map([], schedule_from_row)?;
+        rows.collect()
+    }
+
+    /// Jobs that are due to fire now: still `pending` and `run_at <= now`, soonest
+    /// first. `now` must be a fixed-width UTC RFC3339 string so the `<=` is a correct
+    /// chronological comparison (see [`crate::schedule::to_rfc3339_utc`]).
+    pub fn list_due_schedules(&self, now: &str) -> rusqlite::Result<Vec<Schedule>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, spec, command, payload, args, run_at, status, created, last_run, last_session_id
+             FROM schedules WHERE status = 'pending' AND run_at <= ?1 ORDER BY run_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now], schedule_from_row)?;
+        rows.collect()
+    }
+
+    /// One scheduled job by id, or `None`.
+    pub fn get_schedule(&self, id: &str) -> rusqlite::Result<Option<Schedule>> {
+        self.lock()
+            .query_row(
+                "SELECT id, kind, spec, command, payload, args, run_at, status, created, last_run, last_session_id
+                 FROM schedules WHERE id = ?1",
+                params![id],
+                schedule_from_row,
+            )
+            .optional()
+    }
+
+    /// Set a job's status (e.g. `Running` while its spawned run is in flight).
+    pub fn set_schedule_status(&self, id: &str, status: ScheduleStatus) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE schedules SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Record that a job fired: stamp `last_run` + `last_session_id`, set the next
+    /// `status`, and — for a recurring job — the next `run_at` (one-shot passes
+    /// `None`, leaving `run_at` as the historical fire time).
+    pub fn mark_schedule_fired(
+        &self,
+        id: &str,
+        last_run: &str,
+        last_session_id: Option<&str>,
+        next_status: ScheduleStatus,
+        next_run_at: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE schedules
+             SET status = ?2, run_at = COALESCE(?3, run_at), last_run = ?4, last_session_id = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                next_status.as_str(),
+                next_run_at,
+                last_run,
+                last_session_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a scheduled job (`berserker schedule rm`). A no-op if the id is unknown.
+    pub fn delete_schedule(&self, id: &str) -> rusqlite::Result<()> {
+        self.lock()
+            .execute("DELETE FROM schedules WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 fn finding_from_row(row: &rusqlite::Row) -> rusqlite::Result<Finding> {
@@ -843,6 +1057,24 @@ fn parked_from_row(row: &rusqlite::Row) -> rusqlite::Result<ParkedItem> {
         status: ParkedStatus::parse(&status),
         created: row.get(5)?,
         resolved: row.get(6)?,
+    })
+}
+
+fn schedule_from_row(row: &rusqlite::Row) -> rusqlite::Result<Schedule> {
+    let kind: String = row.get(1)?;
+    let status: String = row.get(7)?;
+    Ok(Schedule {
+        id: row.get(0)?,
+        kind: ScheduleKind::parse(&kind),
+        spec: row.get(2)?,
+        command: row.get(3)?,
+        payload: row.get(4)?,
+        args: row.get(5)?,
+        run_at: row.get(6)?,
+        status: ScheduleStatus::parse(&status),
+        created: row.get(8)?,
+        last_run: row.get(9)?,
+        last_session_id: row.get(10)?,
     })
 }
 
@@ -1148,6 +1380,216 @@ mod tests {
             assert_eq!(ParkedStatus::parse(s.as_str()), s);
         }
         assert_eq!(ParkedStatus::parse("garbage"), ParkedStatus::Parked);
+    }
+
+    fn sample_schedule(id: &str, run_at: &str, status: ScheduleStatus) -> Schedule {
+        Schedule {
+            id: id.into(),
+            kind: ScheduleKind::Once,
+            spec: None,
+            command: "hunt".into(),
+            payload: "find an IDOR".into(),
+            args: "{}".into(),
+            run_at: run_at.into(),
+            status,
+            created: "2026-11-01T00:00:00Z".into(),
+            last_run: None,
+            last_session_id: None,
+        }
+    }
+
+    #[test]
+    fn schedules_round_trip_list_get_delete() {
+        let store = Store::open_memory().unwrap();
+        assert!(store.list_schedules().unwrap().is_empty());
+        store
+            .add_schedule(&sample_schedule(
+                "a",
+                "2026-11-01T10:00:00Z",
+                ScheduleStatus::Pending,
+            ))
+            .unwrap();
+        store
+            .add_schedule(&sample_schedule(
+                "b",
+                "2026-11-01T20:00:00Z",
+                ScheduleStatus::Pending,
+            ))
+            .unwrap();
+        store
+            .add_schedule(&sample_schedule(
+                "c",
+                "2026-11-01T09:00:00Z",
+                ScheduleStatus::Done,
+            ))
+            .unwrap();
+
+        // Listed soonest `run_at` first.
+        let ids: Vec<String> = store
+            .list_schedules()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["c", "a", "b"]);
+
+        let a = store.get_schedule("a").unwrap().unwrap();
+        assert_eq!(a.kind, ScheduleKind::Once);
+        assert_eq!(a.command, "hunt");
+        assert!(a.last_run.is_none());
+
+        store.delete_schedule("a").unwrap();
+        assert!(store.get_schedule("a").unwrap().is_none());
+        assert_eq!(store.list_schedules().unwrap().len(), 2);
+        // Deleting an unknown id is a no-op, not an error.
+        store.delete_schedule("nope").unwrap();
+    }
+
+    #[test]
+    fn list_due_filters_by_status_and_time() {
+        let store = Store::open_memory().unwrap();
+        store
+            .add_schedule(&sample_schedule(
+                "a",
+                "2026-11-01T10:00:00Z",
+                ScheduleStatus::Pending,
+            ))
+            .unwrap();
+        store
+            .add_schedule(&sample_schedule(
+                "b",
+                "2026-11-01T20:00:00Z",
+                ScheduleStatus::Pending,
+            ))
+            .unwrap();
+        store
+            .add_schedule(&sample_schedule(
+                "c",
+                "2026-11-01T09:00:00Z",
+                ScheduleStatus::Done,
+            ))
+            .unwrap();
+
+        // Only `a`: pending AND run_at <= now. `b` is in the future; `c` is settled.
+        let due: Vec<String> = store
+            .list_due_schedules("2026-11-01T12:00:00Z")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(due, ["a"]);
+
+        // At a later `now`, the future job becomes due too (soonest first).
+        let due_later: Vec<String> = store
+            .list_due_schedules("2026-11-02T00:00:00Z")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(due_later, ["a", "b"]);
+    }
+
+    #[test]
+    fn mark_fired_once_settles_and_stamps() {
+        let store = Store::open_memory().unwrap();
+        store
+            .add_schedule(&sample_schedule(
+                "x",
+                "2026-11-01T10:00:00Z",
+                ScheduleStatus::Pending,
+            ))
+            .unwrap();
+
+        store
+            .set_schedule_status("x", ScheduleStatus::Running)
+            .unwrap();
+        assert_eq!(
+            store.get_schedule("x").unwrap().unwrap().status,
+            ScheduleStatus::Running
+        );
+
+        // One-shot fire: Done, stamp last_run + last_session_id, leave run_at (next = None).
+        store
+            .mark_schedule_fired(
+                "x",
+                "2026-11-01T12:00:00Z",
+                Some("sess-1"),
+                ScheduleStatus::Done,
+                None,
+            )
+            .unwrap();
+        let x = store.get_schedule("x").unwrap().unwrap();
+        assert_eq!(x.status, ScheduleStatus::Done);
+        assert_eq!(x.last_run.as_deref(), Some("2026-11-01T12:00:00Z"));
+        assert_eq!(x.last_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(x.run_at, "2026-11-01T10:00:00Z"); // COALESCE(None) keeps it
+        // A settled job is no longer due.
+        assert!(
+            store
+                .list_due_schedules("2026-11-03T00:00:00Z")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mark_fired_interval_rearms_to_next_run() {
+        let store = Store::open_memory().unwrap();
+        let mut s = sample_schedule("iv", "2026-11-01T10:00:00Z", ScheduleStatus::Pending);
+        s.kind = ScheduleKind::Interval;
+        s.spec = Some("3600".to_string());
+        s.command = "loop".to_string();
+        store.add_schedule(&s).unwrap();
+
+        // Daemon re-arm after a fire: stamp last_run, advance run_at, stay Pending.
+        store
+            .mark_schedule_fired(
+                "iv",
+                "2026-11-01T10:00:05Z",
+                Some("sess-iv"),
+                ScheduleStatus::Pending,
+                Some("2026-11-01T11:00:05Z"),
+            )
+            .unwrap();
+        let g = store.get_schedule("iv").unwrap().unwrap();
+        assert_eq!(g.status, ScheduleStatus::Pending); // still armed
+        assert_eq!(g.run_at, "2026-11-01T11:00:05Z"); // advanced one interval
+        assert_eq!(g.last_run.as_deref(), Some("2026-11-01T10:00:05Z"));
+        assert_eq!(g.last_session_id.as_deref(), Some("sess-iv"));
+        assert_eq!(g.kind, ScheduleKind::Interval); // kind/spec preserved
+        assert_eq!(g.spec.as_deref(), Some("3600"));
+        // It becomes due again at a later now (recurs, unlike a settled one-shot).
+        assert_eq!(
+            store
+                .list_due_schedules("2026-11-01T12:00:00Z")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn schedule_enums_round_trip_and_are_fail_safe() {
+        for k in [
+            ScheduleKind::Once,
+            ScheduleKind::Interval,
+            ScheduleKind::Cron,
+        ] {
+            assert_eq!(ScheduleKind::parse(k.as_str()), k);
+        }
+        assert_eq!(ScheduleKind::parse("garbage"), ScheduleKind::Once);
+
+        for s in [
+            ScheduleStatus::Pending,
+            ScheduleStatus::Running,
+            ScheduleStatus::Done,
+            ScheduleStatus::Failed,
+            ScheduleStatus::Canceled,
+        ] {
+            assert_eq!(ScheduleStatus::parse(s.as_str()), s);
+        }
+        // Unknown status is inert (never auto-fired), not Pending.
+        assert_eq!(ScheduleStatus::parse("garbage"), ScheduleStatus::Canceled);
     }
 
     fn sample_finding(id: &str, session: &str) -> Finding {

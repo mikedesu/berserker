@@ -11,6 +11,8 @@
 //! matches no command is **not** captured — it is sent to the model verbatim
 //! ([`SlashOutcome::SendLiteral`]), so `/etc/…` paths and `/`-leading prose still work.
 
+use std::time::Duration;
+
 use crossterm::event::KeyCode;
 
 use crate::skills::SkillMeta;
@@ -38,10 +40,18 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "pursue a goal: run a goal-driven hunt in this session",
     ),
     (
+        "loop",
+        "loop a task for a duration: /loop <duration> <task> — e.g. /loop 10m keep scanning",
+    ),
+    (
         "compact",
         "compact now: fold the conversation into a digest to free context",
     ),
-    ("clear", "clear the input box"),
+    (
+        "schedule",
+        "schedule jobs: /schedule list | add <when> <hunt|loop|run> <text> | rm <id>",
+    ),
+    ("clear", "clear the conversation (reset context)"),
     ("skills", "list the loaded hunt-skills"),
     ("quit", "exit berserker"),
 ];
@@ -104,13 +114,35 @@ pub fn filter_commands<'a>(cmds: &'a [SlashCommand], query: &str) -> Vec<&'a Sla
     prefix
 }
 
+/// A parsed `/schedule` request (Slice 7c-ii). The TUI executes it against the
+/// schedule store; parsing stays here (pure + tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleRequest {
+    /// `/schedule` or `/schedule list` — show the scheduled jobs.
+    List,
+    /// `/schedule rm <id>` — remove a job by id.
+    Rm(String),
+    /// `/schedule add <when> <hunt|loop|run> <text>` — arm a one-shot job.
+    Add(ScheduleAdd),
+}
+
+/// The fields of a `/schedule add` — one-shot only from the TUI (use the
+/// `berserker schedule add` subcommand for budget/interval flags).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleAdd {
+    pub at: String,
+    pub command: String,
+    pub payload: String,
+}
+
 /// What running a slash command does. The TUI maps these to effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashOutcome {
     /// Print an informational note (no model turn). May contain `\n`.
     Note(String),
-    /// Clear the input box.
-    ClearInput,
+    /// Reset the conversation (`/clear`): the TUI clears the model context + the
+    /// on-screen transcript and activity. The agent's system prompt survives.
+    ClearContext,
     /// Quit the TUI.
     Quit,
     /// Submit this text to the model as a user turn (a skill's steering prompt).
@@ -118,9 +150,16 @@ pub enum SlashOutcome {
     /// Start a goal-driven hunt in the current session (`/goal <text>`). The string is
     /// the goal. The TUI flips into hunt mode (the code-owned stop engine).
     StartGoal(String),
+    /// Start a plain loop in the current session (`/loop <duration> <task>`): re-run the
+    /// task each iteration until `max_wall` elapses (no stop engine). The duration is
+    /// required and parsed here (same grammar as `--max-wall`).
+    StartLoop { task: String, max_wall: Duration },
     /// Compact the conversation now (`/compact`): the TUI folds the settled prefix into
     /// a digest at the turn boundary, below the auto threshold, to free context.
     Compact,
+    /// Manage scheduled jobs from the TUI (`/schedule list|add|rm`). The TUI runs the
+    /// request against the schedule store and notes the result.
+    Schedule(ScheduleRequest),
     /// Not a recognized command — send the raw input to the model verbatim.
     SendLiteral,
 }
@@ -156,7 +195,7 @@ pub fn run_command(cmd: &SlashCommand, args: &str, cmds: &[SlashCommand]) -> Sla
             SlashOutcome::Steer(steer)
         }
         SlashKind::Builtin => match cmd.name.as_str() {
-            "clear" => SlashOutcome::ClearInput,
+            "clear" => SlashOutcome::ClearContext,
             "quit" => SlashOutcome::Quit,
             "help" => SlashOutcome::Note(help_text(cmds)),
             "skills" => SlashOutcome::Note(skills_text(cmds)),
@@ -172,9 +211,74 @@ pub fn run_command(cmd: &SlashCommand, args: &str, cmds: &[SlashCommand]) -> Sla
                     SlashOutcome::StartGoal(goal.to_string())
                 }
             }
+            "loop" => match parse_loop(args) {
+                Ok((max_wall, task)) => SlashOutcome::StartLoop { task, max_wall },
+                Err(usage) => SlashOutcome::Note(usage),
+            },
+            "schedule" => match parse_schedule(args) {
+                Ok(req) => SlashOutcome::Schedule(req),
+                Err(usage) => SlashOutcome::Note(usage),
+            },
             other => SlashOutcome::Note(format!("unknown built-in '/{other}'")),
         },
     }
+}
+
+/// Parse a `/schedule` args line into a [`ScheduleRequest`], or an `Err(usage)` string
+/// the caller shows as a note. Grammar:
+///   (empty) | `list`                         → list jobs
+///   `add <when> <hunt|loop|run> <text…>`     → arm a one-shot
+///   `rm <id>`                                → remove a job
+pub fn parse_schedule(args: &str) -> Result<ScheduleRequest, String> {
+    const USAGE: &str =
+        "usage: /schedule [list] | /schedule add <when> <hunt|loop|run> <text> | /schedule rm <id>";
+    let mut it = args.split_whitespace();
+    match it.next() {
+        None | Some("list") => Ok(ScheduleRequest::List),
+        Some("rm") => {
+            let id = it
+                .next()
+                .ok_or_else(|| "usage: /schedule rm <id>".to_string())?;
+            if it.next().is_some() {
+                return Err("usage: /schedule rm <id> (one id)".to_string());
+            }
+            Ok(ScheduleRequest::Rm(id.to_string()))
+        }
+        Some("add") => {
+            let at = it.next().ok_or_else(|| USAGE.to_string())?;
+            let command = it.next().ok_or_else(|| USAGE.to_string())?;
+            if !matches!(command, "hunt" | "loop" | "run") {
+                return Err(format!("mode must be hunt | loop | run (got '{command}')"));
+            }
+            let payload = it.collect::<Vec<_>>().join(" ");
+            if payload.trim().is_empty() {
+                return Err(USAGE.to_string());
+            }
+            Ok(ScheduleRequest::Add(ScheduleAdd {
+                at: at.to_string(),
+                command: command.to_string(),
+                payload,
+            }))
+        }
+        Some(other) => Err(format!("unknown /schedule action '{other}' — {USAGE}")),
+    }
+}
+
+/// Parse a `/loop <duration> <task>` args line into a `(max_wall, task)` pair, or an
+/// `Err(usage)` string the caller shows as a note. The duration is **required** (a plain
+/// loop has no stop engine, so an unbounded one would run until Ctrl-C) and uses the same
+/// grammar as `--max-wall` ([`crate::autonomy::parse_duration`]: `10m`, `180s`, `1h30m`).
+pub fn parse_loop(args: &str) -> Result<(Duration, String), String> {
+    const USAGE: &str = "usage: /loop <duration> <task> — e.g. /loop 10m keep scanning the API";
+    let mut parts = args.trim().splitn(2, char::is_whitespace);
+    let dur = parts.next().unwrap_or("").trim();
+    let task = parts.next().unwrap_or("").trim();
+    if dur.is_empty() || task.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    let max_wall = crate::autonomy::parse_duration(dur)
+        .map_err(|e| format!("/loop duration '{dur}': {e} — {USAGE}"))?;
+    Ok((max_wall, task.to_string()))
 }
 
 /// Exact (case-insensitive) command lookup by name.
@@ -288,7 +392,7 @@ mod tests {
     #[test]
     fn dispatch_builtins() {
         let cmds = registry();
-        assert_eq!(dispatch("/clear", &cmds), SlashOutcome::ClearInput);
+        assert_eq!(dispatch("/clear", &cmds), SlashOutcome::ClearContext);
         assert_eq!(dispatch("/quit", &cmds), SlashOutcome::Quit);
         assert_eq!(dispatch("/compact", &cmds), SlashOutcome::Compact);
         match dispatch("/help", &cmds) {
@@ -330,6 +434,86 @@ mod tests {
         // Bare /goal → a usage note, not a hunt with an empty goal.
         match dispatch("/goal", &cmds) {
             SlashOutcome::Note(n) => assert!(n.contains("usage"), "{n}"),
+            other => panic!("expected usage Note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_loop_parses_duration_or_shows_usage() {
+        let cmds = registry();
+        // Duration (required) + task; the task keeps its spaces.
+        match dispatch("/loop 10m keep scanning the API", &cmds) {
+            SlashOutcome::StartLoop { task, max_wall } => {
+                assert_eq!(task, "keep scanning the API");
+                assert_eq!(max_wall, Duration::from_secs(600));
+            }
+            other => panic!("expected StartLoop, got {other:?}"),
+        }
+        // Compound duration grammar (reuses --max-wall parsing).
+        match dispatch("/loop 1h30m do a thing", &cmds) {
+            SlashOutcome::StartLoop { max_wall, .. } => {
+                assert_eq!(max_wall, Duration::from_secs(5400));
+            }
+            other => panic!("expected StartLoop, got {other:?}"),
+        }
+        // Bare /loop → usage (duration required).
+        match dispatch("/loop", &cmds) {
+            SlashOutcome::Note(n) => assert!(n.contains("usage"), "{n}"),
+            other => panic!("expected usage Note, got {other:?}"),
+        }
+        // Duration but no task → usage.
+        match dispatch("/loop 10m", &cmds) {
+            SlashOutcome::Note(n) => assert!(n.contains("usage"), "{n}"),
+            other => panic!("expected usage Note, got {other:?}"),
+        }
+        // Unparseable duration → a note mentioning the duration, not a loop.
+        match dispatch("/loop banana do a thing", &cmds) {
+            SlashOutcome::Note(n) => assert!(n.contains("duration"), "{n}"),
+            other => panic!("expected usage Note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_schedule_list_add_rm() {
+        // List: bare, explicit, and trailing whitespace all mean list.
+        assert_eq!(parse_schedule(""), Ok(ScheduleRequest::List));
+        assert_eq!(parse_schedule("list"), Ok(ScheduleRequest::List));
+
+        // Add: when + mode + payload (payload keeps its spaces).
+        assert_eq!(
+            parse_schedule("add +2h hunt find an IDOR in the orders API"),
+            Ok(ScheduleRequest::Add(ScheduleAdd {
+                at: "+2h".to_string(),
+                command: "hunt".to_string(),
+                payload: "find an IDOR in the orders API".to_string(),
+            }))
+        );
+
+        // Rm: exactly one id.
+        assert_eq!(
+            parse_schedule("rm abc-123"),
+            Ok(ScheduleRequest::Rm("abc-123".to_string()))
+        );
+
+        // Errors are usage strings, not panics.
+        assert!(parse_schedule("add +2h bogus do a thing").is_err()); // bad mode
+        assert!(parse_schedule("add +2h hunt").is_err()); // no payload
+        assert!(parse_schedule("add +2h").is_err()); // no mode/payload
+        assert!(parse_schedule("rm").is_err()); // no id
+        assert!(parse_schedule("rm a b").is_err()); // too many
+        assert!(parse_schedule("frobnicate").is_err()); // unknown action
+    }
+
+    #[test]
+    fn dispatch_schedule_routes_to_outcome() {
+        let cmds = registry();
+        assert_eq!(
+            dispatch("/schedule list", &cmds),
+            SlashOutcome::Schedule(ScheduleRequest::List)
+        );
+        // A bad add surfaces as a usage Note (not captured as a Schedule request).
+        match dispatch("/schedule add +2h bogus x", &cmds) {
+            SlashOutcome::Note(n) => assert!(n.contains("hunt | loop | run"), "{n}"),
             other => panic!("expected usage Note, got {other:?}"),
         }
     }

@@ -19,7 +19,7 @@
 
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -39,6 +39,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tui_textarea::TextArea;
 
@@ -50,9 +51,12 @@ use crate::autonomy::{
 use crate::logging::LogSink;
 use crate::provider::{Message, Provider, Usage};
 use crate::redact::RedactionChannel;
-use crate::session::Recorder;
+use crate::schedule::{self, ScheduleArgs};
+use crate::session::{Recorder, Store};
 use crate::skills::SkillMeta;
-use crate::slash::{self, PaletteAction, SlashCommand, SlashKind, SlashOutcome};
+use crate::slash::{
+    self, PaletteAction, ScheduleAdd, ScheduleRequest, SlashCommand, SlashKind, SlashOutcome,
+};
 use crate::style::Role;
 
 /// Smallest terminal the panes render in; below this we show a notice instead.
@@ -227,7 +231,7 @@ pub enum Action {
 /// by [`Action`]s. The interesting logic is testable without a terminal.
 pub struct App {
     conversation: Vec<ConvBlock>,
-    activity: Vec<(Role, String)>,
+    activity: Vec<(Role, String, OffsetDateTime)>,
     context: Option<(u64, Option<u64>, u64)>,
     mode: Mode,
     focus: Pane,
@@ -405,11 +409,13 @@ impl App {
         match ev {
             UiEvent::Reasoning(t) => self.append_conv(ConvKind::Thinking, &t),
             UiEvent::Content(t) => self.append_conv(ConvKind::Answer, &t),
-            UiEvent::ToolCall { name, args } => self
-                .activity
-                .push((Role::ToolCall, format!("{name} {}", one_line(&args, 80)))),
+            UiEvent::ToolCall { name, args } => {
+                // Show the FULL tool-call args (collapsed to one line); the activity
+                // pane wraps, so a long call spills onto more rows instead of being cut.
+                self.act(Role::ToolCall, format!("{name} {}", flatten_ws(&args)))
+            }
             UiEvent::ToolResult { name, result, ok } => {
-                let line = if ok {
+                let (role, body) = if ok {
                     (Role::Ok, format!("{name}  {}", summarize(&result)))
                 } else {
                     (
@@ -417,11 +423,11 @@ impl App {
                         format!("{name} failed  {}", one_line(result.trim(), 120)),
                     )
                 };
-                self.activity.push(line);
+                self.act(role, body);
             }
-            UiEvent::Blocked { name, reason } => self
-                .activity
-                .push((Role::Blocked, format!("{name} blocked  {reason}"))),
+            UiEvent::Blocked { name, reason } => {
+                self.act(Role::Blocked, format!("{name} blocked  {reason}"))
+            }
             UiEvent::Context {
                 used,
                 threshold,
@@ -430,17 +436,17 @@ impl App {
             UiEvent::Compaction {
                 folded,
                 summary_tokens,
-            } => self.activity.push((
+            } => self.act(
                 Role::Dim,
                 format!(
                     "compacted {folded} msg(s) → ~{} tok",
                     fmt_tokens(summary_tokens)
                 ),
-            )),
-            UiEvent::Trim { dropped } => self.activity.push((
+            ),
+            UiEvent::Trim { dropped } => self.act(
                 Role::Error,
                 format!("trimmed {dropped} oldest msg(s) to fit"),
-            )),
+            ),
             // The turn's running usage — drives the live footer cost (added on top of
             // `usage`, the total of completed turns).
             UiEvent::Usage(u) => self.turn_usage = u,
@@ -495,18 +501,23 @@ impl App {
         });
     }
 
+    /// Push one activity-pane entry, time-stamped for the pane clock.
+    fn act(&mut self, role: Role, body: String) {
+        self.activity.push((role, body, OffsetDateTime::now_utc()));
+    }
+
     fn note(&mut self, role: Role, text: impl Into<String>) {
-        self.activity.push((role, text.into()));
+        self.act(role, text.into());
     }
 
     fn note_tokens(&mut self, u: &Usage) {
-        self.activity.push((
+        self.act(
             Role::Usage,
             format!(
                 "tokens prompt={} completion={} total={}",
                 u.prompt_tokens, u.completion_tokens, u.total_tokens
             ),
-        ));
+        );
     }
 
     /// Log an operator turn to the session transcript (wholesale-masked in the sink
@@ -545,6 +556,20 @@ impl App {
         self.input = fresh_input();
         self.history_pos = None; // stop browsing history on a clear
         self.history_draft.clear();
+    }
+
+    /// Reset the conversation to a fresh context (`/clear`): drop the on-screen
+    /// transcript and activity, reset scroll and the context gauge, clear the input, and
+    /// leave a marker. The model context (`messages`) is cleared by the run loop; the
+    /// agent's system prompt is separate and survives, so the next turn starts clean.
+    fn clear_conversation(&mut self) {
+        self.conversation.clear();
+        self.activity.clear();
+        self.conv_scroll = 0;
+        self.act_scroll = 0;
+        self.context = None;
+        self.clear_input();
+        self.push_note_conv("— context cleared —");
     }
 
     /// Feed a raw key to the text editor.
@@ -746,9 +771,10 @@ impl App {
         };
         match slash::run_command(&cmd, &args, &self.commands) {
             SlashOutcome::Quit => PaletteRun::Quit,
-            SlashOutcome::ClearInput => {
-                self.clear_input();
-                PaletteRun::Handled
+            SlashOutcome::ClearContext => {
+                // Input is cleared as part of the context reset (handled in the run loop,
+                // which also owns `messages`).
+                PaletteRun::Clear
             }
             SlashOutcome::Note(n) => {
                 self.clear_input();
@@ -765,9 +791,17 @@ impl App {
                 let _ = self.take_input(); // drop the `/goal …` command line
                 PaletteRun::StartGoal(goal)
             }
+            SlashOutcome::StartLoop { task, max_wall } => {
+                let _ = self.take_input(); // drop the `/loop …` command line
+                PaletteRun::StartLoop { task, max_wall }
+            }
             SlashOutcome::Compact => {
                 let _ = self.take_input(); // drop the `/compact` command line
                 PaletteRun::Compact
+            }
+            SlashOutcome::Schedule(req) => {
+                let _ = self.take_input(); // drop the `/schedule …` command line
+                PaletteRun::Schedule(req)
             }
             SlashOutcome::SendLiteral => PaletteRun::Submit(self.take_input()),
         }
@@ -782,9 +816,20 @@ enum PaletteRun {
     /// Start a goal-driven hunt in this session (`/goal <text>`): the run loop flips into
     /// hunt mode and seeds the goal.
     StartGoal(String),
+    /// Start a plain loop in this session (`/loop <duration> <task>`): the run loop flips
+    /// into loop mode (no stop engine), seeds the task, and runs until `max_wall` elapses.
+    StartLoop {
+        task: String,
+        max_wall: Duration,
+    },
     /// Compact the conversation now (`/compact`): fold the settled prefix into a digest
     /// at the turn boundary, below the auto threshold.
     Compact,
+    /// Manage scheduled jobs (`/schedule …`): the run loop runs the request against the
+    /// schedule store and notes the result in the activity pane.
+    Schedule(ScheduleRequest),
+    /// Reset the conversation (`/clear`): the run loop clears `messages` and the panes.
+    Clear,
     /// Already applied in place (a note printed / the input cleared).
     Handled,
 }
@@ -974,20 +1019,38 @@ fn conversation_text(app: &App) -> Text<'static> {
     Text::from(lines)
 }
 
+/// The operator's local UTC offset, resolved once in `main` before the async runtime
+/// spawns threads (`time` refuses `current_local_offset()` in a multithreaded process).
+/// Defaults to UTC until set. Drives the activity-pane wall-clock.
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+/// Record the operator's local UTC offset for the activity-pane clock. Call once, early
+/// (while single-threaded), before building the async runtime.
+pub fn set_local_offset(offset: UtcOffset) {
+    let _ = LOCAL_OFFSET.set(offset);
+}
+
+/// Format an instant as a local `HH:MM:SS` wall-clock string for the activity pane.
+fn local_hms(at: OffsetDateTime) -> String {
+    let t = at.to_offset(LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC));
+    format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
+}
+
 fn activity_text(app: &App) -> Text<'static> {
     let redacted = app.channel.is_on();
     let mut lines: Vec<Line> = app
         .activity
         .iter()
-        .map(|(role, body)| {
-            // Glyph + role style stay; the body (tool args/results — may carry a
-            // host/token) is redacted as one whole line when on.
+        .map(|(role, body, at)| {
+            // Dim local HH:MM:SS stamp, then glyph + role style; the body (tool
+            // args/results — may carry a host/token) is redacted as one whole line when on.
             let body = if redacted {
                 app.channel.render(body)
             } else {
                 body.clone()
             };
             Line::from(vec![
+                Span::styled(format!("{} ", local_hms(*at)), role_style(Role::Dim)),
                 Span::styled(format!("{} ", role.glyph()), role_style(*role)),
                 Span::styled(body, role_style(*role)),
             ])
@@ -1172,11 +1235,15 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     if app.auto {
         let dim = Style::default().fg(Color::DarkGray);
         let body = match app.mode {
-            Mode::Running => format!(
-                "{} working · Ctrl-C stops the {}",
-                app.spinner(),
-                if app.hunt { "hunt" } else { "loop" }
-            ),
+            // No spinner in the hunt/loop pane — the footer spinner is the only busy
+            // cue (mirrors the interactive message pane). Show live per-iteration
+            // status when set, else a static label.
+            Mode::Running => app.status.clone().unwrap_or_else(|| {
+                format!(
+                    "working · Ctrl-C stops the {}",
+                    if app.hunt { "hunt" } else { "loop" }
+                )
+            }),
             Mode::Idle => app.status.clone().unwrap_or_else(|| in_title.to_string()),
         };
         frame.render_widget(Paragraph::new(body).style(dim), in_body);
@@ -1437,6 +1504,10 @@ pub struct TuiConfig {
     /// One-line "loaded project context: …" notice (Slice 7b), shown as a dim system line
     /// in the conversation pane under the banner. `None` ⇒ no project context loaded.
     pub project_context_note: Option<String>,
+    /// The schedule store (Slice 7c-ii), so the `/schedule` slash command can
+    /// add/list/rm jobs. Schedules are global (the shared session DB), so this is passed
+    /// even for a non-persisted bare session. `None` ⇒ `/schedule` reports unavailable.
+    pub schedule_store: Option<Store>,
 }
 
 /// Summary accumulated across all turns of a TUI session.
@@ -1497,6 +1568,96 @@ fn submit_turn(
     messages.push(m);
 }
 
+/// Execute a `/schedule` request (Slice 7c-ii) against the global schedule store and
+/// return the lines to show in the activity pane. Mirrors the `berserker schedule`
+/// subcommand, but returns messages instead of printing (the TUI owns the screen).
+/// Add is one-shot only here (budget/interval flags go through the subcommand).
+fn run_schedule_request(store: &Store, req: ScheduleRequest) -> Vec<String> {
+    match req {
+        ScheduleRequest::List => match store.list_schedules() {
+            Ok(jobs) if jobs.is_empty() => vec!["no scheduled jobs".to_string()],
+            Ok(jobs) => {
+                let mut out = vec![format!("{} scheduled job(s):", jobs.len())];
+                for j in jobs {
+                    let recur = match (j.kind.as_str(), j.spec.as_deref()) {
+                        ("interval", Some(s)) => format!("every {s}s"),
+                        ("cron", Some(s)) => format!("cron {s}"),
+                        (k, _) => k.to_string(),
+                    };
+                    out.push(format!(
+                        "{}  {}  {}  {}  {}  {}",
+                        j.id,
+                        j.status.as_str(),
+                        j.command,
+                        recur,
+                        j.run_at,
+                        clip(&j.payload, 50),
+                    ));
+                }
+                out
+            }
+            Err(e) => vec![format!("schedule list failed: {e}")],
+        },
+        ScheduleRequest::Rm(id) => match store.get_schedule(&id) {
+            Ok(Some(_)) => match store.delete_schedule(&id) {
+                Ok(()) => vec![format!("removed schedule {id}")],
+                Err(e) => vec![format!("remove failed: {e}")],
+            },
+            Ok(None) => vec![format!("no schedule with id '{id}'")],
+            Err(e) => vec![format!("lookup failed: {e}")],
+        },
+        ScheduleRequest::Add(ScheduleAdd {
+            at,
+            command,
+            payload,
+        }) => {
+            let now = OffsetDateTime::now_utc();
+            let id = uuid::Uuid::new_v4().to_string();
+            match schedule::build_once(
+                id.clone(),
+                &at,
+                &command,
+                payload,
+                &ScheduleArgs::default(),
+                now,
+            ) {
+                Ok(sched) => match store.add_schedule(&sched) {
+                    Ok(()) => {
+                        let mut out = vec![format!(
+                            "scheduled {id} — {} at {} (UTC)",
+                            sched.command, sched.run_at
+                        )];
+                        if sched.run_at <= schedule::to_rfc3339_utc(now) {
+                            out.push(
+                                "(not in the future — fires on the next daemon tick)".to_string(),
+                            );
+                        }
+                        out.push(
+                            "run the scheduler to fire it: berserker schedule run".to_string(),
+                        );
+                        out
+                    }
+                    Err(e) => vec![format!("schedule add failed: {e}")],
+                },
+                Err(e) => vec![format!("schedule add failed: {e}")],
+            }
+        }
+    }
+}
+
+/// Collapse whitespace and cap a string to `max` chars (with an ellipsis), for a tidy
+/// one-line schedule-list entry in the activity pane.
+fn clip(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let mut t: String = flat.chars().take(max).collect();
+        t.push('…');
+        t
+    } else {
+        flat
+    }
+}
+
 /// Await the next inbound Telegram message from the optional poller receiver. When the
 /// receiver is `None` (Telegram off), this never resolves — so a `select!` arm using it
 /// simply waits on the other branches.
@@ -1541,6 +1702,7 @@ pub async fn run<P: Provider>(
         tg_startup_note,
         history_path,
         project_context_note,
+        schedule_store,
     } = cfg;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx };
@@ -1983,62 +2145,125 @@ pub async fn run<P: Provider>(
                             app.edit(key);
                             app.palette_reset();
                         }
-                        PaletteAction::Run => match app.palette_run() {
-                            PaletteRun::Quit => break 'outer,
-                            PaletteRun::Submit(text) if !text.trim().is_empty() => {
-                                record_input(&mut app, &history_path, &text);
-                                submit_turn(&mut app, &recorder, messages, text);
-                                pending_turn = true;
-                            }
-                            PaletteRun::StartGoal(goal) => {
-                                // Flip this interactive session into a goal-driven hunt,
-                                // reusing the 5b StopEngine loop below. Unbounded budget —
-                                // Ctrl-C/Esc stops it; the 10k hard cap backstops a runaway.
-                                let budget = Budget::default();
-                                auto = Some(AutoConfig {
-                                    budget,
-                                    interval: None,
-                                    hunt: true,
-                                });
-                                auto_active = true;
-                                app.auto = true;
-                                app.hunt = true;
-                                tracker = Tracker::new(budget);
-                                engine = StopEngine::new();
-                                prev_banked = 0;
-                                hunt_settle_hit = None;
-                                app.status = Some("hunt — iteration 1 running".to_string());
-                                // Seed the goal + doctrine as a normal user turn (no agent
-                                // rebuild); the stop engine governs the rest.
-                                submit_turn(
-                                    &mut app,
-                                    &recorder,
-                                    messages,
-                                    crate::autonomy::goal_seed(&goal),
-                                );
-                                pending_turn = true;
-                            }
-                            PaletteRun::Compact => {
-                                // Fold the settled prefix into a digest now (below the
-                                // auto threshold), keeping the UI responsive; Ctrl-C/Esc
-                                // cancels (a canceled fold persists nothing). The in-progress
-                                // notice is an animated spinner line in the **activity** pane
-                                // (busy_note + the spinner tick in the helper); the message
-                                // pane is left alone.
-                                app.busy_note = Some("compacting…".to_string());
-                                guard.draw(&app)?;
-                                let folded = compact_or_interrupt(
-                                    agent, messages, &mut input, &mut app, &mut guard,
-                                )
-                                .await?;
-                                app.busy_note = None;
-                                match folded {
-                                    Some(r) => report_compaction_tui(&r, &mut app),
-                                    None => app.note(Role::Dim, "compaction canceled".to_string()),
+                        PaletteAction::Run => {
+                            // Capture the typed command line before `palette_run` consumes
+                            // it, so slash commands (/goal, /compact, /schedule) enter the
+                            // Up/Down recall ring + persisted history like a plain turn.
+                            let typed = app.input.lines().join("\n");
+                            match app.palette_run() {
+                                PaletteRun::Quit => break 'outer,
+                                PaletteRun::Clear => {
+                                    // Reset context: drop the model transcript + the panes.
+                                    messages.clear();
+                                    app.clear_conversation();
                                 }
+                                PaletteRun::Submit(text) if !text.trim().is_empty() => {
+                                    record_input(&mut app, &history_path, &text);
+                                    submit_turn(&mut app, &recorder, messages, text);
+                                    pending_turn = true;
+                                }
+                                PaletteRun::StartGoal(goal) => {
+                                    // Record the `/goal …` line for Up/Down recall + history.
+                                    record_input(&mut app, &history_path, &typed);
+                                    // Flip this interactive session into a goal-driven hunt,
+                                    // reusing the 5b StopEngine loop below. Unbounded budget —
+                                    // Ctrl-C/Esc stops it; the 10k hard cap backstops a runaway.
+                                    let budget = Budget::default();
+                                    auto = Some(AutoConfig {
+                                        budget,
+                                        interval: None,
+                                        hunt: true,
+                                    });
+                                    auto_active = true;
+                                    app.auto = true;
+                                    app.hunt = true;
+                                    tracker = Tracker::new(budget);
+                                    engine = StopEngine::new();
+                                    prev_banked = 0;
+                                    hunt_settle_hit = None;
+                                    app.status = Some("hunt — iteration 1 running".to_string());
+                                    // Seed the goal + doctrine as a normal user turn (no agent
+                                    // rebuild); the stop engine governs the rest.
+                                    submit_turn(
+                                        &mut app,
+                                        &recorder,
+                                        messages,
+                                        crate::autonomy::goal_seed(&goal),
+                                    );
+                                    pending_turn = true;
+                                }
+                                PaletteRun::StartLoop { task, max_wall } => {
+                                    // Record the `/loop …` line for Up/Down recall + history.
+                                    record_input(&mut app, &history_path, &typed);
+                                    // Flip this interactive session into a plain loop (no stop
+                                    // engine): the loop body below re-runs the transcript on the
+                                    // budget with the continue-nudge. Bounded by `max_wall` (the
+                                    // slash parser requires it); Ctrl-C/Esc stops early and the
+                                    // 10k hard cap backstops a runaway.
+                                    let budget = Budget {
+                                        max_wall: Some(max_wall),
+                                        ..Budget::default()
+                                    };
+                                    auto = Some(AutoConfig {
+                                        budget,
+                                        interval: None,
+                                        hunt: false,
+                                    });
+                                    auto_active = true;
+                                    app.auto = true;
+                                    app.hunt = false;
+                                    tracker = Tracker::new(budget);
+                                    engine = StopEngine::new();
+                                    prev_banked = 0;
+                                    hunt_settle_hit = None;
+                                    app.status = Some(format!(
+                                        "loop — iteration 1 running (max wall {})",
+                                        fmt_remaining(max_wall)
+                                    ));
+                                    // Seed the task as a normal user turn (no agent rebuild); the
+                                    // harness supplies the repetition via LOOP_CONTINUE_NUDGE.
+                                    submit_turn(&mut app, &recorder, messages, task);
+                                    pending_turn = true;
+                                }
+                                PaletteRun::Compact => {
+                                    record_input(&mut app, &history_path, &typed);
+                                    // Fold the settled prefix into a digest now (below the
+                                    // auto threshold), keeping the UI responsive; Ctrl-C/Esc
+                                    // cancels (a canceled fold persists nothing). The in-progress
+                                    // notice is an animated spinner line in the **activity** pane
+                                    // (busy_note + the spinner tick in the helper); the message
+                                    // pane is left alone.
+                                    app.busy_note = Some("compacting…".to_string());
+                                    guard.draw(&app)?;
+                                    let folded = compact_or_interrupt(
+                                        agent, messages, &mut input, &mut app, &mut guard,
+                                    )
+                                    .await?;
+                                    app.busy_note = None;
+                                    match folded {
+                                        Some(r) => report_compaction_tui(&r, &mut app),
+                                        None => {
+                                            app.note(Role::Dim, "compaction canceled".to_string())
+                                        }
+                                    }
+                                }
+                                PaletteRun::Schedule(req) => {
+                                    record_input(&mut app, &history_path, &typed);
+                                    let lines = match &schedule_store {
+                                        Some(store) => run_schedule_request(store, req),
+                                        None => {
+                                            vec![
+                                                "schedules unavailable (no data store)".to_string(),
+                                            ]
+                                        }
+                                    };
+                                    for l in lines {
+                                        app.note(Role::Prompt, l);
+                                    }
+                                }
+                                PaletteRun::Submit(_) | PaletteRun::Handled => {}
                             }
-                            PaletteRun::Submit(_) | PaletteRun::Handled => {}
-                        },
+                        }
                     }
                     guard.draw(&app)?;
                     continue;
@@ -2389,8 +2614,15 @@ fn describe_verdict_tui(verdict: &Verdict) -> String {
 // Small display helpers (local; Phase 6 may consolidate with the CLI sink).
 // ---------------------------------------------------------------------------
 
+/// Collapse every run of whitespace (incl. newlines) to a single space — an uncapped,
+/// one-line flattening so a value stays a single ratatui `Line` and soft-wraps cleanly
+/// in a `Wrap { trim: false }` paragraph instead of being truncated.
+fn flatten_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn one_line(text: &str, max: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flatten_ws(text);
     if flat.chars().count() > max {
         let kept: String = flat.chars().take(max).collect();
         format!("{kept}…")
@@ -2478,6 +2710,29 @@ mod tests {
         assert_eq!(app.activity[0].0, Role::ToolCall);
         assert_eq!(app.activity[1].0, Role::Ok);
         assert_eq!(app.context, Some((10, Some(800), 1000)));
+    }
+
+    #[test]
+    fn tool_call_activity_keeps_full_args_no_truncation() {
+        let mut app = App::new();
+        let long_path = "/home/alice/engagements/acme/poc/case-actions/count_items.py";
+        // Pretty-printed, multi-whitespace args: collapse to one line but never cut.
+        let args = format!("{{\"path\":   \"{long_path}\",\n  \"mode\": \"w\"}}");
+        app.apply(UiEvent::ToolCall {
+            name: "write_file".into(),
+            args,
+        });
+        let body = &app.activity[0].1;
+        assert!(!body.contains('…'), "args were truncated: {body}");
+        assert!(body.contains(long_path), "full path missing: {body}");
+        assert!(!body.contains('\n'), "newlines not collapsed: {body}");
+        assert!(!body.contains("   "), "whitespace not collapsed: {body}");
+    }
+
+    #[test]
+    fn flatten_ws_collapses_without_truncating() {
+        assert_eq!(flatten_ws("a   b\n\tc    d"), "a b c d");
+        assert_eq!(flatten_ws(&"x".repeat(500)).chars().count(), 500); // no cap
     }
 
     #[test]
@@ -3311,7 +3566,7 @@ mod tests {
         let joined = app
             .activity
             .iter()
-            .map(|(_, t)| t.as_str())
+            .map(|(_, t, _)| t.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("assessment: in progress"), "{joined}");
@@ -3320,7 +3575,11 @@ mod tests {
         // Unparseable input notes the fail-safe continue.
         let mut app2 = App::new();
         report_assessment_tui(None, &mut app2);
-        assert!(app2.activity.iter().any(|(_, t)| t.contains("unparseable")));
+        assert!(
+            app2.activity
+                .iter()
+                .any(|(_, t, _)| t.contains("unparseable"))
+        );
     }
 
     #[test]
@@ -3410,14 +3669,87 @@ mod tests {
     }
 
     #[test]
+    fn palette_run_starts_a_loop() {
+        match with_commands("/loop 10m keep scanning the API").palette_run() {
+            PaletteRun::StartLoop { task, max_wall } => {
+                assert_eq!(task, "keep scanning the API");
+                assert_eq!(max_wall, Duration::from_secs(600));
+            }
+            _ => panic!("expected StartLoop"),
+        }
+        // Bare /loop shows usage (handled in place) — the duration is required.
+        assert!(matches!(
+            with_commands("/loop").palette_run(),
+            PaletteRun::Handled
+        ));
+    }
+
+    #[test]
     fn palette_run_quit_and_clear_builtins() {
         assert!(matches!(
             with_commands("/quit").palette_run(),
             PaletteRun::Quit
         ));
         let mut clear = with_commands("/clear");
-        assert!(matches!(clear.palette_run(), PaletteRun::Handled));
-        assert!(clear.input_empty()); // the input was cleared
+        // `/clear` asks the run loop to reset context; palette_run itself just signals it.
+        assert!(matches!(clear.palette_run(), PaletteRun::Clear));
+    }
+
+    #[test]
+    fn clear_conversation_empties_panes_and_context() {
+        let mut app = App::new();
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "ls".into(),
+        });
+        app.push_user("hello");
+        app.apply(UiEvent::Context {
+            used: 10,
+            threshold: Some(800),
+            window: 1000,
+        });
+        app.clear_conversation();
+        assert!(app.activity.is_empty());
+        assert_eq!(app.context, None);
+        // The transcript is reset to just the "cleared" marker.
+        assert!(app.input_empty());
+    }
+
+    #[test]
+    fn palette_run_schedule_returns_request() {
+        match with_commands("/schedule list").palette_run() {
+            PaletteRun::Schedule(ScheduleRequest::List) => {}
+            _ => panic!("expected Schedule(List)"),
+        }
+    }
+
+    #[test]
+    fn run_schedule_request_add_list_rm_against_store() {
+        let store = Store::open_memory().unwrap();
+        // Add a one-shot hunt.
+        let added = run_schedule_request(
+            &store,
+            ScheduleRequest::Add(ScheduleAdd {
+                at: "+1h".to_string(),
+                command: "hunt".to_string(),
+                payload: "find an IDOR".to_string(),
+            }),
+        );
+        assert!(added[0].starts_with("scheduled "), "{added:?}");
+        // It is listed.
+        let listed = run_schedule_request(&store, ScheduleRequest::List);
+        assert!(listed[0].contains("1 scheduled job(s)"), "{listed:?}");
+        // Remove it by its real id.
+        let id = store.list_schedules().unwrap()[0].id.clone();
+        let removed = run_schedule_request(&store, ScheduleRequest::Rm(id.clone()));
+        assert_eq!(removed, vec![format!("removed schedule {id}")]);
+        // Now empty; an unknown rm is reported, never a panic.
+        assert_eq!(
+            run_schedule_request(&store, ScheduleRequest::List),
+            vec!["no scheduled jobs".to_string()]
+        );
+        let miss = run_schedule_request(&store, ScheduleRequest::Rm("nope".to_string()));
+        assert!(miss[0].contains("no schedule with id"), "{miss:?}");
     }
 
     #[test]
@@ -3426,7 +3758,10 @@ mod tests {
         let on = frame_string(&with_commands("/"), 80, 24);
         assert!(on.contains("commands"), "palette title missing");
         assert!(on.contains("/help"), "a command row missing");
-        assert!(on.contains("xss-hunt"), "the skill command missing");
+        // Filtering surfaces a skill row: bare `/` fills the first MAX_ROWS with
+        // built-ins, so a skill shows once the query narrows the list.
+        let skill = frame_string(&with_commands("/xss"), 80, 24);
+        assert!(skill.contains("xss-hunt"), "the skill command missing");
         // Ordinary text ⇒ no popup.
         let off = frame_string(&with_commands("hello"), 80, 24);
         assert!(!off.contains("commands"), "palette showed without a slash");

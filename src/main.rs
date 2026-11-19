@@ -12,6 +12,7 @@
 
 mod cli;
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +39,10 @@ use berserker::provider::{
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::sandbox::{self, WriteSandbox};
-use berserker::session::{ParkedStatus, Recorder, SessionStatus, SqliteRecorder, Store};
+use berserker::schedule::{self, ScheduleArgs};
+use berserker::session::{
+    ParkedStatus, Recorder, Schedule, ScheduleStatus, SessionStatus, SqliteRecorder, Store,
+};
 use berserker::skills::{self, SkillMeta};
 use berserker::style::{self, Role};
 use berserker::tools::bbs::{BbsClient, BbsPostTool, BbsReadTool, BbsSearchTool, BbsVoteTool};
@@ -59,10 +63,22 @@ use berserker::tools::{ToolCtx, ToolRegistry};
 use berserker::triage::{self, Verdict};
 use uuid::Uuid;
 
-use crate::cli::{Cli, Commands, PromptCmd};
+use crate::cli::{Cli, Commands, PromptCmd, ScheduleCmd};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Resolve the local UTC offset while the process is still single-threaded — `time`
+    // refuses `current_local_offset()` once tokio spawns worker threads (soundness),
+    // so capture it here for the TUI activity-pane clock. Falls back to UTC.
+    berserker::tui::set_local_offset(
+        time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
+    );
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("BERSERKER_LOG").unwrap_or_else(|_| EnvFilter::new("warn")),
@@ -329,6 +345,52 @@ async fn main() -> Result<()> {
             print_findings(&open_store()?, session.as_deref(), &channel)?
         }
         Commands::Prompt { action } => run_prompt(action)?,
+        Commands::Schedule { action } => match action {
+            ScheduleCmd::Add {
+                at,
+                every,
+                cron,
+                hunt,
+                loop_task,
+                run_task,
+                interval,
+                max_iterations,
+                max_wall,
+                deadline,
+            } => {
+                schedule_add(
+                    at,
+                    every,
+                    cron,
+                    hunt,
+                    loop_task,
+                    run_task,
+                    ScheduleArgs {
+                        interval,
+                        max_iterations,
+                        max_wall,
+                        deadline,
+                    },
+                )?;
+            }
+            ScheduleCmd::List => print_schedules(&open_store()?)?,
+            ScheduleCmd::Rm { id } => schedule_rm(&id)?,
+            ScheduleCmd::Run { tick } => {
+                run_schedule_daemon(
+                    &cfg,
+                    ScheduleFire {
+                        channel: channel.clone(),
+                        display,
+                        prompted: cli.prompted,
+                        remember: !cli.no_remember,
+                        read_only: cli.read_only,
+                        markdown: !cli.no_markdown,
+                    },
+                    tick,
+                )
+                .await?;
+            }
+        },
     }
 
     Ok(())
@@ -367,6 +429,7 @@ fn banner_wanted(cmd: &Option<Commands>) -> bool {
                 | Commands::Sandbox
                 | Commands::Findings { .. }
                 | Commands::Prompt { .. }
+                | Commands::Schedule { .. }
         )
     )
 }
@@ -752,6 +815,7 @@ async fn run_agent(
                 tg_startup_note,
                 history_path: input_history_path(),
                 project_context_note: project_note,
+                schedule_store: open_store().ok(),
             },
         )
         .await?;
@@ -1405,6 +1469,7 @@ async fn run_loop(
                 tg_startup_note,
                 history_path: input_history_path(),
                 project_context_note: project_note,
+                schedule_store: open_store().ok(),
             },
         )
         .await?;
@@ -1796,6 +1861,7 @@ async fn run_hunt(
                 tg_startup_note,
                 history_path: input_history_path(),
                 project_context_note: project_note,
+                schedule_store: open_store().ok(),
             },
         )
         .await?;
@@ -2278,6 +2344,391 @@ fn print_parked(store: &Store) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `berserker schedule add` — arm a job (Slice 7c-i one-shot, 7c-iii interval). Validates
+/// the budget, `--at`, and `--every` offline (no key), then writes a `pending` row the
+/// daemon fires. Exactly one of `--hunt`/`--loop`/`--run` selects the mode; `--every`
+/// makes it recurring.
+fn schedule_add(
+    at: Option<String>,
+    every: Option<String>,
+    cron: Option<String>,
+    hunt: Option<String>,
+    loop_task: Option<String>,
+    run_task: Option<String>,
+    args: ScheduleArgs,
+) -> Result<()> {
+    let (command, payload) = match (hunt, loop_task, run_task) {
+        (Some(g), None, None) => ("hunt", g),
+        (None, Some(t), None) => ("loop", t),
+        (None, None, Some(t)) => ("run", t),
+        (None, None, None) => {
+            anyhow::bail!("provide one of --hunt <goal> / --loop <task> / --run <task>")
+        }
+        _ => anyhow::bail!("provide exactly one of --hunt / --loop / --run, not several"),
+    };
+    // Validate the budget here so a bad --max-wall/--deadline fails offline, without a key.
+    parse_loop_budget(
+        args.max_iterations,
+        args.max_wall.clone(),
+        args.deadline.clone(),
+    )?;
+    if command == "run"
+        && (args.interval.is_some()
+            || args.max_iterations.is_some()
+            || args.max_wall.is_some()
+            || args.deadline.is_some())
+    {
+        eprintln!("[schedule] note: --run is a one-shot task; budget/interval flags are ignored");
+    }
+    // Parse --every (offline) into seconds, reusing the --max-wall duration grammar.
+    let every_secs = match &every {
+        Some(s) => Some(
+            autonomy::parse_duration(s)
+                .map_err(|e| anyhow::anyhow!("--every: {e}"))?
+                .as_secs(),
+        ),
+        None => None,
+    };
+
+    let now = OffsetDateTime::now_utc();
+    let id = Uuid::new_v4().to_string();
+    let sched = schedule::build_schedule(
+        id.clone(),
+        schedule::Trigger {
+            at: at.as_deref(),
+            every_secs,
+            cron: cron.as_deref(),
+        },
+        command,
+        payload,
+        &args,
+        now,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if sched.run_at <= schedule::to_rfc3339_utc(now) {
+        eprintln!(
+            "[schedule] note: {} is not in the future — it fires on the next daemon tick",
+            sched.run_at
+        );
+    }
+    open_store()?
+        .add_schedule(&sched)
+        .context("saving the schedule")?;
+    let recur = if let Some(c) = &cron {
+        format!(" (cron {c})")
+    } else if let Some(e) = &every {
+        format!(" (repeats every {e})")
+    } else {
+        String::new()
+    };
+    println!(
+        "[schedule] added {id} — {command} at {}{recur} (UTC)",
+        sched.run_at
+    );
+    println!("start the scheduler to fire it: berserker schedule run");
+    Ok(())
+}
+
+/// `berserker schedule rm` — remove a job by id (no key required).
+fn schedule_rm(id: &str) -> Result<()> {
+    let store = open_store()?;
+    if store
+        .get_schedule(id)
+        .context("looking up the schedule")?
+        .is_none()
+    {
+        eprintln!("no schedule with id '{id}' (see: berserker schedule list)");
+        return Ok(());
+    }
+    store.delete_schedule(id).context("removing the schedule")?;
+    println!("[schedule] removed {id}");
+    Ok(())
+}
+
+/// `berserker schedule list` — all jobs, soonest first (no key required).
+fn print_schedules(store: &Store) -> Result<()> {
+    let jobs = store.list_schedules().context("listing schedules")?;
+    if jobs.is_empty() {
+        eprintln!("no scheduled jobs");
+        return Ok(());
+    }
+    for j in jobs {
+        let recur = match (j.kind.as_str(), j.spec.as_deref()) {
+            ("interval", Some(s)) => format!("every {s}s"),
+            ("cron", Some(s)) => format!("cron {s}"),
+            (k, _) => k.to_string(),
+        };
+        println!(
+            "{}  {:<9} {:<5} {:<11} {}  {}",
+            j.id,
+            j.status.as_str(),
+            j.command,
+            recur,
+            j.run_at,
+            one_line(&j.payload, 50),
+        );
+        if let Some(lr) = &j.last_run {
+            println!(
+                "    last fired {lr}  session {}",
+                j.last_session_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Everything a fired scheduled job inherits from the `schedule run` invocation: the
+/// redaction channel, display options, and tool posture. The per-job budget/interval
+/// come from the schedule's own [`ScheduleArgs`]; this is the global context (so a
+/// `--redacted --slayer schedule run` applies that posture to every job it fires).
+struct ScheduleFire {
+    channel: Arc<RedactionChannel>,
+    display: DisplayOpts,
+    prompted: bool,
+    remember: bool,
+    read_only: bool,
+    markdown: bool,
+}
+
+/// The foreground scheduler (`berserker schedule run`): every `tick` seconds, fire
+/// any `pending` job whose `run_at` has arrived — one at a time — then sleep. A fired
+/// job runs headless (no TUI) via the same `run_hunt`/`run_loop`/`run_agent` paths as
+/// an interactive invocation, so every safety gate applies unchanged. Ctrl-C during
+/// the sleep stops the daemon; Ctrl-C during a job stops that job (press again at the
+/// next tick to stop the daemon). Jobs fire only while this is running.
+async fn run_schedule_daemon(cfg: &Config, fire: ScheduleFire, tick: u64) -> Result<()> {
+    // Fail fast if a key is required but absent — before entering the loop / first fire.
+    let _ = build_provider(cfg)?;
+    let tick = tick.max(1);
+    let store = open_store()?;
+    let pending = store
+        .list_schedules()
+        .map(|v| {
+            v.iter()
+                .filter(|s| s.status == ScheduleStatus::Pending)
+                .count()
+        })
+        .unwrap_or(0);
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &format!(
+                "[schedule] daemon up — tick {tick}s, {pending} pending job(s). Ctrl-C to stop."
+            ),
+            stderr_color()
+        )
+    );
+    loop {
+        let now = schedule::to_rfc3339_utc(OffsetDateTime::now_utc());
+        let due = match store.list_due_schedules(&now) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing due schedules");
+                Vec::new()
+            }
+        };
+        for job in due {
+            fire_due_job(cfg, &fire, &store, &job).await;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(tick)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!(
+                    "{}",
+                    style::line(
+                        Role::Prompt,
+                        "[schedule] stopped by operator (Ctrl-C)",
+                        stderr_color()
+                    )
+                );
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fire one due job: mark it `running`, run it, then record the outcome — one-shot
+/// jobs settle to `done`/`failed`; recurring jobs re-arm their next `run_at`. The
+/// spawned session id is captured (directly for a `run`, by diff for `hunt`/`loop`)
+/// so the schedule row points at the run it launched. Never propagates an error: a
+/// failed job must not take the daemon down.
+async fn fire_due_job(cfg: &Config, fire: &ScheduleFire, store: &Store, job: &Schedule) {
+    if let Err(e) = store.set_schedule_status(&job.id, ScheduleStatus::Running) {
+        tracing::warn!(error = %e, "marking schedule running");
+    }
+    eprintln!(
+        "{}",
+        style::line(
+            Role::Prompt,
+            &format!(
+                "[schedule] firing {} — {} {}",
+                job.id,
+                job.command,
+                one_line(&job.payload, 60)
+            ),
+            stderr_color()
+        )
+    );
+
+    let before: HashSet<String> = match store.list_sessions() {
+        Ok(v) => v.into_iter().map(|s| s.id).collect(),
+        Err(_) => HashSet::new(),
+    };
+    let result = fire_job(cfg, fire, job).await;
+    let fired_at = schedule::to_rfc3339_utc(OffsetDateTime::now_utc());
+
+    match result {
+        Ok(captured) => {
+            let session_id = captured.or_else(|| new_session_id(store, &before));
+            // One-shot → next_run None → Done; recurring → re-arm (Slice 7c-iii/iv).
+            let (next_status, next_run_at) = match schedule::next_run(
+                job.kind,
+                job.spec.as_deref(),
+                OffsetDateTime::now_utc(),
+            ) {
+                Some(n) => (ScheduleStatus::Pending, Some(schedule::to_rfc3339_utc(n))),
+                None => (ScheduleStatus::Done, None),
+            };
+            if let Err(e) = store.mark_schedule_fired(
+                &job.id,
+                &fired_at,
+                session_id.as_deref(),
+                next_status,
+                next_run_at.as_deref(),
+            ) {
+                tracing::warn!(error = %e, "recording schedule fire");
+            }
+            let tail = session_id
+                .as_deref()
+                .map(|s| format!(" — session {s}"))
+                .unwrap_or_default();
+            eprintln!(
+                "{}",
+                style::line(
+                    Role::Prompt,
+                    &format!("[schedule] job {} done{tail}", job.id),
+                    stderr_color()
+                )
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                style::line(
+                    Role::Error,
+                    &format!("[schedule] job {} failed: {e:#}", job.id),
+                    stderr_color()
+                )
+            );
+            let session_id = new_session_id(store, &before);
+            if let Err(e2) = store.mark_schedule_fired(
+                &job.id,
+                &fired_at,
+                session_id.as_deref(),
+                ScheduleStatus::Failed,
+                None,
+            ) {
+                tracing::warn!(error = %e2, "recording schedule failure");
+            }
+        }
+    }
+}
+
+/// Launch a job's run with the inherited posture + its own budget, headless (no TUI).
+/// Returns the spawned session id when this path creates it (a `run`); `hunt`/`loop`
+/// create their own session, so the caller recovers the id by diffing the session list.
+async fn fire_job(cfg: &Config, fire: &ScheduleFire, job: &Schedule) -> Result<Option<String>> {
+    let args: ScheduleArgs = serde_json::from_str(&job.args).unwrap_or_default();
+    let budget = parse_loop_budget(
+        args.max_iterations,
+        args.max_wall.clone(),
+        args.deadline.clone(),
+    )?;
+    match job.command.as_str() {
+        "loop" => {
+            run_loop(
+                build_provider(cfg)?,
+                cfg,
+                job.payload.clone(),
+                LoopOpts {
+                    budget,
+                    interval: args.interval,
+                    display: fire.display,
+                    prompted: fire.prompted,
+                    remember: fire.remember,
+                    read_only: fire.read_only,
+                    channel: fire.channel.clone(),
+                    log_path: None,
+                    tui: false,
+                    markdown: fire.markdown,
+                },
+            )
+            .await?;
+            Ok(None)
+        }
+        "run" => {
+            let store = open_store()?;
+            let id = Uuid::new_v4().to_string();
+            store
+                .create_session(&id, &job.payload, &cfg.model, cfg.profile.as_str())
+                .context("creating the scheduled run session")?;
+            run_agent(
+                build_provider(cfg)?,
+                cfg,
+                vec![Message::user(job.payload.clone())],
+                RunOpts {
+                    display: fire.display,
+                    prompted: fire.prompted,
+                    remember: fire.remember,
+                    read_only: fire.read_only,
+                    channel: fire.channel.clone(),
+                    tui: false,
+                    markdown: fire.markdown,
+                    log_path: None,
+                },
+                Some((store, id.clone(), 0)),
+            )
+            .await?;
+            Ok(Some(id))
+        }
+        // hunt — and the fail-safe default for any unrecognized command string.
+        _ => {
+            run_hunt(
+                build_provider(cfg)?,
+                cfg,
+                job.payload.clone(),
+                HuntOpts {
+                    budget,
+                    interval: args.interval,
+                    display: fire.display,
+                    prompted: fire.prompted,
+                    remember: fire.remember,
+                    read_only: fire.read_only,
+                    channel: fire.channel.clone(),
+                    log_path: None,
+                    tui: false,
+                    markdown: fire.markdown,
+                },
+            )
+            .await?;
+            Ok(None)
+        }
+    }
+}
+
+/// The newest session id not present in `before` — the run a just-fired `hunt`/`loop`
+/// job created (sequential firing guarantees at most one new session between snapshots).
+fn new_session_id(store: &Store, before: &HashSet<String>) -> Option<String> {
+    store
+        .list_sessions()
+        .ok()?
+        .into_iter()
+        .map(|s| s.id)
+        .find(|id| !before.contains(id))
 }
 
 /// Print findings — across all sessions (newest first) or one session

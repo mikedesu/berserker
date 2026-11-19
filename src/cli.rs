@@ -308,6 +308,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: PromptCmd,
     },
+    /// Schedule autonomous jobs to fire later, and run the scheduler daemon.
+    ///
+    /// `add` arms a job (one-shot in v1), `list`/`rm` manage them, and `run` is the
+    /// foreground daemon that fires due jobs — headless, with the same safety gates
+    /// as `hunt`/`loop`. Jobs fire only while `schedule run` is attached.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleCmd,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -324,4 +333,65 @@ pub enum PromptCmd {
     Revert { version: i64 },
     /// Print the path to the BERSERKER.md body file.
     Path,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScheduleCmd {
+    /// Arm a job to fire at a time (`--at`) and/or on a repeating interval (`--every`).
+    /// Give exactly one of --hunt / --loop / --run.
+    Add {
+        /// First-fire time: `+DURATION` from now (`+30m`, `+2h`, `+1h30m`, `+1d`) or an
+        /// absolute RFC3339 time (`2026-11-01T18:00:00Z`). A past absolute time fires on
+        /// the next daemon tick (catch-up). Optional when `--every` is given (the first
+        /// fire is then one interval from now).
+        #[arg(long, value_name = "WHEN")]
+        at: Option<String>,
+        /// Repeat every this long (`1h`, `30m`, `12h`, `1d`) — a recurring job. The daemon
+        /// re-arms it for `now + DURATION` after each run. Omit for a one-shot. Combine with
+        /// `--at` to set the first fire explicitly, then repeat from there.
+        #[arg(long, value_name = "DUR")]
+        every: Option<String>,
+        /// Repeat on a 5-field cron schedule, in UTC (e.g. `"0 9 * * 1-5"` = 09:00 UTC on
+        /// weekdays; `@daily`/`@hourly`/`@weekly`/`@monthly` nicknames work). Use on its own,
+        /// not with `--at`/`--every`. Sub-minute cadence: use `--every` instead.
+        #[arg(long, value_name = "EXPR")]
+        cron: Option<String>,
+        /// Pursue this goal autonomously (fires a `hunt`).
+        #[arg(long, value_name = "TEXT")]
+        hunt: Option<String>,
+        /// Repeat this task on a loop until a budget is hit (fires a `loop`).
+        #[arg(long = "loop", value_name = "TASK")]
+        loop_task: Option<String>,
+        /// Carry out this task once (fires a `run`; budget flags below are ignored).
+        #[arg(long = "run", value_name = "TASK")]
+        run_task: Option<String>,
+        /// Sleep this many seconds between iterations of a fired hunt/loop.
+        #[arg(long)]
+        interval: Option<u64>,
+        /// Stop a fired hunt/loop after this many iterations.
+        #[arg(long = "max-iterations", value_name = "N")]
+        max_iterations: Option<u64>,
+        /// Stop a fired hunt/loop after this much wall-clock time (e.g. 30m, 2h, 90s).
+        #[arg(long = "max-wall", value_name = "DUR")]
+        max_wall: Option<String>,
+        /// Stop a fired hunt/loop at this absolute time (RFC3339).
+        #[arg(long, value_name = "TS")]
+        deadline: Option<String>,
+    },
+    /// List scheduled jobs (soonest first). No key required.
+    List,
+    /// Remove a scheduled job by id (see `berserker schedule list`). No key required.
+    Rm {
+        /// The schedule id to remove.
+        id: String,
+    },
+    /// Run the foreground scheduler: tick, fire due jobs, repeat until Ctrl-C.
+    ///
+    /// Jobs fire **only while this is running** — keep it attached (e.g. in tmux). A
+    /// fired job runs headless and makes live model calls; due jobs fire one at a time.
+    Run {
+        /// Seconds between checks for due jobs (default 30).
+        #[arg(long, default_value_t = 30)]
+        tick: u64,
+    },
 }

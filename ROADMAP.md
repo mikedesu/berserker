@@ -1777,6 +1777,118 @@ nothing is lost. *(Added 2026-10-25.)*
   subsystem (persistence + a scheduler loop + run spawning + overlap/missed-tick policy) —
   Phase 7 capability, not a quick slice. Pairs with full-auto research + the 5g operator
   channel (schedule → hunt → Telegram notify).
+
+  **Slice 7c — `/schedule` scheduler. COMPLETE 2026-11-01 (7c-i…7c-iv; uncommitted; 426 lib +
+  13 bin green, clippy `-D` + fmt clean). Decisions
+  (operator 2026-11-01, AskUserQuestion): a foreground `berserker schedule run` daemon (no
+  OS detaching in v1); the `/schedule` TUI slash does full add/list/rm; a job may launch
+  `hunt`, `loop`, or `run`.** Build order is one-shot (`at`) first — the smallest shippable
+  slice, no cron parser — then interval, then cron. Each sub-slice is green and runnable.
+
+  Design (locked to the code as it stands, verbatim integration points below):
+  - New `schedules` table in `session.rs` `SCHEMA` (`IF NOT EXISTS`, like `digests`/`parked`
+    at `session.rs:48-71`): `id TEXT PK, kind TEXT ('once'|'interval'|'cron'), spec TEXT
+    NULL (interval secs / cron expr), command TEXT ('hunt'|'loop'|'run'), payload TEXT
+    (goal/task), args TEXT (JSON: budget quartet + inner interval), run_at TEXT (RFC3339
+    UTC), status TEXT ('pending'|'running'|'done'|'failed'|'canceled'), created TEXT,
+    last_run TEXT NULL, last_session_id TEXT NULL`. No FK on `last_session_id` (a schedule
+    outlives the session it spawns). Index `(status, run_at)`. RFC3339 UTC sorts
+    lexicographically, so `status='pending' AND run_at <= :now ORDER BY run_at` selects due
+    jobs (reuse `now_rfc3339()`, `session.rs:885`).
+  - Fail-safe parses (safety — a corrupt row must never trigger an unwanted paid run):
+    unknown `status` → `Canceled` (inert), unknown `kind` → `Once` (fires at most once).
+    `as_str`/`parse` in the `ParkedStatus`/`Severity` idiom (`session.rs:160-167`).
+  - Per-job state = {command, payload, budget, inner interval}. Process-global posture
+    (redaction, slayer, model, telegram, log) is inherited from the `berserker … schedule
+    run` invocation's `Config`: fired jobs call the existing `run_hunt` (`main.rs:1658`),
+    `run_loop` (`main.rs:1275`), or `run_agent` (`main.rs:612`) with the daemon's `&cfg`. A
+    fired job is a normal autonomy run — every §4 gate applies unchanged (write-confinement
+    unless the daemon ran `--slayer`, outward PARK, redaction, injection). The scheduler
+    adds no bypass.
+  - Overlap / missed-tick: fire due jobs **one at a time** (sequential — a long job blocks
+    the tick; due jobs queue and fire after). Overdue `pending` jobs fire late on the next
+    tick (catch-up). Fired jobs run **headless** (TUI forced off) even though the daemon
+    process is foreground.
+  - Pure, clock-injected helpers for tests (no key, like `Tracker::hit_at` at
+    `autonomy.rs:219`): `parse_when(s, now)` (`+30m`/`+2h`/`+1d` via `parse_duration`, else
+    RFC3339 absolute → UTC `run_at`); `next_run(kind, spec, last)` (once → `None`; interval
+    → `last + secs`; cron → from the expr); the due-filter.
+
+  **Slice 7c-i — one-shot core (table + `berserker schedule` subcommand + the foreground
+  daemon).** Runnable: `berserker schedule add --at +1m --hunt "…"` then `berserker
+  schedule run` fires it once, creating a persisted session, and marks it `done`.
+  - [x] `session.rs`: the `schedules` table in `SCHEMA`; a `Schedule` struct +
+        `ScheduleKind`/`ScheduleStatus` enums (fail-safe parse — unknown kind → `Once`,
+        unknown status → `Canceled`/inert); Store methods `add_schedule`, `list_schedules`,
+        `list_due_schedules(now)`, `get_schedule`, `set_schedule_status`,
+        `mark_schedule_fired(id, last_run, session_id, next_status, next_run_at)`,
+        `delete_schedule` — the `parked` idiom. New lib module `src/schedule.rs` for the
+        pure clock-injected logic: `parse_when`, `next_run`, `to_rfc3339_utc` (fixed-width
+        UTC so the due-check `run_at <= now` is chronological), `build_once`, `ScheduleArgs`.
+  - [x] `cli.rs`: `Commands::Schedule { action: ScheduleCmd }` + the nested `ScheduleCmd`
+        (`Add { at, one of --hunt/--loop/--run, interval, max_iterations, max_wall,
+        deadline }`, `List`, `Rm { id }`, `Run { tick }` default 30). `banner_wanted`
+        excludes it; it is non-TUI.
+  - [x] `main.rs`: dispatch arm → `schedule_add` / `print_schedules` / `schedule_rm`
+        (**offline**, no key) + `run_schedule_daemon` (the tick loop: `select!` over
+        `sleep(tick)` vs `ctrl_c`, fire due jobs one at a time via `fire_job` →
+        `run_hunt`/`run_loop`/`run_agent` headless with the daemon's `&cfg`, then
+        `mark_schedule_fired`; once → `done`). `fire_job` captures the spawned session id
+        (directly for `run`, by a before/after `list_sessions` diff for `hunt`/`loop`).
+  - [x] Tests: `parse_when`/`next_run`/`to_rfc3339_utc`/`build_once`/`ScheduleArgs`
+        (`schedule.rs`); Store round-trip + `list_due_schedules` status+time boundary +
+        `mark_schedule_fired` + fail-safe enums (`session.rs`). Offline CLI smoke verified
+        (add/list/rm + the error paths); the live daemon fire is operator-run.
+
+  **Slice 7c-ii — `/schedule` TUI slash (full add/list/rm). DONE.** Runnable: `/schedule
+  list`, `/schedule add +2h hunt "…"`, `/schedule rm <id>` in an interactive TUI session.
+  - [x] `slash.rs`: `("schedule", …)` in `BUILTINS`; pure `parse_schedule(args)` →
+        `ScheduleRequest{ List | Rm(id) | Add(ScheduleAdd) }` (bad input → `Err(usage)` →
+        a `Note`); new `SlashOutcome::Schedule(ScheduleRequest)`.
+  - [x] `tui.rs`: `PaletteRun::Schedule(req)` + the palette-run arm calls
+        `run_schedule_request(store, req)` (shares `schedule::build_once` with the
+        subcommand, one-shot only from the TUI) and notes each result line; a `Store`
+        is threaded into `TuiConfig.schedule_store` (global — `main` passes `open_store().ok()`
+        even for a non-persisted bare session).
+  - [x] Tests: `parse_schedule` + dispatch routing (`slash.rs`); `palette_run` →
+        `Schedule`, and `run_schedule_request` add/list/rm against an in-memory store (`tui.rs`).
+
+  **Slice 7c-iii — interval recurrence. DONE 2026-11-01.** `kind='interval'`, `spec`=secs;
+  the daemon's `fire_due_job` already re-arms via `next_run` (built in 7c-i), so this slice
+  is the *creation* path: a `--every <DUR>` flag on `schedule add`.
+  - [x] `schedule.rs`: generalize `build_once` → `build_schedule(id, at: Option, every_secs:
+        Option<u64>, …)` — `--at` only ⇒ one-shot; `--every` only ⇒ interval, first fire
+        `now + every`; both ⇒ interval anchored at `--at`; neither ⇒ `Err`. `build_once` is
+        now a thin wrapper (the TUI stays one-shot).
+  - [x] `cli.rs`: `--at` is now optional; new `--every <DUR>` (the `--max-wall` grammar).
+        `main.rs` `schedule_add` parses `--every` offline → secs → `build_schedule`, and the
+        add confirmation + `schedule list`/TUI list show the recurrence (`every Ns`).
+  - [x] Tests: `build_schedule` interval/anchored/neither/zero (`schedule.rs`);
+        `mark_schedule_fired` interval re-arm keeps it `pending` + advances `run_at`
+        (`session.rs`). Offline CLI smoke verified (`--every`, `--at`+`--every`, errors). The
+        live interval re-fire is operator-run.
+
+  **Slice 7c-iv — cron recurrence. DONE 2026-11-01.** Decision (operator, AskUserQuestion):
+  **hand-roll** — chrono (which every cron crate pulls) is not in the tree, so a crate adds a
+  second datetime stack for one branch, against CLAUDE.md §6; realistic need is a 5-field
+  minute-granular schedule (sub-minute is `--every`'s job).
+  - [x] `schedule.rs`: `CronSchedule` + `parse_cron` (5 fields, each `* N N-M N,M */S N-M/S
+        N/S`; dow `0-6` with `7`=Sun; `@hourly/@daily/@weekly/@monthly/@yearly` nicknames;
+        numeric-only, no JAN/MON names) + `CronSchedule::next_after` (minute-step "next match
+        after", **UTC**, 5-year cap → `None` for impossible dates like Feb 30) + the standard
+        day-of-month/day-of-week OR rule. `next_run`'s cron branch re-parses the stored spec
+        and advances; `build_schedule` gains a `cron` path (exclusive with `--at`/`--every`).
+  - [x] `cli.rs`/`main.rs`: `--cron <EXPR>` on `schedule add` (validated offline — a bad or
+        never-matching expr fails at add, no key); `schedule list` + TUI list show `cron <expr>`.
+        The 8-arg `build_schedule` bundles the `--at`/`--every`/`--cron` trio into a `Trigger`
+        struct (the `HuntOpts`/`LoopOpts` convention) to stay under clippy's arg bar.
+  - [x] Tests: `parse_cron` fields/ranges/steps/nicknames/errors; `next_after` daily/weekday/
+        step/dom-dow-OR/impossible-date; `next_run` cron branch; `build_schedule` cron +
+        exclusivity. Offline CLI smoke verified (`--cron`, `@daily`, and the error paths). The
+        live cron re-fire is operator-run.
+
+  `berserker schedule run` makes **live paid autonomous calls → operator-run only**;
+  `add`/`list`/`rm` are offline.
 - **`/compact` — manual, on-demand compaction (operator note 2026-10-29; a big one).**
   Compaction already exists but is **automatic only**: inside `Agent::run`, when
   `budget.is_due(used)` (`used ≥ min(ceiling, compact_at)`) it folds the settled prefix into a
