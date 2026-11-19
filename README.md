@@ -69,13 +69,18 @@ effort = "high"            # low | medium | high | xhigh | max
 ```sh
 berserker --mythos --max-cost 5 --effort low
 berserker --mythos --max-cost 5 run "inspect the project and complete one bounded task"
+berserker --mythos --max-cost 5 hunt --goal "pursue one authorized lead" --max-iterations 3
+berserker --mythos loop "continue the bounded task" --max-wall 10m
 berserker spend
 ```
 
 The saved Mythos TUI and saved-chat resume are available; project listing/reading
 asks once per launch before excerpts leave the machine. `chat`, `repl`, and
-one-shot full-tool `run` are also available. Mythos `loop`, `hunt`, and
-`schedule run` are intentionally blocked until their autonomy/resume test slice lands.
+full-tool `run`, `loop`, `hunt`, and scheduled jobs are available. Ordinary
+tool-bearing sessions resume from their committed SQLite transcript (and digest)
+with `berserker --mythos resume <id>`; saved text chats retain their SDK-checkpoint
+resume path. Per-run cost caps survive internal sidecar restarts, and a cap/refusal
+stops autonomy without an extra settlement turn.
 
 Mythos requests have a **30-day data-retention posture**. Assume prompts, target
 data, and tool results sent to Mythos are retained for that period. The sidecar
@@ -98,7 +103,9 @@ berserker --redacted                  # interactive, redacted livestream mode
 
 In an interactive TUI session, type `/` for the command palette (`/help`, `/skills`,
 `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a double
-Ctrl-C or `/quit`.
+Ctrl-C or `/quit`. The ordinary Mythos agent TUI (`--mythos run` or a generic
+Mythos session resume) also exposes `/goal`, `/loop`, and `/schedule`; the bare
+saved-text-chat TUI intentionally keeps its smaller chat-only palette.
 
 `berserker --mythos` opens a saved text chat. Find its ID with `berserker sessions`
 and reopen it with `berserker --mythos resume <id>`. Use `--no-tui` for the plain

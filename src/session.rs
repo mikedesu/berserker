@@ -831,6 +831,42 @@ impl Store {
         Ok(())
     }
 
+    /// Append a settled group of messages atomically. Native assistant tool calls
+    /// and their result messages use this path so a crash can leave either the
+    /// whole exchange or none of it, never a reusable pending tool id.
+    pub fn append_messages(
+        &self,
+        id: &str,
+        start_seq: i64,
+        messages: &[Message],
+    ) -> rusqlite::Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let encoded = messages
+            .iter()
+            .map(|message| {
+                serde_json::to_string(message)
+                    .map(|json| (message.role.as_str(), json))
+                    .map_err(to_sqlite_err)
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for (offset, (role, json)) in encoded.iter().enumerate() {
+            tx.execute(
+                "INSERT OR REPLACE INTO messages (session_id, seq, role, json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, start_seq + offset as i64, role, json],
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET updated = ?2 WHERE id = ?1",
+            params![id, now_rfc3339()],
+        )?;
+        tx.commit()
+    }
+
     /// The full transcript for a session, in order.
     pub fn load_messages(&self, id: &str) -> rusqlite::Result<Vec<Message>> {
         read_transcript(&self.lock(), id)
@@ -1433,6 +1469,13 @@ fn now_rfc3339() -> String {
 /// holds the recorder behind a shared reference without changing `run`'s shape.
 pub trait Recorder: Send + Sync {
     fn on_message(&self, msg: &Message);
+    /// Persist a settled message group. The default preserves the legacy hook;
+    /// SQLite overrides it with one transaction.
+    fn on_messages(&self, messages: &[Message]) {
+        for message in messages {
+            self.on_message(message);
+        }
+    }
     fn on_checkpoint(&self, step: usize);
     /// Called when the loop folds raw messages `0..=covers_through` into a digest.
     /// Default no-op (non-persisting sessions keep nothing).
@@ -1473,6 +1516,22 @@ impl Recorder for SqliteRecorder {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.store.append_message(&self.session_id, seq, msg) {
             tracing::error!(session = %self.session_id, seq, error = %e, "failed to persist message");
+        }
+    }
+    fn on_messages(&self, messages: &[Message]) {
+        if messages.is_empty() {
+            return;
+        }
+        let len = messages.len() as i64;
+        let seq = self.next_seq.fetch_add(len, Ordering::SeqCst);
+        if let Err(e) = self.store.append_messages(&self.session_id, seq, messages) {
+            tracing::error!(
+                session = %self.session_id,
+                seq,
+                count = messages.len(),
+                error = %e,
+                "failed to persist settled message group"
+            );
         }
     }
     fn on_checkpoint(&self, step: usize) {

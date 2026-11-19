@@ -2295,44 +2295,46 @@ first; only the calls used in `repl.py` are verified.
     A new CLI invocation gets a new per-run cap; the monthly ledger remains cumulative.
 
   **7e-vi-a — stop semantics and cumulative spend (gate stays closed).**
-  - [ ] Replace the assessment-only `(String, Usage)` result with a text-completion outcome that
+  - [x] Replace the assessment-only `(String, Usage)` result with a text-completion outcome that
         carries content, usage, cumulative cost, cost-cap, and refusal category. Keep compaction's
         best-effort summary behavior separate.
-  - [ ] In both plain and TUI hunt drivers, stop immediately when an assessment hits the cap or is
+  - [x] In both plain and TUI hunt drivers, stop immediately when an assessment hits the cap or is
         refused. Do not parse/evaluate that response and do not enqueue a settlement/write-up.
-  - [ ] In the TUI loop/hunt driver, handle `RunOutcome::{CostCap,Refused}` before assessment,
+  - [x] In the TUI loop/hunt driver, handle `RunOutcome::{CostCap,Refused}` before assessment,
         iteration nudges, sleeps, or settlement. Preserve the existing resumable session and send
         the same end notification as the plain driver.
-  - [ ] Pin one allowance across main turns, tool continuations, tool-set restarts for assessment,
+  - [x] Pin one allowance across main turns, tool continuations, tool-set restarts for assessment,
         return-to-tools restarts, loop iterations, and the allowed non-cost settlement path. A
         synthetic pre-request cap stop must not start another sidecar or tool.
 
   **7e-vi-b — autonomy recovery and interruption (gate stays closed).**
-  - [ ] Dispatch `resume` by stored session kind: saved Mythos chats retain their SDK-checkpoint
+  - [x] Dispatch `resume` by stored session kind: saved Mythos chats retain their SDK-checkpoint
         path; ordinary Mythos `run`/`loop`/`hunt` sessions use the generic persisted transcript path.
         Reject an accidental provider/profile mismatch with a precise command hint.
-  - [ ] Replay only settled SQLite messages/digests after a restart or dropped stream. Never persist
+  - [x] Replay only settled SQLite messages/digests after a restart or dropped stream. Never persist
         a partial assistant/tool turn, never reuse pending tool ids, and keep the existing parked
         action settlement that runs when the operator resumes an autonomy session.
-  - [ ] Isolate every sidecar from terminal Ctrl-C delivery and let Rust own interruption. Verify
+  - [x] Isolate every sidecar from terminal Ctrl-C delivery and let Rust own interruption. Verify
         interruption leaves a resumable transcript and that the next attempt starts/replays cleanly.
 
   **7e-vi-c — orchestration coverage, then capability unlock.**
-  - [ ] Extend the deterministic fake sidecar with autonomy scripts, without network/SDK access:
+  - [x] Extend the deterministic fake sidecar with autonomy scripts, without network/SDK access:
         tool progress; structured hunt `continue`, `pivot`, `done`, and `blocked`; PARK; refusal;
         cap during work and assessment; an interruptible turn; and transcript replay.
-  - [ ] Exercise bounded plain and TUI-driver loop/hunt behavior: iteration budgets, assessment
+  - [x] Exercise bounded plain and TUI-driver loop/hunt behavior: iteration budgets, assessment
         decisions, forced non-cost settlement, no settlement on cap/refusal, persisted tools and
         PARK rows, Telegram notifier events, interruption, and restart/resume.
-  - [ ] Exercise scheduled Mythos `run`/`loop`/`hunt` jobs through the real fire path: fresh cap per
+  - [x] Exercise scheduled Mythos `run`/`loop`/`hunt` jobs through the real fire path: fresh cap per
         firing, monthly-cap recheck, sequential firing, session linkage, one-shot completion, and
         recurring re-arm after success. A failed/refused/capped job must have a deterministic stored
         outcome and must not crash the daemon.
-  - [ ] Only after those tests pass, remove the Mythos gate for `loop`, `hunt`, and `schedule run`;
+  - [x] Only after those tests pass, remove the Mythos gate for `loop`, `hunt`, and `schedule run`;
         enable `/goal`, `/loop`, and `/schedule` in the ordinary Mythos agent TUI. SDK built-ins and
         settings remain disabled and every tool still crosses the Rust authorization/safety layer.
-  - [ ] Run bridge tests, the full Rust suite, fmt, clippy `-D warnings`, and fake-sidecar CLI smokes.
+  - [x] Run bridge tests, the full Rust suite, fmt, clippy `-D warnings`, and fake-sidecar CLI smokes.
         Make no live model call.
+        *(Built 2026-11-19: 478 library + 26 binary tests, 26 Python bridge tests,
+        fmt, clippy `-D warnings`, deterministic fake-sidecar assessment smoke; no live call.)*
 
   **7e-vi-d — operator acceptance (live, operator-run).**
   - [ ] Install/package the completed slice, then run a real authorized bug-bounty hunt with an

@@ -47,7 +47,7 @@ use tokio::sync::{
 };
 use tui_textarea::TextArea;
 
-use crate::agent::{Agent, AgentError, EventSink, FoldReport, RunOutcome, StopReason};
+use crate::agent::{Agent, AgentError, EventSink, FoldReport, RunOutcome, StopReason, TextOutcome};
 use crate::authorize::Approver;
 use crate::autonomy::{
     AssessStatus, Budget, BudgetHit, EngineInput, StopEngine, Terminal as LoopTerminal, Tracker,
@@ -1654,6 +1654,9 @@ pub struct TurnsSummary {
     /// Evidence-backed findings the hunt stop engine banked (hunt mode only; `0`
     /// for `loop` / interactive runs).
     pub findings: u64,
+    /// The TUI sends the autonomy end event immediately when auto mode stops,
+    /// before it remains open for interactive follow-ups.
+    pub terminal_notified: bool,
 }
 
 fn add_usage(acc: &mut Usage, u: &Usage) {
@@ -2003,71 +2006,112 @@ pub async fn run<P: Provider>(
                                     Role::Prompt,
                                     format!("iteration {} finished", tracker.iterations()),
                                 );
-                                // Self-assessment: a dedicated text-only call, kept out
-                                // of the persisted transcript (pushed then popped), and
-                                // interruptible (Ctrl-C/Esc).
-                                app.mode = Mode::Idle;
-                                app.status = Some("assessing progress — Ctrl-C stops".to_string());
-                                guard.draw(&app)?;
-                                messages.push(Message::user(
-                                    crate::autonomy::ASSESSMENT_REQUEST.to_string(),
-                                ));
-                                let assessed = assess_or_interrupt(
-                                    agent,
-                                    messages.as_slice(),
-                                    &mut input,
-                                    &mut app,
-                                    &mut guard,
-                                )
-                                .await?;
-                                messages.pop();
-                                match assessed {
-                                    None => {
-                                        summary.terminal = Some(LoopTerminal::Blocked(
-                                            "interrupted by operator".to_string(),
-                                        ));
-                                    }
-                                    Some(Err(e)) => {
-                                        app.note(
-                                            Role::Error,
-                                            format!("assessment call failed: {e}"),
-                                        );
-                                        summary.terminal = Some(LoopTerminal::Blocked(
-                                            "assessment call failed".to_string(),
-                                        ));
-                                    }
-                                    Some(Ok((text, usage))) => {
-                                        add_usage(&mut summary.usage, &usage);
-                                        add_usage(&mut app.usage, &usage);
-                                        let parsed = crate::autonomy::parse_assessment(&text);
-                                        report_assessment_tui(parsed.as_ref(), &mut app);
-                                        let verdict = engine.evaluate(match &parsed {
-                                            Some(a) => EngineInput {
-                                                status: a.status,
-                                                next_focus: &a.next_focus,
-                                                new_findings: a.evidenced_findings(),
-                                                took_action,
-                                            },
-                                            None => EngineInput {
-                                                status: AssessStatus::Unknown,
-                                                next_focus: "",
-                                                new_findings: 0,
-                                                took_action,
-                                            },
-                                        });
-                                        app.note(
-                                            Role::Dim,
-                                            format!("hunt: {}", describe_verdict_tui(&verdict)),
-                                        );
-                                        // Push a notification when the engine banks new
-                                        // evidence-backed finding(s) this iteration (5g-ii).
-                                        let banked = engine.findings_banked();
-                                        if banked > prev_banked {
-                                            let titles = parsed
-                                                .as_ref()
-                                                .map(|a| a.evidenced_titles())
-                                                .unwrap_or_default();
-                                            notifier
+                                if let Some(terminal) =
+                                    provider_stop_terminal(o.stop, o.refusal.as_deref())
+                                {
+                                    summary.terminal = Some(terminal);
+                                } else {
+                                    // Self-assessment: a dedicated text-only call, kept out
+                                    // of the persisted transcript (pushed then popped), and
+                                    // interruptible (Ctrl-C/Esc).
+                                    app.mode = Mode::Idle;
+                                    app.status =
+                                        Some("assessing progress — Ctrl-C stops".to_string());
+                                    guard.draw(&app)?;
+                                    messages.push(Message::user(
+                                        crate::autonomy::ASSESSMENT_REQUEST.to_string(),
+                                    ));
+                                    let assessed = assess_or_interrupt(
+                                        agent,
+                                        messages.as_slice(),
+                                        &mut input,
+                                        &mut app,
+                                        &mut guard,
+                                    )
+                                    .await?;
+                                    messages.pop();
+                                    match assessed {
+                                        None => {
+                                            summary.terminal = Some(LoopTerminal::Blocked(
+                                                "interrupted by operator".to_string(),
+                                            ));
+                                        }
+                                        Some(Err(e)) => {
+                                            app.note(
+                                                Role::Error,
+                                                format!("assessment call failed: {e}"),
+                                            );
+                                            summary.terminal = Some(LoopTerminal::Blocked(
+                                                "assessment call failed".to_string(),
+                                            ));
+                                        }
+                                        Some(Ok(outcome)) => {
+                                            add_usage(&mut summary.usage, &outcome.usage);
+                                            add_usage(&mut app.usage, &outcome.usage);
+                                            summary.cost_usd =
+                                                outcome.cost_usd.or(summary.cost_usd);
+                                            summary.refusal = outcome
+                                                .refusal
+                                                .clone()
+                                                .or_else(|| summary.refusal.clone());
+                                            if let Some(terminal) = provider_stop_terminal(
+                                                outcome.stop,
+                                                outcome.refusal.as_deref(),
+                                            ) {
+                                                summary.last_stop = Some(outcome.stop);
+                                                match outcome.stop {
+                                                    StopReason::CostCap => app.note(
+                                                        Role::Usage,
+                                                        "assessment reached the cost cap — stopping, no write-up",
+                                                    ),
+                                                    StopReason::Refused => app.note(
+                                                        Role::Blocked,
+                                                        format!(
+                                                            "assessment refused (category: {}) — stopping",
+                                                            outcome
+                                                                .refusal
+                                                                .as_deref()
+                                                                .unwrap_or("unspecified")
+                                                        ),
+                                                    ),
+                                                    StopReason::Done | StopReason::MaxSteps => {}
+                                                }
+                                                summary.terminal = Some(terminal);
+                                            } else {
+                                                let parsed = crate::autonomy::parse_assessment(
+                                                    &outcome.content,
+                                                );
+                                                report_assessment_tui(parsed.as_ref(), &mut app);
+                                                let verdict = engine.evaluate(match &parsed {
+                                                    Some(a) => EngineInput {
+                                                        status: a.status,
+                                                        next_focus: &a.next_focus,
+                                                        new_findings: a.evidenced_findings(),
+                                                        took_action,
+                                                    },
+                                                    None => EngineInput {
+                                                        status: AssessStatus::Unknown,
+                                                        next_focus: "",
+                                                        new_findings: 0,
+                                                        took_action,
+                                                    },
+                                                });
+                                                app.note(
+                                                    Role::Dim,
+                                                    format!(
+                                                        "hunt: {}",
+                                                        describe_verdict_tui(&verdict)
+                                                    ),
+                                                );
+                                                // Push a notification when the engine banks new
+                                                // evidence-backed finding(s) this iteration (5g-ii).
+                                                let banked = engine.findings_banked();
+                                                if banked > prev_banked {
+                                                    let titles = parsed
+                                                        .as_ref()
+                                                        .map(|a| a.evidenced_titles())
+                                                        .unwrap_or_default();
+                                                    notifier
                                                 .send(
                                                     crate::tools::telegram::NotifyEvent::Finding {
                                                         total: banked,
@@ -2075,66 +2119,73 @@ pub async fn run<P: Provider>(
                                                     },
                                                 )
                                                 .await;
-                                            prev_banked = banked;
-                                        }
-                                        match verdict {
-                                            Verdict::Complete => {
-                                                summary.terminal = Some(LoopTerminal::Done)
-                                            }
-                                            Verdict::Blocked(r) => {
-                                                summary.terminal = Some(LoopTerminal::Blocked(r))
-                                            }
-                                            other => {
-                                                // continue / pivot / act: settle if the
-                                                // budget tripped, else run the next one.
-                                                match tracker.hit() {
-                                                    Some(hit) => {
-                                                        app.note(
+                                                    prev_banked = banked;
+                                                }
+                                                match verdict {
+                                                    Verdict::Complete => {
+                                                        summary.terminal = Some(LoopTerminal::Done)
+                                                    }
+                                                    Verdict::Blocked(r) => {
+                                                        summary.terminal =
+                                                            Some(LoopTerminal::Blocked(r))
+                                                    }
+                                                    other => {
+                                                        // continue / pivot / act: settle if the
+                                                        // budget tripped, else run the next one.
+                                                        match tracker.hit() {
+                                                            Some(hit) => {
+                                                                app.note(
                                                             Role::Prompt,
                                                             "budget reached — forcing a final write-up",
                                                         );
-                                                        let m = Message::user(
+                                                                let m = Message::user(
                                                             crate::autonomy::SETTLEMENT_NUDGE
                                                                 .to_string(),
                                                         );
-                                                        if let Some(r) = &recorder {
-                                                            r.on_message(&m);
-                                                        }
-                                                        messages.push(m);
-                                                        hunt_settle_hit = Some(hit);
-                                                        app.status = Some(
-                                                            "final write-up — running".to_string(),
-                                                        );
-                                                        pending_turn = true;
-                                                        continue 'outer;
-                                                    }
-                                                    None => {
-                                                        let interrupted = if let Some(secs) =
-                                                            auto_cfg.interval.filter(|s| *s > 0)
-                                                        {
-                                                            app.status = Some(format!(
-                                                                "next iteration in {} — Ctrl-C stops",
-                                                                fmt_remaining(Duration::from_secs(
-                                                                    secs
-                                                                ))
-                                                            ));
-                                                            guard.draw(&app)?;
-                                                            sleep_or_interrupt(
-                                                                secs, &mut input, &mut app,
-                                                                &mut guard,
-                                                            )
-                                                            .await?
-                                                        } else {
-                                                            false
-                                                        };
-                                                        if interrupted {
-                                                            summary.terminal =
+                                                                if let Some(r) = &recorder {
+                                                                    r.on_message(&m);
+                                                                }
+                                                                messages.push(m);
+                                                                hunt_settle_hit = Some(hit);
+                                                                app.status = Some(
+                                                                    "final write-up — running"
+                                                                        .to_string(),
+                                                                );
+                                                                pending_turn = true;
+                                                                continue 'outer;
+                                                            }
+                                                            None => {
+                                                                let interrupted = if let Some(
+                                                                    secs,
+                                                                ) = auto_cfg
+                                                                    .interval
+                                                                    .filter(|s| *s > 0)
+                                                                {
+                                                                    app.status = Some(format!(
+                                                                        "next iteration in {} — Ctrl-C stops",
+                                                                        fmt_remaining(
+                                                                            Duration::from_secs(
+                                                                                secs
+                                                                            )
+                                                                        )
+                                                                    ));
+                                                                    guard.draw(&app)?;
+                                                                    sleep_or_interrupt(
+                                                                        secs, &mut input, &mut app,
+                                                                        &mut guard,
+                                                                    )
+                                                                    .await?
+                                                                } else {
+                                                                    false
+                                                                };
+                                                                if interrupted {
+                                                                    summary.terminal =
                                                                 Some(LoopTerminal::Blocked(
                                                                     "interrupted by operator"
                                                                         .to_string(),
                                                                 ));
-                                                        } else {
-                                                            let nudge = match other {
+                                                                } else {
+                                                                    let nudge = match other {
                                                                 Verdict::Pivot => {
                                                                     crate::autonomy::PIVOT_NUDGE
                                                                 }
@@ -2145,18 +2196,21 @@ pub async fn run<P: Provider>(
                                                                     crate::autonomy::CONTINUE_NUDGE
                                                                 }
                                                             };
-                                                            let m =
-                                                                Message::user(nudge.to_string());
-                                                            if let Some(r) = &recorder {
-                                                                r.on_message(&m);
+                                                                    let m = Message::user(
+                                                                        nudge.to_string(),
+                                                                    );
+                                                                    if let Some(r) = &recorder {
+                                                                        r.on_message(&m);
+                                                                    }
+                                                                    messages.push(m);
+                                                                    app.status = Some(format!(
+                                                                        "iteration {} — running",
+                                                                        tracker.iterations() + 1
+                                                                    ));
+                                                                    pending_turn = true;
+                                                                    continue 'outer;
+                                                                }
                                                             }
-                                                            messages.push(m);
-                                                            app.status = Some(format!(
-                                                                "iteration {} — running",
-                                                                tracker.iterations() + 1
-                                                            ));
-                                                            pending_turn = true;
-                                                            continue 'outer;
                                                         }
                                                     }
                                                 }
@@ -2180,18 +2234,25 @@ pub async fn run<P: Provider>(
                                 Some(LoopTerminal::Blocked("iteration failed".to_string()));
                             false
                         }
-                        TurnEnd::Done(_) => {
+                        TurnEnd::Done(o) => {
                             tracker.complete_iteration();
                             app.note(
                                 Role::Prompt,
                                 format!("iteration {} finished", tracker.iterations()),
                             );
-                            match tracker.hit() {
-                                Some(hit) => {
-                                    summary.terminal = Some(LoopTerminal::Exhausted(hit));
-                                    false
+                            if let Some(terminal) =
+                                provider_stop_terminal(o.stop, o.refusal.as_deref())
+                            {
+                                summary.terminal = Some(terminal);
+                                false
+                            } else {
+                                match tracker.hit() {
+                                    Some(hit) => {
+                                        summary.terminal = Some(LoopTerminal::Exhausted(hit));
+                                        false
+                                    }
+                                    None => true,
                                 }
-                                None => true,
                             }
                         }
                     };
@@ -2241,6 +2302,13 @@ pub async fn run<P: Provider>(
                     Some(LoopTerminal::Blocked(r)) => r.clone(),
                     _ => "finished".to_string(),
                 };
+                notifier
+                    .send(crate::tools::telegram::NotifyEvent::Ended {
+                        reason: reason.clone(),
+                        findings: summary.findings,
+                    })
+                    .await;
+                summary.terminal_notified = true;
                 app.note(
                     Role::Prompt,
                     format!("{kind} ended ({reason}) — type to continue, Ctrl-C/Esc to quit"),
@@ -2338,6 +2406,7 @@ pub async fn run<P: Provider>(
                                     engine = StopEngine::new();
                                     prev_banked = 0;
                                     hunt_settle_hit = None;
+                                    summary.terminal_notified = false;
                                     app.status = Some("hunt — iteration 1 running".to_string());
                                     // Seed the goal + doctrine as a normal user turn (no agent
                                     // rebuild); the stop engine governs the rest.
@@ -2373,6 +2442,7 @@ pub async fn run<P: Provider>(
                                     engine = StopEngine::new();
                                     prev_banked = 0;
                                     hunt_settle_hit = None;
+                                    summary.terminal_notified = false;
                                     app.status = Some(format!(
                                         "loop — iteration 1 running (max wall {})",
                                         fmt_remaining(max_wall)
@@ -2851,6 +2921,20 @@ async fn sleep_or_interrupt(
     }
 }
 
+/// Convert provider-owned terminal control signals into the autonomy driver's
+/// terminal state. This check runs before assessment, nudges, sleeps, or forced
+/// settlement in both TUI loop modes.
+fn provider_stop_terminal(stop: StopReason, refusal: Option<&str>) -> Option<LoopTerminal> {
+    match stop {
+        StopReason::CostCap => Some(LoopTerminal::Exhausted(BudgetHit::Cost)),
+        StopReason::Refused => Some(LoopTerminal::Blocked(format!(
+            "model refusal: {}",
+            refusal.unwrap_or("unspecified")
+        ))),
+        StopReason::Done | StopReason::MaxSteps => None,
+    }
+}
+
 /// Run the hunt self-assessment (a text-only [`Agent::complete_text`] call) while
 /// keeping the TUI responsive: Ctrl-C/Esc interrupts (→ `None`), scroll/resize
 /// still redraw. Returns the provider result, or `None` if the operator stopped.
@@ -2860,7 +2944,7 @@ async fn assess_or_interrupt<P: Provider>(
     input: &mut EventStream,
     app: &mut App,
     guard: &mut TerminalGuard,
-) -> Result<Option<Result<(String, Usage), AgentError>>> {
+) -> Result<Option<Result<TextOutcome, AgentError>>> {
     let fut = agent.complete_text(messages);
     tokio::pin!(fut);
     loop {
@@ -3873,6 +3957,20 @@ mod tests {
     }
 
     // -- Slice 5a follow-on: autonomous loop display --------------------------
+
+    #[test]
+    fn provider_stops_are_terminal_before_auto_driver_follow_ups() {
+        assert_eq!(
+            provider_stop_terminal(StopReason::CostCap, None),
+            Some(LoopTerminal::Exhausted(BudgetHit::Cost))
+        );
+        assert_eq!(
+            provider_stop_terminal(StopReason::Refused, Some("cyber")),
+            Some(LoopTerminal::Blocked("model refusal: cyber".to_string()))
+        );
+        assert_eq!(provider_stop_terminal(StopReason::Done, None), None);
+        assert_eq!(provider_stop_terminal(StopReason::MaxSteps, None), None);
+    }
 
     #[test]
     fn auto_mode_shows_status_and_hint() {

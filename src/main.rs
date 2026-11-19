@@ -177,7 +177,6 @@ async fn run() -> Result<()> {
     // Bare `berserker` (no subcommand) ⇒ an interactive session: the full-screen TUI on a
     // terminal, or the plain REPL when piped / `--no-tui`. (clap errored before; running
     // the tool with no args should just start a chat.)
-    mythos_capability_gate(&cfg, &cli.command)?;
     let chat_tui = use_tui.then_some(!cli.no_markdown);
     let command = match cli.command {
         Some(c) => c,
@@ -338,15 +337,8 @@ async fn run() -> Result<()> {
                     anyhow::anyhow!("no session with id '{id}' (see: berserker sessions)")
                 })?;
             let saved_chat = store.is_mythos_chat(&id).context("checking session type")?;
-            if cfg.profile == Profile::Mythos || saved_chat {
-                anyhow::ensure!(
-                    saved_chat,
-                    "Mythos resume is available for chats started with `berserker --mythos`"
-                );
-                anyhow::ensure!(
-                    cfg.profile == Profile::Mythos,
-                    "open this chat with `berserker --mythos resume {id}`"
-                );
+            let route = resume_route(cfg.profile, &meta.profile, saved_chat, &id)?;
+            if route == ResumeRoute::SavedMythosChat {
                 let chat = MythosChat::resume(mythos_bridge_config(&cfg)?, store, id, &meta.model)?;
                 return run_saved_mythos_chat(
                     chat,
@@ -453,6 +445,41 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeRoute {
+    SavedMythosChat,
+    Transcript,
+}
+
+/// Select the recovery authority before building a provider. Saved Mythos chats
+/// alone may use their transactionally-bound SDK checkpoint; every ordinary
+/// run/loop/hunt session replays the committed SQLite transcript and digest.
+fn resume_route(
+    active: Profile,
+    stored_profile: &str,
+    saved_mythos_chat: bool,
+    id: &str,
+) -> Result<ResumeRoute> {
+    if saved_mythos_chat {
+        anyhow::ensure!(
+            active == Profile::Mythos,
+            "session {id} is a saved Mythos chat; resume it with `berserker --mythos resume {id}`"
+        );
+        return Ok(ResumeRoute::SavedMythosChat);
+    }
+
+    anyhow::ensure!(
+        active.as_str() == stored_profile,
+        "session {id} uses provider profile '{stored_profile}'; resume it with {}",
+        if stored_profile == Profile::Mythos.as_str() {
+            format!("`berserker --mythos resume {id}`")
+        } else {
+            format!("`berserker --profile {stored_profile} resume {id}`")
+        }
+    );
+    Ok(ResumeRoute::Transcript)
+}
+
 /// The cap actually enforced this run: the smaller of the per-run cap and the
 /// monthly remaining balance. `0`/`None` per-run means no per-run limit; a monthly
 /// budget at or below zero refuses the run.
@@ -522,25 +549,34 @@ fn mythos_bridge_config(cfg: &Config) -> Result<BridgeConfig> {
     Ok(bridge)
 }
 
-/// Mythos supports interactive text sessions and `run`. Resume checks the stored
-/// session type separately, before it constructs a provider.
-fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>) -> Result<()> {
-    if cfg.profile != Profile::Mythos {
-        return Ok(());
+/// Bind a scheduled firing to the scheduler's authoritative store. Calling this
+/// for each job re-reads the monthly spend immediately before that fire.
+fn mythos_bridge_config_for_store(cfg: &Config, store: &Store) -> Result<BridgeConfig> {
+    let workspace_id = resolve_workspace_id(cfg.workspace_id.as_deref());
+    anyhow::ensure!(
+        workspace_id.is_some(),
+        "no Anthropic workspace id for Mythos (configure provider.workspace_id)"
+    );
+    let ledger = Some(SpendLedger::new(store.clone()));
+    let month_spent = ledger
+        .as_ref()
+        .and_then(|ledger| ledger.month_total(cfg.profile.as_str()).ok())
+        .unwrap_or(0.0);
+    let mut bridge = BridgeConfig::new(cfg.model.clone());
+    bridge.workspace_id = workspace_id;
+    bridge.max_budget_usd = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
+    bridge.effort = cfg.effort.clone();
+    bridge.ledger = ledger;
+    Ok(bridge)
+}
+
+fn build_provider_for_store(cfg: &Config, store: &Store) -> Result<AnyProvider> {
+    if cfg.profile == Profile::Mythos {
+        return Ok(AnyProvider::Mythos(MythosBridge::new(
+            mythos_bridge_config_for_store(cfg, store)?,
+        )));
     }
-    if matches!(
-        command,
-        Some(
-            Commands::Loop { .. }
-                | Commands::Hunt { .. }
-                | Commands::Schedule {
-                    action: ScheduleCmd::Run { .. },
-                }
-        )
-    ) {
-        anyhow::bail!("unattended runs are unavailable with the Mythos profile");
-    }
-    Ok(())
+    build_provider(cfg)
 }
 
 /// Whether the startup banner should show for this invocation: the interactive / agentic
@@ -1119,7 +1155,7 @@ async fn run_agent(
                 model: cfg.model.clone(),
                 log,
                 auto: None,
-                allow_automation: cfg.profile != Profile::Mythos,
+                allow_automation: true,
                 skills: discovered,
                 // Interactive run/resume has no autonomy lifecycle, so no code-driven
                 // pushes — but the `tg_*` tools (if telegram is live) still work.
@@ -1694,6 +1730,16 @@ fn parse_loop_budget(
 /// 5a the loop reaches `Exhausted` (budget) or `Blocked` (Ctrl-C) — never `Done`
 /// (goal completion is 5b's stop engine), so a stopped loop stays resumable.
 async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopOpts) -> Result<()> {
+    run_loop_with_store(provider, cfg, task, opts, open_store()?).await
+}
+
+async fn run_loop_with_store(
+    provider: AnyProvider,
+    cfg: &Config,
+    task: String,
+    opts: LoopOpts,
+    store: Store,
+) -> Result<()> {
     let LoopOpts {
         budget,
         interval,
@@ -1711,7 +1757,6 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
 
     // Persist a resumable session (always, unlike `run`): create the row + print the
     // id now, so even a crash on the first iteration leaves a resumable session.
-    let store = open_store()?;
     let id = Uuid::new_v4().to_string();
     store
         .create_session(&id, &task, &cfg.model, cfg.profile.as_str())
@@ -1834,6 +1879,7 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
             summary.terminal.as_ref(),
             summary.loop_iterations as usize,
             &notifier,
+            !summary.terminal_notified,
         )
         .await;
         report_usage(cfg, Some(summary.usage));
@@ -1947,24 +1993,24 @@ async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopO
         Some(&terminal),
         tracker.iterations() as usize,
         &notifier,
+        true,
     )
     .await;
     report_usage(cfg, Some(total));
     Ok(())
 }
 
-/// Finalize a loop session and print the stop summary. The session stays `Running`
-/// (resumable) — 5a's loop never declares the goal `Done` (that is 5b's stop
-/// engine), so a budget/operator stop can always be resumed. Shared by the TUI and
-/// plain paths.
+/// Finalize a loop session and print the stop summary. Ordinary budget/operator
+/// stops stay resumable; provider cap/refusal states are recorded explicitly.
 async fn finalize_loop(
     store: &Store,
     id: &str,
     terminal: Option<&Terminal>,
     iterations: usize,
     notifier: &Notifier,
+    send_notification: bool,
 ) {
-    if let Err(e) = store.set_status(id, SessionStatus::Running) {
+    if let Err(e) = store.set_status(id, autonomy_session_status(terminal, false)) {
         tracing::warn!(error = %e, "failed to finalize loop session status");
     }
     let reason = match terminal {
@@ -1973,12 +2019,14 @@ async fn finalize_loop(
         Some(Terminal::Done) => "done".to_string(),
         None => "stopped".to_string(),
     };
-    notifier
-        .send(NotifyEvent::Ended {
-            reason: reason.clone(),
-            findings: 0,
-        })
-        .await;
+    if send_notification {
+        notifier
+            .send(NotifyEvent::Ended {
+                reason: reason.clone(),
+                findings: 0,
+            })
+            .await;
+    }
     eprintln!(
         "{}",
         style::line(
@@ -2107,6 +2155,16 @@ struct HuntOpts {
 /// resumable session. The engine is the rail; the model only chooses what to do
 /// *within* an iteration.
 async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntOpts) -> Result<()> {
+    run_hunt_with_store(provider, cfg, goal, opts, open_store()?).await
+}
+
+async fn run_hunt_with_store(
+    provider: AnyProvider,
+    cfg: &Config,
+    goal: String,
+    opts: HuntOpts,
+    store: Store,
+) -> Result<()> {
     let HuntOpts {
         budget,
         interval,
@@ -2124,7 +2182,6 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
 
     // Persist a resumable session (always, like `loop`): create the row + print the
     // id now, so even a crash on the first iteration leaves a resumable session.
-    let store = open_store()?;
     let id = Uuid::new_v4().to_string();
     store
         .create_session(&id, &goal, &cfg.model, cfg.profile.as_str())
@@ -2256,6 +2313,7 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
             summary.loop_iterations as usize,
             summary.findings,
             &notifier,
+            !summary.terminal_notified,
         )
         .await;
         report_usage(cfg, Some(summary.usage));
@@ -2384,9 +2442,17 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
         };
         messages.pop();
         let assessment_text = match assess {
-            Some(Ok((t, u))) => {
-                total = add_usage(total, &u); // the assessment call spends tokens too
-                t
+            Some(Ok(outcome)) => {
+                total = add_usage(total, &outcome.usage); // assessment spends tokens too
+                if outcome.stop == StopReason::CostCap {
+                    eprintln!("{}", cost_stop_line(outcome.cost_usd, cost_cap_usd));
+                    break 'outer Terminal::Exhausted(BudgetHit::Cost);
+                }
+                if outcome.stop == StopReason::Refused {
+                    let category = outcome.refusal.as_deref().unwrap_or("unspecified");
+                    break 'outer Terminal::Blocked(format!("model refusal: {category}"));
+                }
+                outcome.content
             }
             Some(Err(e)) => return Err(e.into()),
             None => break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into()),
@@ -2471,6 +2537,7 @@ async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntO
         tracker.iterations() as usize,
         engine.findings_banked(),
         &notifier,
+        true,
     )
     .await;
     report_usage(cfg, Some(total));
@@ -2557,10 +2624,7 @@ fn describe_verdict(verdict: &autonomy::Verdict) -> String {
     }
 }
 
-/// Finalize a hunt session and print the stop summary. A `Done` hunt (goal met,
-/// evidence-backed) is marked `Done`; an `Exhausted`/`Blocked` hunt (or a `None`
-/// terminal, e.g. the TUI quit before the engine decided) stays `Running`
-/// (resumable), as a loop does. Shared by the plain and TUI paths.
+/// Finalize a hunt session and print the stop summary.
 async fn finalize_hunt(
     store: &Store,
     id: &str,
@@ -2568,11 +2632,9 @@ async fn finalize_hunt(
     iterations: usize,
     findings: u64,
     notifier: &Notifier,
+    send_notification: bool,
 ) {
-    let status = match terminal {
-        Some(Terminal::Done) => SessionStatus::Done,
-        _ => SessionStatus::Running,
-    };
+    let status = autonomy_session_status(terminal, true);
     if let Err(e) = store.set_status(id, status) {
         tracing::warn!(error = %e, "failed to finalize hunt session status");
     }
@@ -2582,12 +2644,14 @@ async fn finalize_hunt(
         Some(Terminal::Blocked(r)) => r.clone(),
         None => "stopped".to_string(),
     };
-    notifier
-        .send(NotifyEvent::Ended {
-            reason: reason.clone(),
-            findings,
-        })
-        .await;
+    if send_notification {
+        notifier
+            .send(NotifyEvent::Ended {
+                reason: reason.clone(),
+                findings,
+            })
+            .await;
+    }
     eprintln!(
         "{}",
         style::line(
@@ -2599,6 +2663,17 @@ async fn finalize_hunt(
         )
     );
     eprintln!("[hunt] session {id} saved — resume with: berserker resume {id}");
+}
+
+fn autonomy_session_status(terminal: Option<&Terminal>, hunt: bool) -> SessionStatus {
+    match terminal {
+        Some(Terminal::Done) if hunt => SessionStatus::Done,
+        Some(Terminal::Exhausted(BudgetHit::Cost)) => SessionStatus::CostCap,
+        Some(Terminal::Blocked(reason)) if reason.starts_with("model refusal:") => {
+            SessionStatus::Refused
+        }
+        _ => SessionStatus::Running,
+    }
 }
 
 /// Load the editable system-prompt body and the persistent-memory layer from
@@ -3036,6 +3111,18 @@ async fn run_schedule_daemon(cfg: &Config, fire: ScheduleFire, tick: u64) -> Res
 /// so the schedule row points at the run it launched. Never propagates an error: a
 /// failed job must not take the daemon down.
 async fn fire_due_job(cfg: &Config, fire: &ScheduleFire, store: &Store, job: &Schedule) {
+    fire_due_job_with(cfg, fire, store, job, &build_provider_for_store).await;
+}
+
+async fn fire_due_job_with<F>(
+    cfg: &Config,
+    fire: &ScheduleFire,
+    store: &Store,
+    job: &Schedule,
+    build: &F,
+) where
+    F: Fn(&Config, &Store) -> Result<AnyProvider>,
+{
     if let Err(e) = store.set_schedule_status(&job.id, ScheduleStatus::Running) {
         tracing::warn!(error = %e, "marking schedule running");
     }
@@ -3057,7 +3144,7 @@ async fn fire_due_job(cfg: &Config, fire: &ScheduleFire, store: &Store, job: &Sc
         Ok(v) => v.into_iter().map(|s| s.id).collect(),
         Err(_) => HashSet::new(),
     };
-    let result = fire_job(cfg, fire, job).await;
+    let result = fire_job_with(cfg, fire, store, job, build).await;
     let fired_at = schedule::to_rfc3339_utc(OffsetDateTime::now_utc());
 
     match result {
@@ -3120,7 +3207,16 @@ async fn fire_due_job(cfg: &Config, fire: &ScheduleFire, store: &Store, job: &Sc
 /// Launch a job's run with the inherited posture + its own budget, headless (no TUI).
 /// Returns the spawned session id when this path creates it (a `run`); `hunt`/`loop`
 /// create their own session, so the caller recovers the id by diffing the session list.
-async fn fire_job(cfg: &Config, fire: &ScheduleFire, job: &Schedule) -> Result<Option<String>> {
+async fn fire_job_with<F>(
+    cfg: &Config,
+    fire: &ScheduleFire,
+    store: &Store,
+    job: &Schedule,
+    build: &F,
+) -> Result<Option<String>>
+where
+    F: Fn(&Config, &Store) -> Result<AnyProvider>,
+{
     let args: ScheduleArgs = serde_json::from_str(&job.args).unwrap_or_default();
     let budget = parse_loop_budget(
         args.max_iterations,
@@ -3129,8 +3225,8 @@ async fn fire_job(cfg: &Config, fire: &ScheduleFire, job: &Schedule) -> Result<O
     )?;
     match job.command.as_str() {
         "loop" => {
-            run_loop(
-                build_provider(cfg)?,
+            run_loop_with_store(
+                build(cfg, store)?,
                 cfg,
                 job.payload.clone(),
                 LoopOpts {
@@ -3145,18 +3241,18 @@ async fn fire_job(cfg: &Config, fire: &ScheduleFire, job: &Schedule) -> Result<O
                     tui: false,
                     markdown: fire.markdown,
                 },
+                store.clone(),
             )
             .await?;
             Ok(None)
         }
         "run" => {
-            let store = open_store()?;
             let id = Uuid::new_v4().to_string();
             store
                 .create_session(&id, &job.payload, &cfg.model, cfg.profile.as_str())
                 .context("creating the scheduled run session")?;
             run_agent(
-                build_provider(cfg)?,
+                build(cfg, store)?,
                 cfg,
                 vec![Message::user(job.payload.clone())],
                 RunOpts {
@@ -3169,15 +3265,15 @@ async fn fire_job(cfg: &Config, fire: &ScheduleFire, job: &Schedule) -> Result<O
                     markdown: fire.markdown,
                     log_path: None,
                 },
-                Some((store, id.clone(), 0)),
+                Some((store.clone(), id.clone(), 0)),
             )
             .await?;
             Ok(Some(id))
         }
         // hunt — and the fail-safe default for any unrecognized command string.
         _ => {
-            run_hunt(
-                build_provider(cfg)?,
+            run_hunt_with_store(
+                build(cfg, store)?,
                 cfg,
                 job.payload.clone(),
                 HuntOpts {
@@ -3192,6 +3288,7 @@ async fn fire_job(cfg: &Config, fire: &ScheduleFire, job: &Schedule) -> Result<O
                     tui: false,
                     markdown: fire.markdown,
                 },
+                store.clone(),
             )
             .await?;
             Ok(None)
@@ -3861,6 +3958,515 @@ impl Approver for StdinApprover {
 mod tests {
     use super::*;
 
+    fn mythos_test_config(monthly_cap_usd: Option<f64>) -> Config {
+        Config::resolve(
+            config::FileConfig {
+                provider: config::ProviderFile {
+                    profile: Some("mythos".into()),
+                    workspace_id: Some("wrkspc_test".into()),
+                    max_cost_usd: Some(10.0),
+                    monthly_cap_usd,
+                    ..Default::default()
+                },
+                telegram: config::TelegramFile {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+                prompt: config::PromptFile {
+                    project_context: Some(false),
+                },
+                ..Default::default()
+            },
+            |_| None,
+            Overrides {
+                no_telegram: true,
+                no_project_context: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn fake_mythos_provider(cfg: &Config, store: &Store) -> Result<AnyProvider> {
+        let mut bridge = mythos_bridge_config_for_store(cfg, store)?;
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_bridge.py");
+        bridge.command = Some(vec!["python3".into(), fixture.display().to_string()]);
+        Ok(AnyProvider::Mythos(MythosBridge::new(bridge)))
+    }
+
+    fn autonomy_display() -> DisplayOpts {
+        DisplayOpts {
+            stream: false,
+            quiet: true,
+            no_thinking: true,
+            no_tools: true,
+        }
+    }
+
+    fn loop_test_opts(max_iterations: u64) -> LoopOpts {
+        LoopOpts {
+            budget: Budget {
+                max_iterations: Some(max_iterations),
+                ..Budget::default()
+            },
+            interval: None,
+            display: autonomy_display(),
+            prompted: false,
+            remember: false,
+            read_only: true,
+            channel: chan(false),
+            log_path: None,
+            tui: false,
+            markdown: false,
+        }
+    }
+
+    fn hunt_test_opts(max_iterations: u64) -> HuntOpts {
+        HuntOpts {
+            budget: Budget {
+                max_iterations: Some(max_iterations),
+                ..Budget::default()
+            },
+            interval: None,
+            display: autonomy_display(),
+            prompted: false,
+            remember: false,
+            read_only: true,
+            channel: chan(false),
+            log_path: None,
+            tui: false,
+            markdown: false,
+        }
+    }
+
+    fn transcript_text(store: &Store, id: &str) -> String {
+        store
+            .load_messages(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|message| message.content)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn mythos_plain_loop_and_hunt_run_bounded_and_persist() {
+        let cfg = mythos_test_config(None);
+
+        let loop_store = Store::open_memory().unwrap();
+        run_loop_with_store(
+            fake_mythos_provider(&cfg, &loop_store).unwrap(),
+            &cfg,
+            "bounded loop fixture".into(),
+            loop_test_opts(2),
+            loop_store.clone(),
+        )
+        .await
+        .unwrap();
+        let loop_sessions = loop_store.list_sessions().unwrap();
+        assert_eq!(loop_sessions.len(), 1);
+        assert_eq!(loop_sessions[0].status, SessionStatus::Running);
+        assert!(loop_store.message_count(&loop_sessions[0].id).unwrap() >= 4);
+
+        let hunt_store = Store::open_memory().unwrap();
+        run_hunt_with_store(
+            fake_mythos_provider(&cfg, &hunt_store).unwrap(),
+            &cfg,
+            "autonomy done".into(),
+            hunt_test_opts(3),
+            hunt_store.clone(),
+        )
+        .await
+        .unwrap();
+        let hunt = hunt_store.list_sessions().unwrap().remove(0);
+        assert_eq!(hunt.status, SessionStatus::Done);
+        assert!(
+            !transcript_text(&hunt_store, &hunt.id).contains(autonomy::ASSESSMENT_REQUEST),
+            "ephemeral assessment leaked into SQLite"
+        );
+    }
+
+    #[tokio::test]
+    async fn mythos_work_and_assessment_cap_refusal_skip_settlement() {
+        let cfg = mythos_test_config(None);
+        for (goal, expected) in [
+            ("autonomy cap work", SessionStatus::CostCap),
+            ("autonomy refuse work", SessionStatus::Refused),
+            ("autonomy cap assessment", SessionStatus::CostCap),
+            ("autonomy refuse assessment", SessionStatus::Refused),
+        ] {
+            let store = Store::open_memory().unwrap();
+            run_hunt_with_store(
+                fake_mythos_provider(&cfg, &store).unwrap(),
+                &cfg,
+                goal.into(),
+                hunt_test_opts(2),
+                store.clone(),
+            )
+            .await
+            .unwrap();
+            let session = store.list_sessions().unwrap().remove(0);
+            assert_eq!(session.status, expected, "{goal}");
+            let text = transcript_text(&store, &session.id);
+            assert!(!text.contains(autonomy::SETTLEMENT_NUDGE), "{goal}: {text}");
+            assert!(!text.contains(autonomy::CONTINUE_NUDGE), "{goal}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mythos_hunt_persists_tool_progress_park_and_non_cost_settlement() {
+        let cfg = mythos_test_config(None);
+
+        let progress_store = Store::open_memory().unwrap();
+        run_hunt_with_store(
+            fake_mythos_provider(&cfg, &progress_store).unwrap(),
+            &cfg,
+            "autonomy tool progress".into(),
+            hunt_test_opts(1),
+            progress_store.clone(),
+        )
+        .await
+        .unwrap();
+        let progress = progress_store.list_sessions().unwrap().remove(0);
+        let messages = progress_store.load_messages(&progress.id).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.tool_calls.as_ref().is_some_and(|calls| {
+                calls
+                    .iter()
+                    .any(|call| call.function.name == "context_usage")
+            })
+        }));
+        assert!(
+            transcript_text(&progress_store, &progress.id).contains(autonomy::SETTLEMENT_NUDGE)
+        );
+
+        let park_store = Store::open_memory().unwrap();
+        run_hunt_with_store(
+            fake_mythos_provider(&cfg, &park_store).unwrap(),
+            &cfg,
+            "autonomy park".into(),
+            hunt_test_opts(1),
+            park_store.clone(),
+        )
+        .await
+        .unwrap();
+        let parked = park_store.list_parked_open().unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].action, "submit fixture report");
+    }
+
+    #[tokio::test]
+    async fn mythos_hunt_exercises_pivot_and_blocked_decisions() {
+        let cfg = mythos_test_config(None);
+        let pivot_store = Store::open_memory().unwrap();
+        run_hunt_with_store(
+            fake_mythos_provider(&cfg, &pivot_store).unwrap(),
+            &cfg,
+            "autonomy pivot".into(),
+            hunt_test_opts(4),
+            pivot_store.clone(),
+        )
+        .await
+        .unwrap();
+        let pivot = pivot_store.list_sessions().unwrap().remove(0);
+        assert!(
+            transcript_text(&pivot_store, &pivot.id).contains(autonomy::PIVOT_NUDGE),
+            "the third repeated focus must inject the code-owned pivot"
+        );
+
+        let blocked_store = Store::open_memory().unwrap();
+        run_hunt_with_store(
+            fake_mythos_provider(&cfg, &blocked_store).unwrap(),
+            &cfg,
+            "autonomy blocked".into(),
+            hunt_test_opts(3),
+            blocked_store.clone(),
+        )
+        .await
+        .unwrap();
+        let blocked = blocked_store.list_sessions().unwrap().remove(0);
+        assert_eq!(blocked.status, SessionStatus::Running);
+        assert!(!transcript_text(&blocked_store, &blocked.id).contains(autonomy::SETTLEMENT_NUDGE));
+    }
+
+    fn capture_relay(expected_requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut requests = Vec::new();
+            while requests.len() < expected_requests && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket
+                            .set_read_timeout(Some(Duration::from_millis(500)))
+                            .unwrap();
+                        let mut bytes = Vec::new();
+                        let mut chunk = [0_u8; 4096];
+                        loop {
+                            match socket.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    bytes.extend_from_slice(&chunk[..n]);
+                                    if let Some(header_end) =
+                                        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                                    {
+                                        let headers =
+                                            String::from_utf8_lossy(&bytes[..header_end + 4]);
+                                        let content_len = headers
+                                            .lines()
+                                            .find_map(|line| {
+                                                line.to_ascii_lowercase()
+                                                    .strip_prefix("content-length:")
+                                                    .and_then(|value| {
+                                                        value.trim().parse::<usize>().ok()
+                                                    })
+                                            })
+                                            .unwrap_or(0);
+                                        if bytes.len() >= header_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        requests.push(String::from_utf8_lossy(&bytes).into_owned());
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            requests
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn mythos_hunt_sends_start_finding_and_end_notifications() {
+        let (url, relay) = capture_relay(5); // health + channel registration + lifecycle
+        let mut cfg = mythos_test_config(None);
+        cfg.telegram = Some(config::TelegramConfig {
+            url,
+            channel: "fixture".into(),
+            poll_secs: 30,
+            inbound: false,
+        });
+        let store = Store::open_memory().unwrap();
+        run_hunt_with_store(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            "autonomy done".into(),
+            hunt_test_opts(2),
+            store,
+        )
+        .await
+        .unwrap();
+        let requests = relay.join().unwrap();
+        assert_eq!(requests.len(), 5, "{requests:#?}");
+        let sent = requests.join("\n");
+        assert!(sent.contains("hunt started"), "{sent}");
+        assert!(sent.contains("finding banked"), "{sent}");
+        assert!(sent.contains("hunt ended"), "{sent}");
+    }
+
+    fn schedule_fire_fixture() -> ScheduleFire {
+        ScheduleFire {
+            channel: chan(false),
+            display: autonomy_display(),
+            prompted: false,
+            remember: false,
+            read_only: true,
+            markdown: false,
+        }
+    }
+
+    fn scheduled_fixture(
+        id: &str,
+        command: &str,
+        payload: &str,
+        args: ScheduleArgs,
+        recurring: bool,
+    ) -> Schedule {
+        let now = OffsetDateTime::now_utc();
+        schedule::build_schedule(
+            id.to_string(),
+            schedule::Trigger {
+                at: (!recurring).then_some("+1s"),
+                every_secs: recurring.then_some(60),
+                cron: None,
+            },
+            command,
+            payload.to_string(),
+            &args,
+            now,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scheduled_mythos_run_loop_hunt_fire_sequentially_and_link_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let fire = schedule_fire_fixture();
+        let builds = AtomicUsize::new(0);
+        let build = |cfg: &Config, store: &Store| {
+            builds.fetch_add(1, Ordering::SeqCst);
+            fake_mythos_provider(cfg, store)
+        };
+        let mut recurring = scheduled_fixture(
+            "loop-recurring",
+            "loop",
+            "recurring scheduled loop",
+            ScheduleArgs {
+                max_iterations: Some(1),
+                ..Default::default()
+            },
+            true,
+        );
+        recurring.run_at =
+            schedule::to_rfc3339_utc(OffsetDateTime::now_utc() - time::Duration::seconds(1));
+        let jobs = [
+            scheduled_fixture("run-1", "run", "hello", ScheduleArgs::default(), false),
+            scheduled_fixture(
+                "loop-1",
+                "loop",
+                "bounded scheduled loop",
+                ScheduleArgs {
+                    max_iterations: Some(1),
+                    ..Default::default()
+                },
+                false,
+            ),
+            scheduled_fixture(
+                "hunt-1",
+                "hunt",
+                "autonomy done",
+                ScheduleArgs {
+                    max_iterations: Some(2),
+                    ..Default::default()
+                },
+                false,
+            ),
+            recurring,
+        ];
+        for job in &jobs {
+            store.add_schedule(job).unwrap();
+            fire_due_job_with(&cfg, &fire, &store, job, &build).await;
+        }
+
+        assert_eq!(builds.load(Ordering::SeqCst), jobs.len());
+        let rows = store.list_schedules().unwrap();
+        for row in &rows {
+            let expected = if row.id == "loop-recurring" {
+                ScheduleStatus::Pending
+            } else {
+                ScheduleStatus::Done
+            };
+            assert_eq!(row.status, expected, "{}", row.id);
+            let session_id = row.last_session_id.as_deref().expect("session linkage");
+            let meta = store
+                .load_meta(session_id)
+                .unwrap()
+                .expect("linked session");
+            assert_eq!(meta.profile, "mythos");
+            assert!(row.last_run.is_some());
+        }
+        assert!(
+            rows.iter()
+                .find(|row| row.id == "loop-recurring")
+                .unwrap()
+                .run_at
+                > jobs[3].run_at
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_mythos_cap_refusal_and_failure_have_stored_outcomes() {
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let fire = schedule_fire_fixture();
+        let build = |cfg: &Config, store: &Store| fake_mythos_provider(cfg, store);
+
+        for (id, payload, expected) in [
+            ("cap", "autonomy cap work", SessionStatus::CostCap),
+            ("refusal", "autonomy refuse work", SessionStatus::Refused),
+        ] {
+            let job = scheduled_fixture(id, "run", payload, ScheduleArgs::default(), false);
+            store.add_schedule(&job).unwrap();
+            fire_due_job_with(&cfg, &fire, &store, &job, &build).await;
+            let row = store.get_schedule(id).unwrap().unwrap();
+            assert_eq!(row.status, ScheduleStatus::Done);
+            let meta = store
+                .load_meta(row.last_session_id.as_deref().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.status, expected);
+        }
+
+        let failed = scheduled_fixture("failed", "run", "hello", ScheduleArgs::default(), false);
+        store.add_schedule(&failed).unwrap();
+        let fail_build = |_cfg: &Config, _store: &Store| -> Result<AnyProvider> {
+            anyhow::bail!("deterministic provider construction failure")
+        };
+        fire_due_job_with(&cfg, &fire, &store, &failed, &fail_build).await;
+        assert_eq!(
+            store.get_schedule("failed").unwrap().unwrap().status,
+            ScheduleStatus::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_mythos_gets_fresh_run_caps_and_rechecks_monthly_spend() {
+        async fn fire_allowance_pair(cfg: &Config) -> Vec<String> {
+            let store = Store::open_memory().unwrap();
+            let fire = schedule_fire_fixture();
+            let build = |cfg: &Config, store: &Store| fake_mythos_provider(cfg, store);
+            for id in ["allow-1", "allow-2"] {
+                let job = scheduled_fixture(id, "run", "allowance", ScheduleArgs::default(), false);
+                store.add_schedule(&job).unwrap();
+                fire_due_job_with(cfg, &fire, &store, &job, &build).await;
+            }
+            let mut replies = store
+                .list_schedules()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let id = row.last_session_id.unwrap();
+                    store
+                        .load_messages(&id)
+                        .unwrap()
+                        .last()
+                        .and_then(|message| message.content.clone())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            replies.sort();
+            replies
+        }
+
+        assert_eq!(
+            fire_allowance_pair(&mythos_test_config(None)).await,
+            ["allowance:10.0", "allowance:10.0"]
+        );
+        assert_eq!(
+            fire_allowance_pair(&mythos_test_config(Some(1.0))).await,
+            ["allowance:0.9999", "allowance:1.0"]
+        );
+    }
+
     #[test]
     fn summarize_short_single_line_is_inline() {
         assert_eq!(summarize_result("a.rs b.rs c.rs"), "a.rs b.rs c.rs");
@@ -3898,83 +4504,38 @@ mod tests {
     }
 
     #[test]
-    fn mythos_gate_allows_text_and_run_blocks_autonomy() {
-        let cfg = Config::resolve(
-            config::FileConfig {
-                provider: config::ProviderFile {
-                    profile: Some("mythos".into()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            |_| None,
-            Overrides::default(),
-        )
-        .unwrap();
-        let allowed = [
-            Commands::Chat {
-                prompt: "hi".into(),
-            },
-            Commands::Repl,
-            Commands::Sessions,
-            Commands::Run {
-                task: "x".into(),
-                session: false,
-            },
-            Commands::Resume {
-                id: "s1".into(),
-                instruction: None,
-            },
-        ];
-        for command in allowed {
-            assert!(
-                mythos_capability_gate(&cfg, &Some(command)).is_ok(),
-                "interactive command must be allowed"
-            );
+    fn mythos_autonomy_commands_are_exposed_on_the_cli() {
+        for argv in [
+            vec![
+                "berserker",
+                "--mythos",
+                "loop",
+                "task",
+                "--max-iterations",
+                "1",
+            ],
+            vec![
+                "berserker",
+                "--mythos",
+                "hunt",
+                "--goal",
+                "goal",
+                "--max-iterations",
+                "1",
+            ],
+            vec!["berserker", "--mythos", "schedule", "run", "--tick", "1"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert!(cli.mythos);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Loop { .. })
+                    | Some(Commands::Hunt { .. })
+                    | Some(Commands::Schedule {
+                        action: ScheduleCmd::Run { .. }
+                    })
+            ));
         }
-        assert!(mythos_capability_gate(&cfg, &None).is_ok());
-        let blocked = [
-            Commands::Loop {
-                task: "x".into(),
-                interval: None,
-                max_iterations: None,
-                max_wall: None,
-                deadline: None,
-            },
-            Commands::Hunt {
-                goal: "x".into(),
-                interval: None,
-                max_iterations: None,
-                max_wall: None,
-                deadline: None,
-            },
-            Commands::Schedule {
-                action: ScheduleCmd::Run { tick: 30 },
-            },
-        ];
-        for command in blocked {
-            assert!(
-                mythos_capability_gate(&cfg, &Some(command)).is_err(),
-                "unattended command must be refused"
-            );
-        }
-        // Non-Mythos profiles are never gated.
-        let deepseek = Config::resolve(
-            config::FileConfig::default(),
-            |_| None,
-            Overrides::default(),
-        )
-        .unwrap();
-        assert!(
-            mythos_capability_gate(
-                &deepseek,
-                &Some(Commands::Run {
-                    task: "x".into(),
-                    session: false
-                })
-            )
-            .is_ok()
-        );
     }
 
     #[test]
@@ -3995,6 +4556,49 @@ mod tests {
         );
         assert!(effective_cost_cap(0.0, Some(100.0), 100.0).is_err());
         assert!(effective_cost_cap(50.0, Some(100.0), 120.0).is_err());
+    }
+
+    #[test]
+    fn resume_routes_saved_chat_and_generic_mythos_by_stored_kind() {
+        assert_eq!(
+            resume_route(Profile::Mythos, "mythos", true, "chat-1").unwrap(),
+            ResumeRoute::SavedMythosChat
+        );
+        assert_eq!(
+            resume_route(Profile::Mythos, "mythos", false, "hunt-1").unwrap(),
+            ResumeRoute::Transcript
+        );
+        assert_eq!(
+            resume_route(Profile::Deepseek, "deepseek", false, "run-1").unwrap(),
+            ResumeRoute::Transcript
+        );
+    }
+
+    #[test]
+    fn resume_profile_mismatch_has_a_precise_command_hint() {
+        let mythos = resume_route(Profile::Deepseek, "mythos", false, "hunt-1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mythos.contains("berserker --mythos resume hunt-1"),
+            "{mythos}"
+        );
+
+        let openai = resume_route(Profile::Mythos, "openai", false, "run-1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            openai.contains("berserker --profile openai resume run-1"),
+            "{openai}"
+        );
+
+        let saved = resume_route(Profile::Deepseek, "mythos", true, "chat-1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            saved.contains("berserker --mythos resume chat-1"),
+            "{saved}"
+        );
     }
 
     #[test]

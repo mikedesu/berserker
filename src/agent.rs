@@ -199,6 +199,21 @@ pub struct RunOutcome {
     pub refusal: Option<String>,
 }
 
+/// The result of a one-off text-only provider turn.
+///
+/// Unlike a compaction summary, an autonomy assessment is a paid turn whose
+/// provider control signals must reach the outer driver. `CostCap` and
+/// `Refused` are terminal even though no tool-bearing [`RunOutcome`] was made.
+pub struct TextOutcome {
+    pub content: String,
+    pub usage: Usage,
+    pub stop: StopReason,
+    /// Run-cumulative real spend when the provider reports it (Mythos).
+    pub cost_usd: Option<f64>,
+    /// Refusal category when `stop == Refused` (else `None`).
+    pub refusal: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error(transparent)]
@@ -724,11 +739,16 @@ impl<P: Provider> Agent<P> {
                 });
             }
 
-            self.push_recorded(messages, turn.to_message());
+            let native_tool_turn = native && !turn.tool_calls.is_empty() && !wrap_up;
+            if !native_tool_turn {
+                self.push_recorded(messages, turn.to_message());
+            }
             // Advance the budgeting anchor to this measured turn.
             if let Some(u) = turn.usage {
                 last_usage = Some(u);
-                anchor_len = messages.len();
+                // A native tool exchange is published only after every tool
+                // finishes. Its measured assistant turn will be the first item.
+                anchor_len = messages.len() + usize::from(native_tool_turn);
             }
 
             if wrap_up {
@@ -753,7 +773,16 @@ impl<P: Provider> Agent<P> {
                         refusal: None,
                     });
                 }
-                self.run_tool_calls(&turn.tool_calls, messages, sink).await;
+                // Keep the entire native exchange private until tools finish.
+                // Cancellation therefore leaves neither memory nor SQLite with a
+                // pending assistant tool id.
+                let mut exchange = Vec::with_capacity(turn.tool_calls.len() + 1);
+                exchange.push(turn.to_message());
+                exchange.extend(self.run_tool_calls(&turn.tool_calls, sink).await);
+                let exchange_start = messages.len();
+                messages.extend(exchange);
+                self.recorder
+                    .on_messages(&messages[exchange_start..messages.len()]);
             } else {
                 // Prompted protocol: the call (if any) is parsed from the text.
                 match crate::prompt::parse_prompted_call(&turn.content) {
@@ -791,12 +820,13 @@ impl<P: Provider> Agent<P> {
 
     /// A one-off, text-only completion over `messages` with the agent's system
     /// prompt prepended (so it shares the run's framing and prompt-cache prefix),
-    /// collecting the answer text and the call's token [`Usage`]. Used by the
+    /// collecting its text, token [`Usage`], and provider stop signals. Used by the
     /// autonomy orchestrator (Slice 5b) for the per-iteration self-assessment: it
     /// advertises no tools and forces a text-only answer, and appends nothing to
-    /// the caller's transcript. The usage is returned so the orchestrator can keep
-    /// the run's cost total accurate; an empty answer is `Ok((String::new(), _))`.
-    pub async fn complete_text(&self, messages: &[Message]) -> Result<(String, Usage), AgentError> {
+    /// the caller's transcript. An empty normal answer is successful; a cost cap
+    /// or refusal is returned as a terminal outcome so the orchestrator cannot
+    /// accidentally parse it as an assessment and continue spending.
+    pub async fn complete_text(&self, messages: &[Message]) -> Result<TextOutcome, AgentError> {
         let mut full = Vec::with_capacity(messages.len() + 1);
         full.push(Message::system(self.system.render()));
         full.extend_from_slice(messages);
@@ -806,24 +836,38 @@ impl<P: Provider> Agent<P> {
             .await?;
         let mut out = String::new();
         let mut usage = Usage::default();
+        let mut finish = FinishReason::Stop;
+        let mut cost_usd = None;
+        let mut refusal = None;
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::Content(text) => out.push_str(&text),
                 StreamEvent::Usage(u) => usage = u,
+                StreamEvent::Cost { spent_usd, .. } => cost_usd = Some(spent_usd),
+                StreamEvent::Refusal { category } => refusal = Some(category),
+                StreamEvent::Finish(reason) => finish = reason,
                 _ => {}
             }
         }
-        Ok((out, usage))
+        let stop = if finish == FinishReason::CostCap {
+            StopReason::CostCap
+        } else if refusal.is_some() {
+            StopReason::Refused
+        } else {
+            StopReason::Done
+        };
+        Ok(TextOutcome {
+            content: out,
+            usage,
+            stop,
+            cost_usd,
+            refusal,
+        })
     }
 
     /// Authorize each call, execute the allowed ones concurrently, then append
     /// their results as `tool` messages in call order (native tool protocol).
-    async fn run_tool_calls(
-        &self,
-        calls: &[ToolCall],
-        messages: &mut Vec<Message>,
-        sink: &mut dyn EventSink,
-    ) {
+    async fn run_tool_calls(&self, calls: &[ToolCall], sink: &mut dyn EventSink) -> Vec<Message> {
         let mut resolved: Vec<Option<CallOutcome>> = Vec::new();
         resolved.resize_with(calls.len(), || None);
         let mut to_run: Vec<usize> = Vec::new();
@@ -847,14 +891,16 @@ impl<P: Provider> Agent<P> {
         }
 
         let spill_dir = std::env::temp_dir();
+        let mut messages = Vec::with_capacity(calls.len());
         for (i, call) in calls.iter().enumerate() {
             let outcome = resolved[i]
                 .take()
                 .unwrap_or_else(|| CallOutcome::Error("internal: tool call unresolved".into()));
             let (text, ok) = self.format_result(outcome, &spill_dir);
             sink.on_tool_result(&call.function.name, &text, ok);
-            self.push_recorded(messages, Message::tool(call.id.as_str(), text));
+            messages.push(Message::tool(call.id.as_str(), text));
         }
+        messages
     }
 
     /// The shared safety path for one call: announce it, authorize it, and (on
@@ -1200,6 +1246,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_completion_preserves_cost_and_usage() {
+        let provider = FakeProvider::new(vec![vec![
+            StreamEvent::Content("assessment".into()),
+            StreamEvent::Usage(crate::provider::Usage {
+                prompt_tokens: 7,
+                completion_tokens: 5,
+                total_tokens: 12,
+                ..Default::default()
+            }),
+            StreamEvent::Cost {
+                spent_usd: 1.25,
+                cap_usd: Some(10.0),
+                warning_percent: None,
+            },
+            StreamEvent::Finish(FinishReason::Stop),
+        ]]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let outcome = agent
+            .complete_text(&[Message::user("assess")])
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "assessment");
+        assert_eq!(outcome.usage.total_tokens, 12);
+        assert_eq!(outcome.cost_usd, Some(1.25));
+        assert_eq!(outcome.stop, StopReason::Done);
+        assert_eq!(outcome.refusal, None);
+    }
+
+    #[tokio::test]
+    async fn text_completion_surfaces_cost_cap_and_refusal() {
+        let provider = FakeProvider::new(vec![
+            vec![
+                StreamEvent::Content("spent".into()),
+                StreamEvent::Cost {
+                    spent_usd: 10.0,
+                    cap_usd: Some(10.0),
+                    warning_percent: Some(80),
+                },
+                StreamEvent::Finish(FinishReason::CostCap),
+            ],
+            vec![
+                StreamEvent::Refusal {
+                    category: "cyber".into(),
+                },
+                StreamEvent::Content("cannot comply".into()),
+                StreamEvent::Finish(FinishReason::ContentFilter),
+            ],
+        ]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let capped = agent
+            .complete_text(&[Message::user("assess")])
+            .await
+            .unwrap();
+        assert_eq!(capped.stop, StopReason::CostCap);
+        assert_eq!(capped.cost_usd, Some(10.0));
+
+        let refused = agent
+            .complete_text(&[Message::user("assess again")])
+            .await
+            .unwrap();
+        assert_eq!(refused.stop, StopReason::Refused);
+        assert_eq!(refused.refusal.as_deref(), Some("cyber"));
+    }
+
+    #[tokio::test]
     async fn denied_tool_does_not_execute() {
         struct DenyShell;
         impl Authorizer for DenyShell {
@@ -1513,6 +1634,94 @@ mod tests {
         // Exactly one tool-step completed, so exactly one checkpoint, at step 1.
         assert_eq!(checkpoints_n.load(Ordering::SeqCst), 1);
         assert_eq!(last_step.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_tool_exchange_persists_no_pending_tool_ids() {
+        use crate::session::{Recorder, SqliteRecorder, Store};
+
+        struct HangingTool;
+        #[async_trait]
+        impl Tool for HangingTool {
+            fn name(&self) -> &str {
+                "shell"
+            }
+            fn description(&self) -> &str {
+                "waits until the run is interrupted"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+                _ctx: &ToolCtx,
+            ) -> Result<String, ToolError> {
+                std::future::pending().await
+            }
+        }
+
+        let store = Store::open_memory().unwrap();
+        store
+            .create_session("s1", "task", "model", "mythos")
+            .unwrap();
+        let seed = Message::user("do work");
+        store.append_message("s1", 0, &seed).unwrap();
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(HangingTool));
+        let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(store.clone(), "s1", 1));
+        let agent = Agent::new(
+            FakeProvider::new(vec![tool_call_events(
+                "pending-1",
+                "shell",
+                r#"{"command":"wait"}"#,
+            )]),
+            registry,
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_recorder(recorder);
+        let mut messages = vec![seed.clone()];
+        let mut sink = NullSink;
+        let interrupted = tokio::time::timeout(
+            Duration::from_millis(20),
+            agent.run(&mut messages, &mut sink),
+        )
+        .await;
+        assert!(interrupted.is_err(), "fixture tool should still be running");
+        assert_eq!(
+            messages,
+            vec![seed.clone()],
+            "the live transcript must also roll back to the settled prefix"
+        );
+
+        let settled = store.load_messages("s1").unwrap();
+        assert_eq!(settled, vec![seed.clone()]);
+        assert!(
+            settled.iter().all(|message| message.tool_calls.is_none()),
+            "a pending assistant tool id reached SQLite"
+        );
+
+        // A fresh provider retries from the last committed boundary and commits
+        // one clean assistant reply.
+        let retry = Agent::new(
+            FakeProvider::new(vec![vec![
+                StreamEvent::Content("recovered".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ]]),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_recorder(Arc::new(SqliteRecorder::new(store.clone(), "s1", 1)));
+        let mut replayed = settled;
+        retry.run(&mut replayed, &mut NullSink).await.unwrap();
+        assert_eq!(store.load_messages("s1").unwrap(), replayed);
+        assert_eq!(
+            replayed.last().unwrap().content.as_deref(),
+            Some("recovered")
+        );
     }
 
     #[tokio::test]

@@ -81,6 +81,7 @@ def main() -> int:
             TOOLS.clear()
             for spec in request.get("tools") or []:
                 TOOLS.add(spec["function"]["name"])
+            max_budget = request.get("max_budget_usd")
             if request.get("text_chat"):
                 if TOOLS and TOOLS != PROJECT_TOOLS:
                     emit("error", message="unexpected tools in saved Mythos chat", fatal=True)
@@ -89,7 +90,6 @@ def main() -> int:
                 wrap_up = (request.get("system_prompt") or "").startswith(
                     "Answer the operator's request using"
                 )
-                max_budget = request.get("max_budget_usd")
                 emit("ready", resumed=resumed)
             continue
         if kind in {"shutdown", "eof"}:
@@ -159,6 +159,15 @@ def main() -> int:
                 if all(key in RESULTS for key in ("c1", "c2")):
                     MODE = "idle"
                     finish_tool_turn(["c1", "c2"])
+            elif MODE in {"autonomy-progress", "autonomy-park"}:
+                expected = "progress" if MODE == "autonomy-progress" else "park"
+                if call_id != expected:
+                    emit("error", message="unexpected autonomy tool result", fatal=True)
+                    return 1
+                MODE = "idle"
+                prefix = "progress" if expected == "progress" else "parked"
+                emit("text_delta", text=f"{prefix}:{request.get('content', '')}")
+                turn_done()
             else:
                 emit("error", message="unexpected tool_result", fatal=False)
             continue
@@ -171,7 +180,97 @@ def main() -> int:
             emit("error", message="fake failure", fatal=False)
             return 1
         turns += 1
-        if wrap_up and turns == 1:
+        assessment = "Self-assessment checkpoint for the harness" in text
+        if assessment and "autonomy cap assessment" in text:
+            emit("text_delta", text="assessment capped")
+            turn_done(
+                stop="error_max_budget_usd",
+                cost=max_budget or 0.05,
+                error="Error: Exceeded USD budget during assessment",
+                error_kind="cost_cap",
+            )
+        elif assessment and "autonomy refuse assessment" in text:
+            emit("refusal", category="cyber")
+            emit("text_delta", text="assessment refused")
+            turn_done(stop="content_filter")
+        elif assessment:
+            if "autonomy done" in text:
+                status = "complete"
+                progress = "confirmed the fixture finding"
+                focus = ""
+                findings = [
+                    {
+                        "title": "Fixture finding",
+                        "evidence": "reproduced in the deterministic sidecar",
+                    }
+                ]
+            elif "autonomy blocked" in text:
+                status = "blocked"
+                progress = "operator-only action is required"
+                focus = "ask the operator"
+                findings = []
+            else:
+                status = "in_progress"
+                progress = "completed one deterministic action"
+                focus = (
+                    "same fixture lead"
+                    if "autonomy pivot" in text
+                    else "next fixture action"
+                )
+                findings = []
+            emit(
+                "text_delta",
+                text=json.dumps(
+                    {
+                        "status": status,
+                        "progress": progress,
+                        "next_focus": focus,
+                        "findings": findings,
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+            turn_done()
+        elif "autonomy cap work" in text:
+            emit("text_delta", text="work capped")
+            turn_done(
+                stop="error_max_budget_usd",
+                cost=max_budget or 0.05,
+                error="Error: Exceeded USD budget during work",
+                error_kind="cost_cap",
+            )
+        elif "autonomy refuse work" in text:
+            emit("refusal", category="cyber")
+            emit("text_delta", text="work refused")
+            turn_done(stop="content_filter")
+        elif "autonomy interrupt" in text:
+            MODE = "waiting-for-interrupt"
+            emit("text_delta", text="partial autonomy work")
+        elif "We are stopping now" in text:
+            emit("text_delta", text="fixture settlement write-up")
+            turn_done()
+        elif "autonomy tool progress" in text or "autonomy pivot" in text:
+            if "context_usage" not in TOOLS:
+                emit("error", message="context_usage tool unavailable", fatal=True)
+                return 1
+            MODE = "autonomy-progress"
+            tool_call("progress", "context_usage", {})
+            emit("tools_pending", count=1)
+        elif "autonomy park" in text:
+            if "park" not in TOOLS:
+                emit("error", message="park tool unavailable", fatal=True)
+                return 1
+            MODE = "autonomy-park"
+            tool_call(
+                "park",
+                "park",
+                {
+                    "action": "submit fixture report",
+                    "reason": "outward-facing submission requires the operator",
+                },
+            )
+            emit("tools_pending", count=1)
+        elif wrap_up and turns == 1:
             summary = json.loads(text.rsplit("\n\nUSER: ", 1)[-1])
             evidence = summary["project_evidence"]
             if TOOLS or not any("fn main()" in entry for entry in evidence):
@@ -191,7 +290,8 @@ def main() -> int:
             MODE = "waiting-for-interrupt"
             emit("text_delta", text="partial answer")
         elif text.startswith("Replay") or text.startswith("The conversation so far"):
-            emit("text_delta", text="replayed")
+            suffix = f":allowance:{max_budget}" if "allowance" in text else ""
+            emit("text_delta", text=f"replayed{suffix}")
             turn_done()
         elif text == "inspect project" or text.startswith(("read fixture ", "read and wait ")):
             if TOOLS != PROJECT_TOOLS:
@@ -210,6 +310,9 @@ def main() -> int:
         elif resumed:
             emit("text_delta", text=f"resumed:{text}")
             turn_done(cost=0.0001 * (1 + turns))
+        elif text.startswith("allowance"):
+            emit("text_delta", text=f"allowance:{max_budget}")
+            turn_done(cost=0.0001)
         elif text.startswith("use-tool"):
             if "shell" not in TOOLS:
                 emit("error", message="no shell tool installed", fatal=True)

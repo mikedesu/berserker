@@ -112,7 +112,8 @@ impl BridgeConfig {
     }
 }
 
-/// The provider itself. One sidecar process per instance, one SDK session.
+/// The provider itself. One instance owns one paid run; SDK sidecars may restart
+/// as tool signatures/history change while Rust preserves cumulative spend.
 pub struct MythosBridge {
     cfg: BridgeConfig,
     inner: Arc<Mutex<Inner>>,
@@ -452,11 +453,10 @@ fn spawn_sidecar(cfg: &BridgeConfig) -> Result<Child, ProviderError> {
     command.env_clear();
     command.envs(sidecar_environment(std::env::vars_os()));
     #[cfg(unix)]
-    if cfg.text_chat {
-        // The terminal sends Ctrl-C to its foreground process group. Let Rust
-        // receive it and send the SDK interrupt over the pipe.
-        command.process_group(0);
-    }
+    // The terminal sends Ctrl-C to its foreground process group. Isolate every
+    // sidecar (saved chat and tool-bearing autonomy alike) so Rust alone owns the
+    // interrupt and can leave the committed SQLite transcript resumable.
+    command.process_group(0);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1269,6 +1269,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_interruptible_turn_restarts_from_a_clean_boundary() {
+        let provider = MythosBridge::new(fake_sidecar());
+        let mut stream = provider
+            .chat_stream(
+                &[Message::user("autonomy interrupt")],
+                &[],
+                ToolChoice::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(StreamEvent::Content(text))) if text == "partial autonomy work"
+        ));
+        drop(stream); // Rust-owned Ctrl-C drops the in-flight provider stream.
+
+        // The next attempt must kill the uncertain sidecar and start cleanly;
+        // no partial assistant text or SDK pending state is reused.
+        let recovered = collect(&provider, &[Message::user("clean retry")]).await;
+        assert_eq!(contents(&recovered), "hello");
+    }
+
+    #[tokio::test]
     async fn tool_round_trip_resumes_the_turn() {
         let provider = MythosBridge::new(fake_sidecar());
         let tools = [shell_tool()];
@@ -1490,6 +1513,49 @@ mod tests {
         )
         .await;
         assert_eq!(cost_events(&third), vec![(9.0, Some(80))]);
+    }
+
+    #[tokio::test]
+    async fn remaining_allowance_survives_assessment_and_tool_restarts() {
+        let mut cfg = fake_sidecar();
+        cfg.max_budget_usd = Some(10.0);
+        let provider = MythosBridge::new(cfg);
+        let tools = [shell_tool()];
+
+        let first = collect_with(&provider, &[Message::user("spend")], &tools).await;
+        assert_eq!(contents(&first), "spend1");
+        assert_eq!(cost_events(&first), vec![(5.0, Some(50))]);
+
+        // Hunt assessment drops the tool catalog, forcing a fresh SDK client.
+        let assessed = collect(
+            &provider,
+            &[
+                Message::user("spend"),
+                Message::assistant("spend1"),
+                Message::user("allowance assessment"),
+            ],
+        )
+        .await;
+        assert_eq!(contents(&assessed), "replayed:allowance:5.0");
+
+        // The assessment is not persisted. Returning to the tool-bearing
+        // transcript therefore diverges as well as changing the tool signature,
+        // but the same Rust provider must still pass only the remaining $5.
+        let resumed = collect_with(
+            &provider,
+            &[
+                Message::user("spend"),
+                Message::assistant("spend1"),
+                Message::user("allowance return-to-tools"),
+            ],
+            &tools,
+        )
+        .await;
+        assert_eq!(contents(&resumed), "replayed:allowance:4.9999");
+        let events = cost_events(&resumed);
+        assert_eq!(events.len(), 1);
+        assert!((events[0].0 - 5.0002).abs() < 1e-9);
+        assert_eq!(events[0].1, None);
     }
 
     #[tokio::test]
