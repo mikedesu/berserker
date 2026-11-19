@@ -75,6 +75,7 @@ Verified offline:
 | `--log <FILE>` | tee session to a plain-text transcript (append-only) |
 | `--context-window <TOKENS>` | override context window (0 = unknown, disables auto-compaction) |
 | `--compact-at <TOKENS>` | fold context at N tokens (capped by window ceiling) |
+| `--max-project-tool-calls <N>` | saved Mythos chat project-file calls per reply (default 32; positive integer) |
 
 `--redact-style` validates its value: `nope` →
 `Error: unknown --redact-style 'nope' (mask | pseudonym)`.

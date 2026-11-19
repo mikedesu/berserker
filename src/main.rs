@@ -14,6 +14,7 @@ mod cli;
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write as _};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,6 +132,11 @@ async fn run() -> Result<()> {
             anyhow::bail!("--effort applies only to --mythos");
         }
     }
+    validate_project_tool_call_command(
+        cli.max_project_tool_calls,
+        cfg.profile,
+        cli.command.as_ref(),
+    )?;
     let stream = !cli.no_stream;
 
     // Install the active theme (Phase 6a) before anything renders or the redactor is built:
@@ -181,7 +187,10 @@ async fn run() -> Result<()> {
     let command = match cli.command {
         Some(c) => c,
         None if cfg.profile == Profile::Mythos => {
-            let chat = MythosChat::create(mythos_bridge_config(&cfg)?, open_store()?)?;
+            let chat = apply_project_tool_call_limit(
+                MythosChat::create(mythos_bridge_config(&cfg)?, open_store()?)?,
+                cli.max_project_tool_calls,
+            );
             return run_saved_mythos_chat(
                 chat,
                 &cfg,
@@ -338,8 +347,12 @@ async fn run() -> Result<()> {
                 })?;
             let saved_chat = store.is_mythos_chat(&id).context("checking session type")?;
             let route = resume_route(cfg.profile, &meta.profile, saved_chat, &id)?;
+            validate_resumed_project_tool_call_limit(cli.max_project_tool_calls, route)?;
             if route == ResumeRoute::SavedMythosChat {
-                let chat = MythosChat::resume(mythos_bridge_config(&cfg)?, store, id, &meta.model)?;
+                let chat = apply_project_tool_call_limit(
+                    MythosChat::resume(mythos_bridge_config(&cfg)?, store, id, &meta.model)?,
+                    cli.max_project_tool_calls,
+                );
                 return run_saved_mythos_chat(
                     chat,
                     &cfg,
@@ -449,6 +462,42 @@ async fn run() -> Result<()> {
 enum ResumeRoute {
     SavedMythosChat,
     Transcript,
+}
+
+const PROJECT_TOOL_CALL_LIMIT_ROUTE_ERROR: &str = "--max-project-tool-calls applies only to a bare saved Mythos chat or `berserker --mythos resume <saved-chat-id>`";
+
+/// Reject a global saved-chat-only option before unrelated commands can silently
+/// ignore it. A resume is checked again after its persisted session kind is known.
+fn validate_project_tool_call_command(
+    limit: Option<NonZeroUsize>,
+    profile: Profile,
+    command: Option<&Commands>,
+) -> Result<()> {
+    anyhow::ensure!(
+        limit.is_none()
+            || profile == Profile::Mythos
+                && matches!(command, None | Some(Commands::Resume { .. })),
+        PROJECT_TOOL_CALL_LIMIT_ROUTE_ERROR
+    );
+    Ok(())
+}
+
+fn validate_resumed_project_tool_call_limit(
+    limit: Option<NonZeroUsize>,
+    route: ResumeRoute,
+) -> Result<()> {
+    anyhow::ensure!(
+        limit.is_none() || route == ResumeRoute::SavedMythosChat,
+        PROJECT_TOOL_CALL_LIMIT_ROUTE_ERROR
+    );
+    Ok(())
+}
+
+fn apply_project_tool_call_limit(chat: MythosChat, limit: Option<NonZeroUsize>) -> MythosChat {
+    match limit {
+        Some(limit) => chat.with_max_project_tool_calls(limit),
+        None => chat,
+    }
 }
 
 /// Select the recovery authority before building a provider. Saved Mythos chats
@@ -4542,6 +4591,43 @@ mod tests {
                     })
             ));
         }
+    }
+
+    #[test]
+    fn project_tool_call_limit_is_saved_mythos_chat_only() {
+        let limit = NonZeroUsize::new(64);
+        assert!(validate_project_tool_call_command(limit, Profile::Mythos, None).is_ok());
+        assert!(
+            validate_project_tool_call_command(
+                limit,
+                Profile::Mythos,
+                Some(&Commands::Resume {
+                    id: "chat-1".into(),
+                    instruction: None,
+                }),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_project_tool_call_command(
+                limit,
+                Profile::Mythos,
+                Some(&Commands::Run {
+                    task: "task".into(),
+                    session: false,
+                }),
+            )
+            .is_err()
+        );
+        assert!(validate_project_tool_call_command(limit, Profile::Deepseek, None).is_err());
+        assert!(
+            validate_resumed_project_tool_call_limit(limit, ResumeRoute::SavedMythosChat).is_ok()
+        );
+        assert!(validate_resumed_project_tool_call_limit(limit, ResumeRoute::Transcript).is_err());
+        assert!(
+            validate_project_tool_call_command(None, Profile::Deepseek, None).is_ok(),
+            "omitting the override must preserve every existing route"
+        );
     }
 
     #[test]

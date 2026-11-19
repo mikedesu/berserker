@@ -16,6 +16,7 @@ tests can assert the Rust side's history and tool handling:
 from __future__ import annotations
 
 import json
+import re
 import sys
 
 TOOLS: set[str] = set()
@@ -24,6 +25,7 @@ RESULTS: dict[str, str] = {}
 TEXT_SESSION = "42f89cee-0c10-478e-8968-e3f3900642e3"
 PROJECT_TOOLS = {"list_project_files", "read_project_file"}
 CONTEXT_WINDOW = 0
+PROJECT_TOOL_CALL_LIMIT = 32
 
 
 def emit(kind: str, **fields: object) -> None:
@@ -67,7 +69,7 @@ def finish_tool_turn(ids: list[str]) -> None:
 
 
 def main() -> int:
-    global MODE, RESULTS, CONTEXT_WINDOW
+    global MODE, RESULTS, CONTEXT_WINDOW, PROJECT_TOOL_CALL_LIMIT
     turns = 0
     resumed = False
     wrap_up = False
@@ -91,9 +93,16 @@ def main() -> int:
                     emit("error", message="unexpected tools in saved Mythos chat", fatal=True)
                     return 1
                 resumed = request.get("resume") == TEXT_SESSION
-                wrap_up = (request.get("system_prompt") or "").startswith(
+                system_prompt = request.get("system_prompt") or ""
+                wrap_up = system_prompt.startswith(
                     "Answer the operator's request using"
                 )
+                limit = re.search(
+                    r"Each reply has up to ([1-9][0-9]*) project file calls\.",
+                    system_prompt,
+                )
+                if limit:
+                    PROJECT_TOOL_CALL_LIMIT = int(limit.group(1))
                 emit("ready", resumed=resumed)
             continue
         if kind in {"shutdown", "eof"}:
@@ -116,12 +125,16 @@ def main() -> int:
                 rejected = request.get("is_error")
                 valid = (
                     "fn main()" in content and not rejected
-                    if idx < 32
+                    if idx < PROJECT_TOOL_CALL_LIMIT
                     else "project file call limit" in content
                     and "Answer the operator's request" in content
                     and rejected
                 )
-                last_idx = 31 if limit_mode == "exact" else 32
+                last_idx = (
+                    PROJECT_TOOL_CALL_LIMIT - 1
+                    if limit_mode == "exact"
+                    else PROJECT_TOOL_CALL_LIMIT
+                )
                 if idx == last_idx:
                     valid = valid and "Answer the operator's request" in content
                 if not valid:
@@ -285,9 +298,17 @@ def main() -> int:
         elif text.startswith("inspect past project file limit"):
             MODE = "project-limit"
             limit_mode = text.removeprefix("inspect past project file limit").strip()
-            count = 32 if limit_mode == "exact" else 33
+            count = (
+                PROJECT_TOOL_CALL_LIMIT
+                if limit_mode == "exact"
+                else PROJECT_TOOL_CALL_LIMIT + 1
+            )
             for idx in range(count):
-                path = "src/main.rs" if idx < 32 else "README.md"
+                path = (
+                    "src/main.rs"
+                    if idx < PROJECT_TOOL_CALL_LIMIT
+                    else "README.md"
+                )
                 tool_call(f"limit-{idx}", "read_project_file", {"path": path})
             emit("tools_pending", count=count)
         elif text == "wait for interrupt":

@@ -2387,6 +2387,60 @@ first; only the calls used in `repl.py` are verified.
         call.
         *(Built 2026-11-19: 481 library + 26 binary tests, 30 Python bridge tests,
         fmt and clippy `-D warnings` clean; no live call.)*
+
+  **7e-vi-d3 — configurable Mythos project-tool call limit (plan, 2026-11-19).**
+  The saved Mythos TUI previously hard-coded 32 calls per reply across
+  `list_project_files` and `read_project_file`. This is not the ordinary agent's tool-step
+  budget and must remain named separately.
+  - [x] Add a global `--max-project-tool-calls <N>` CLI option with a default of 32 and reject
+        zero. Accept it only for a bare saved Mythos chat or resuming a saved Mythos chat; fail
+        clearly instead of silently ignoring it on HTTP profiles or Mythos `run`/`loop`/`hunt`.
+  - [x] Store the selected positive limit on `MythosChat` and use it consistently in the
+        model-facing per-reply instruction, the Rust call counter, limit/wrap-up behavior, and
+        reported step count. Count every project-tool call individually, including calls emitted
+        together in one SDK batch; reset the allowance for each new operator reply.
+  - [x] Preserve the existing default-limit regressions and add focused coverage for a small CLI
+        override on new and resumed chats, zero rejection, route rejection, and wrap-up at the
+        selected boundary. Update CLI/operator documentation, then run fmt, clippy
+        `-D warnings`, the full Rust suite, bridge tests, and `git diff --check`; make no live
+        model call.
+        *(Built 2026-11-19: 482 library + 28 binary tests, 30 Python bridge tests,
+        fmt and clippy `-D warnings` clean; CLI error/help smokes passed; no live call.)*
+
+  **7e-vi-d4 — full tools by default in every model-facing mode (plan, 2026-11-19).**
+  The earlier saved-Mythos-chat slice created a second, read-only conversation loop with only
+  `list_project_files` and `read_project_file`. That split is no longer acceptable now that the
+  Mythos bridge supports the ordinary agent loop: operators must not have to remember `run` to
+  obtain the normal tool registry.
+  - [ ] Establish one code-owned invariant: every model-facing entry point—bare interactive,
+        `chat`, `repl`, `run`, `loop`, `hunt`, `resume`, and scheduled jobs—uses `Agent` plus the
+        standard Rust `ToolRegistry`. By default that includes `shell`, `read_file`, `write_file`,
+        `edit_file`, `grep`, `http_fetch`, compaction/context tools, and any configured skills,
+        Telegram, or agent-bbs tools. `--read-only` remains the explicit opt-out that removes
+        `write_file`, `edit_file`, and `remember`; existing authorization, write confinement,
+        catastrophic-write floor, pacing, and outward-action rules remain unchanged.
+  - [ ] Route bare Mythos startup through the same full-tool interactive TUI as every other
+        profile, while retaining automatic session persistence. Make one-shot `chat` agentic
+        (tools may run until the reply settles) and make plain `repl`/bare `--no-tui` drive the
+        same agent across turns rather than calling the provider directly with an empty tool list.
+        Preserve streaming/redaction/logging, cancellation, cost/context reporting, and the
+        existing TUI behavior.
+  - [ ] Promote existing saved Mythos text chats safely on resume: preserve their committed
+        user/assistant transcript and session id, discard the SDK-only checkpoint as an
+        optimization, replay through a fresh generic Mythos agent, and mark the stored chat as
+        promoted so every later resume stays on the full-tool path. Never reuse a pending SDK
+        custom-tool handler or lose a completed exchange.
+  - [ ] Retire the special project-read chat path from live CLI routing. Because its two bespoke
+        tools and 32-call boundary then cease to exist operationally, remove the newly added
+        `--max-project-tool-calls` surface before commit rather than leave a misleading dead flag.
+        Keep the standard agent's existing tool-step wrap-up unchanged for this slice; any future
+        configurable global call/step budget must describe whether it counts model rounds or
+        individual batched calls.
+  - [ ] Pin tool availability and actual write/edit dispatch for every entry-point family with the
+        deterministic providers/fake sidecar, including default-write vs `--read-only`, bare
+        Mythos persistence, legacy-chat promotion/resume, tool-bearing `chat`, and multi-turn
+        plain `repl`. Update README/help/CLI-surface docs, run fmt, clippy `-D warnings`, the full
+        Rust and bridge suites, and CLI smokes; make no live model call.
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

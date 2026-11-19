@@ -68,6 +68,7 @@ effort = "high"            # low | medium | high | xhigh | max
 
 ```sh
 berserker --mythos --max-cost 5 --effort low
+berserker --mythos --max-project-tool-calls 64
 berserker --mythos --max-cost 5 run "inspect the project and complete one bounded task"
 berserker --mythos --max-cost 5 hunt --goal "pursue one authorized lead" --max-iterations 3
 berserker --mythos loop "continue the bounded task" --max-wall 10m
@@ -81,6 +82,11 @@ tool-bearing sessions resume from their committed SQLite transcript (and digest)
 with `berserker --mythos resume <id>`; saved text chats retain their SDK-checkpoint
 resume path. Per-run cost caps survive internal sidecar restarts, and a cap/refusal
 stops autonomy without an extra settlement turn.
+
+Each saved-chat reply may make up to 32 project-file tool calls across
+`list_project_files` and `read_project_file`. Override that per-reply allowance for a
+new or resumed saved Mythos chat with `--max-project-tool-calls <N>`; it does not alter
+the separate tool-step budget used by `run`, `loop`, or `hunt`.
 
 Mythos requests have a **30-day data-retention posture**. Assume prompts, target
 data, and tool results sent to Mythos are retained for that period. The sidecar

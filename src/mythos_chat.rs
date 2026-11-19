@@ -6,6 +6,7 @@ pub(crate) use project::ProjectAccess;
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
+use std::num::NonZeroUsize;
 use uuid::Uuid;
 
 use crate::agent::{EventSink, RunOutcome, StopReason, TurnBuilder, add_usage};
@@ -15,7 +16,7 @@ use crate::provider::{
 };
 use crate::session::{SavedMythosChat, SessionStatus, Store};
 
-const MAX_PROJECT_CALLS: usize = 32;
+const DEFAULT_MAX_PROJECT_TOOL_CALLS: usize = 32;
 const PROJECT_LIMIT: &str = "The project file call limit has been reached for this reply.";
 const SUMMARIZE_PROJECT: &str = concat!(
     "Answer the operator's request using the project listings and excerpts already collected. ",
@@ -29,6 +30,7 @@ pub struct MythosChat {
     model: String,
     messages: Vec<Message>,
     revision: i64,
+    max_project_tool_calls: usize,
 }
 
 impl MythosChat {
@@ -92,7 +94,14 @@ impl MythosChat {
             model,
             messages: saved.messages,
             revision: saved.revision,
+            max_project_tool_calls: DEFAULT_MAX_PROJECT_TOOL_CALLS,
         }
+    }
+
+    /// Override the per-reply allowance for the saved chat's project-file tools.
+    pub fn with_max_project_tool_calls(mut self, limit: NonZeroUsize) -> Self {
+        self.max_project_tool_calls = limit.get();
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -144,7 +153,7 @@ impl MythosChat {
                     "At the limit, finish the reply with the evidence you already collected."
                 ),
                 project::SYSTEM_PROMPT,
-                MAX_PROJECT_CALLS,
+                self.max_project_tool_calls,
             )));
             project::tool_specs().to_vec()
         } else {
@@ -163,7 +172,7 @@ impl MythosChat {
         let mut inspection_usage = Usage::default();
         let mut cost_usd = None;
         let mut refusal = None;
-        let mut calls_left = MAX_PROJECT_CALLS;
+        let mut calls_left = self.max_project_tool_calls;
         let mut sources = Vec::new();
         let mut evidence = Vec::new();
         let mut denied_at_limit = false;
@@ -361,7 +370,7 @@ impl MythosChat {
         }
         Ok(RunOutcome {
             final_text: content,
-            steps: MAX_PROJECT_CALLS - calls_left,
+            steps: self.max_project_tool_calls - calls_left,
             stop,
             usage,
             cost_usd,
@@ -656,7 +665,10 @@ mod tests {
             );
             assert!(outcome.final_text.contains("Files read"));
             assert!(!outcome.final_text.contains("README.md"));
-            assert_eq!(reads.0, vec!["read src/main.rs"; MAX_PROJECT_CALLS]);
+            assert_eq!(
+                reads.0,
+                vec!["read src/main.rs"; DEFAULT_MAX_PROJECT_TOOL_CALLS]
+            );
             let saved = store.load_mythos_chat(chat.id()).unwrap().unwrap();
             assert_eq!(saved.messages.len(), 2);
             assert_eq!(
@@ -670,6 +682,58 @@ mod tests {
             );
             chat.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn configured_project_tool_limit_applies_to_new_and_resumed_replies() {
+        #[derive(Default)]
+        struct Reads(Vec<String>);
+        impl EventSink for Reads {
+            fn on_tool_result(&mut self, name: &str, result: &str, ok: bool) {
+                if name == "read_project_file" && ok {
+                    self.0.push(result.to_owned());
+                }
+            }
+        }
+
+        let store = Store::open_memory().unwrap();
+        let root = ScratchProject::new();
+        let mut chat = MythosChat::create(fixture(&store), store.clone())
+            .unwrap()
+            .with_max_project_tool_calls(NonZeroUsize::new(3).unwrap());
+        let id = chat.id().to_owned();
+        let approval = CountApproval::new(true);
+        let mut access = ProjectAccess::open(&root.0, &approval).unwrap();
+        let mut reads = Reads::default();
+        let first = chat
+            .turn_with_project(
+                "inspect past project file limit exact",
+                &mut reads,
+                Some(&mut access),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.steps, 3);
+        assert_eq!(reads.0, vec!["read src/main.rs"; 3]);
+        chat.close().await;
+
+        let mut resumed = MythosChat::resume(fixture(&store), store, id, MODEL)
+            .unwrap()
+            .with_max_project_tool_calls(NonZeroUsize::new(2).unwrap());
+        let approval = CountApproval::new(true);
+        let mut access = ProjectAccess::open(&root.0, &approval).unwrap();
+        let mut reads = Reads::default();
+        let second = resumed
+            .turn_with_project(
+                "inspect past project file limit exact",
+                &mut reads,
+                Some(&mut access),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.steps, 2);
+        assert_eq!(reads.0, vec!["read src/main.rs"; 2]);
+        resumed.close().await;
     }
 
     #[tokio::test]

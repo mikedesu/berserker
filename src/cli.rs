@@ -1,5 +1,6 @@
 //! Command-line surface.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -208,6 +209,11 @@ pub struct Cli {
     /// Fold context at this many tokens (capped by the window ceiling; 0 = ceiling only).
     #[arg(long = "compact-at", global = true)]
     pub compact_at: Option<u64>,
+
+    /// Maximum project-file tool calls per reply in a saved Mythos chat (default 32).
+    /// Counts `list_project_files` and `read_project_file`; saved Mythos chat only.
+    #[arg(long = "max-project-tool-calls", global = true, value_name = "N")]
+    pub max_project_tool_calls: Option<NonZeroUsize>,
 
     /// Color theme: a built-in palette name (`evildojo` | `colorblind`). Overrides
     /// individual role glyphs/colors live in `~/.config/berserker/theme.toml`. Glyph-first,
@@ -457,6 +463,17 @@ mod tests {
                 "hi"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn project_tool_call_limit_is_positive() {
+        let cli = Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "64"])
+            .unwrap();
+        assert_eq!(cli.max_project_tool_calls.map(NonZeroUsize::get), Some(64));
+        assert!(
+            Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "0",])
+                .is_err()
         );
     }
 }
