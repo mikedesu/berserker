@@ -11,9 +11,18 @@ use clap::{Parser, Subcommand};
     about = "evildojo autonomous bug-bounty harness (provider-agnostic, DeepSeek-first)"
 )]
 pub struct Cli {
-    /// Provider profile: deepseek | openrouter | openai | local.
-    #[arg(long, global = true)]
+    /// Provider profile: deepseek | openrouter | openai | local | mythos.
+    #[arg(long, global = true, conflicts_with_all = ["mythos", "deepseek"])]
     pub profile: Option<String>,
+
+    /// Use Claude Mythos through the Claude Agent SDK bridge (same as
+    /// `--profile mythos`). Slice 7e-i: chat/repl only; tools land in 7e-ii.
+    #[arg(long, global = true, conflicts_with_all = ["profile", "deepseek"])]
+    pub mythos: bool,
+
+    /// Force the default DeepSeek profile (same as `--profile deepseek`).
+    #[arg(long, global = true, conflicts_with_all = ["profile", "mythos"])]
+    pub deepseek: bool,
 
     /// Override the model (otherwise: config file, then env, then profile default).
     #[arg(long, global = true)]
@@ -394,4 +403,41 @@ pub enum ScheduleCmd {
         #[arg(long, default_value_t = 30)]
         tick: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn mythos_and_deepseek_sugar_are_a_single_choice() {
+        assert!(Cli::try_parse_from(["berserker", "--mythos", "chat", "hi"]).is_ok());
+        assert!(Cli::try_parse_from(["berserker", "--deepseek", "chat", "hi"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["berserker", "--mythos", "--deepseek", "chat", "hi"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "berserker",
+                "--mythos",
+                "--profile",
+                "deepseek",
+                "chat",
+                "hi"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "berserker",
+                "--deepseek",
+                "--profile",
+                "mythos",
+                "chat",
+                "hi"
+            ])
+            .is_err()
+        );
+    }
 }

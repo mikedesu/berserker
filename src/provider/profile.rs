@@ -1,7 +1,8 @@
 //! Named provider profiles. A profile supplies the default base URL, default
 //! model, and which environment variable holds the API key — so switching
-//! providers is a one-word config change. All target the OpenAI-compatible
-//! contract.
+//! providers is a one-word config change. All but Mythos target the
+//! OpenAI-compatible contract; Mythos is reached through the Claude Agent SDK
+//! bridge (see [`super::bridge`]) and has no HTTP base URL or API key.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Profile {
@@ -11,6 +12,9 @@ pub enum Profile {
     Openai,
     /// A local OpenAI-compatible server (Ollama / vLLM / LM Studio).
     Local,
+    /// Claude Mythos through the Claude Agent SDK bridge (Slice 7e). Not an
+    /// HTTP profile: no base URL or API key; the sidecar owns authentication.
+    Mythos,
 }
 
 impl Profile {
@@ -20,6 +24,7 @@ impl Profile {
             "openrouter" => Some(Profile::Openrouter),
             "openai" => Some(Profile::Openai),
             "local" => Some(Profile::Local),
+            "mythos" => Some(Profile::Mythos),
             _ => None,
         }
     }
@@ -30,6 +35,7 @@ impl Profile {
             Profile::Openrouter => "openrouter",
             Profile::Openai => "openai",
             Profile::Local => "local",
+            Profile::Mythos => "mythos",
         }
     }
 
@@ -39,6 +45,8 @@ impl Profile {
             Profile::Openrouter => "https://openrouter.ai/api/v1",
             Profile::Openai => "https://api.openai.com/v1",
             Profile::Local => "http://localhost:11434/v1",
+            // Not HTTP: the bridge recipe is spawned, not addressed.
+            Profile::Mythos => "sdk://anthropic",
         }
     }
 
@@ -48,6 +56,7 @@ impl Profile {
             Profile::Openrouter => "deepseek/deepseek-chat",
             Profile::Openai => "gpt-4o-mini",
             Profile::Local => "llama3",
+            Profile::Mythos => "claude-mythos-5-2",
         }
     }
 
@@ -59,12 +68,14 @@ impl Profile {
             Profile::Openrouter => &["OPENROUTER_API_KEY"],
             Profile::Openai => &["OPENAI_API_KEY"],
             Profile::Local => &[],
+            // The sidecar uses the Claude Code login credential, never an env key.
+            Profile::Mythos => &[],
         }
     }
 
     /// Whether a missing key is an error (local servers often need none).
     pub fn requires_key(self) -> bool {
-        !matches!(self, Profile::Local)
+        !matches!(self, Profile::Local | Profile::Mythos)
     }
 
     /// Default context window (tokens) — a seed for the profile's default model.
@@ -77,6 +88,8 @@ impl Profile {
             // (operator-confirmed; the CLAUDE.md "~64K" note is stale).
             Profile::Deepseek => 1_048_576,
             Profile::Openai => 128_000,
+            // Verified by the 7d spike: 1,000,000 in / 128,000 out.
+            Profile::Mythos => 1_000_000,
             // Varies by the routed / local model — unknown until configured.
             Profile::Openrouter | Profile::Local => 0,
         }
@@ -86,15 +99,17 @@ impl Profile {
     /// capped by the window ceiling. `0` = unset (fold only at the ceiling). On
     /// deepseek-flash the 1M window's ~891k ceiling rarely fires and a near-window
     /// request is costly, so fold earlier by default. Overridable in config.
+    /// Mythos: the SDK compacts its own conversation, so berserker does not.
     pub fn default_compact_at(self) -> u64 {
         match self {
             Profile::Deepseek => 800_000,
-            Profile::Openai | Profile::Openrouter | Profile::Local => 0,
+            Profile::Openai | Profile::Openrouter | Profile::Local | Profile::Mythos => 0,
         }
     }
 
     /// All profile names, for error messages.
-    pub const ALL: &'static [&'static str] = &["deepseek", "openrouter", "openai", "local"];
+    pub const ALL: &'static [&'static str] =
+        &["deepseek", "openrouter", "openai", "local", "mythos"];
 }
 
 #[cfg(test)]
@@ -105,7 +120,19 @@ mod tests {
     fn parse_is_case_insensitive_and_trims() {
         assert_eq!(Profile::parse("DeepSeek"), Some(Profile::Deepseek));
         assert_eq!(Profile::parse(" openrouter "), Some(Profile::Openrouter));
+        assert_eq!(Profile::parse("Mythos"), Some(Profile::Mythos));
         assert_eq!(Profile::parse("nope"), None);
+    }
+
+    #[test]
+    fn mythos_is_sdk_backed_not_http() {
+        assert_eq!(Profile::Mythos.default_model(), "claude-mythos-5-2");
+        assert_eq!(Profile::Mythos.default_base_url(), "sdk://anthropic");
+        assert!(!Profile::Mythos.requires_key());
+        assert!(Profile::Mythos.key_env_vars().is_empty());
+        assert_eq!(Profile::Mythos.default_context_window(), 1_000_000);
+        assert_eq!(Profile::Mythos.default_compact_at(), 0);
+        assert!(Profile::ALL.contains(&"mythos"));
     }
 
     #[test]

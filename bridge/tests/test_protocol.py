@@ -1,0 +1,102 @@
+import json
+import unittest
+
+from berserker_bridge import protocol
+
+
+class ParseRequestTests(unittest.TestCase):
+    def test_accepts_every_documented_request(self):
+        for kind in protocol.REQUEST_TYPES:
+            message = protocol.parse_request(json.dumps({"type": kind}))
+            self.assertEqual(message["type"], kind)
+
+    def test_rejects_unknown_type(self):
+        with self.assertRaises(protocol.ProtocolError):
+            protocol.parse_request('{"type":"launch_missiles"}')
+
+    def test_rejects_non_object_and_bad_json(self):
+        with self.assertRaises(protocol.ProtocolError):
+            protocol.parse_request("[]")
+        with self.assertRaises(protocol.ProtocolError):
+            protocol.parse_request("{not json")
+
+    def test_rejects_missing_type(self):
+        with self.assertRaises(protocol.ProtocolError):
+            protocol.parse_request('{"text":"hi"}')
+
+
+class EncodeTests(unittest.TestCase):
+    def test_round_trips_unicode_without_escaping(self):
+        line = protocol.encode(protocol.text_delta("héllo — 世界"))
+        self.assertTrue(line.endswith("\n"))
+        self.assertIn("héllo — 世界", line)
+        self.assertEqual(
+            json.loads(line), {"type": "text_delta", "text": "héllo — 世界"}
+        )
+
+    def test_every_event_has_documented_shape(self):
+        events = [
+            protocol.text_delta("x"),
+            protocol.thinking_delta("y"),
+            protocol.tool_call("c1", "shell", {"cmd": "id"}),
+            protocol.turn_done(),
+            protocol.error("boom", fatal=True),
+        ]
+        for event in events:
+            self.assertIn(event["type"], protocol.EVENT_TYPES)
+            self.assertEqual(json.loads(protocol.encode(event)), event)
+
+
+class TurnDoneTests(unittest.TestCase):
+    def test_defaults_are_complete_usage(self):
+        event = protocol.turn_done()
+        self.assertEqual(event["usage"]["total_tokens"], 0)
+        for key in (
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_cache_hit_tokens",
+            "prompt_cache_miss_tokens",
+        ):
+            self.assertEqual(event["usage"][key], 0)
+        self.assertIsNone(event["error"])
+
+    def test_stop_reason_is_normalized(self):
+        cases = {
+            "end_turn": "stop",
+            "stop_sequence": "stop",
+            "max_tokens": "length",
+            "tool_use": "tool_calls",
+            "refusal": "content_filter",
+            "aborted_streaming": "interrupted",
+            "something_new": "something_new",
+            None: None,
+        }
+        for raw, want in cases.items():
+            self.assertEqual(protocol.normalize_stop_reason(raw), want)
+
+
+class UsageTests(unittest.TestCase):
+    def test_sums_anthropic_input_counters(self):
+        usage = protocol.usage_from_sdk(
+            {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 5,
+                "output_tokens": 7,
+            }
+        )
+        self.assertEqual(usage["prompt_tokens"], 115)
+        self.assertEqual(usage["completion_tokens"], 7)
+        self.assertEqual(usage["total_tokens"], 122)
+        self.assertEqual(usage["prompt_cache_hit_tokens"], 100)
+        self.assertEqual(usage["prompt_cache_miss_tokens"], 15)
+
+    def test_missing_and_bogus_values_are_zero(self):
+        self.assertEqual(protocol.usage_from_sdk(None)["total_tokens"], 0)
+        usage = protocol.usage_from_sdk({"input_tokens": True, "output_tokens": "9"})
+        self.assertEqual(usage["prompt_tokens"], 0)
+        self.assertEqual(usage["completion_tokens"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

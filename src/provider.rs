@@ -5,7 +5,12 @@
 //! OpenAI, and local servers — selected by [`profile::Profile`]. Phase 1 made it
 //! stream; Phase 2 widens the event stream to the tool-call lifecycle and lets a
 //! request carry tool definitions, so the agent loop can act.
+//!
+//! One profile is not HTTP: [`Profile::Mythos`] goes through the Claude Agent SDK
+//! bridge ([`bridge::MythosBridge`], ROADMAP Slice 7e), translated into the same
+//! [`StreamEvent`] vocabulary so the loop is provider-agnostic.
 
+pub mod bridge;
 pub mod openai;
 pub mod profile;
 
@@ -15,6 +20,7 @@ use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use bridge::{BridgeConfig, MythosBridge, resolve_workspace_id};
 pub use openai::OpenAiCompatible;
 pub use profile::Profile;
 
@@ -272,6 +278,32 @@ pub trait Provider: Send + Sync {
         tools: &[ToolSpec],
         tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError>;
+}
+
+/// The runtime-selected provider. OpenAI-compatible profiles keep the native
+/// path; Mythos goes through the Claude Agent SDK bridge (Slice 7e). The agent
+/// loop stays generic over [`Provider`], so this is the only dispatch point.
+pub enum AnyProvider {
+    OpenAi(OpenAiCompatible),
+    Mythos(MythosBridge),
+}
+
+impl Provider for AnyProvider {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError> {
+        match self {
+            AnyProvider::OpenAi(provider) => {
+                provider.chat_stream(messages, tools, tool_choice).await
+            }
+            AnyProvider::Mythos(provider) => {
+                provider.chat_stream(messages, tools, tool_choice).await
+            }
+        }
+    }
 }
 
 #[cfg(test)]

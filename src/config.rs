@@ -22,6 +22,10 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Anthropic workspace selector for the Mythos bridge (`[provider]
+    /// workspace_id`). `None` ⇒ `$ANTHROPIC_WORKSPACE_ID`, then the Claude CLI
+    /// config file. Never logged or committed.
+    pub workspace_id: Option<String>,
     /// In-scope hosts for networked tools (exact or `*.domain`). Empty =
     /// fail-closed (every host is out of scope).
     pub scope: Vec<String>,
@@ -112,6 +116,9 @@ pub struct ProviderFile {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    /// Anthropic workspace selector for the Mythos bridge. Optional; the env var
+    /// and the Claude CLI config file are the fallbacks.
+    pub workspace_id: Option<String>,
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
 }
@@ -237,6 +244,11 @@ impl Config {
         let api_key = get_env("BERSERKER_API_KEY")
             .or_else(|| profile.key_env_vars().iter().find_map(|k| get_env(k)))
             .or(file.provider.api_key);
+
+        // Mythos workspace selector: the file value; `$ANTHROPIC_WORKSPACE_ID` and
+        // the Claude CLI config file are resolved later (at provider build time),
+        // keeping this resolver free of I/O.
+        let workspace_id = file.provider.workspace_id;
 
         // Engagement: CLI scope (if any) replaces the file list; handle comes
         // from CLI > env > file; header defaults to X-Bug-Bounty.
@@ -394,6 +406,7 @@ impl Config {
             base_url,
             model,
             api_key,
+            workspace_id,
             scope,
             bb_handle,
             bb_header,
@@ -561,6 +574,24 @@ mod tests {
         assert!(cfg.bb_handle.is_none());
         assert_eq!(cfg.bb_header, "X-Bug-Bounty");
         assert_eq!(cfg.rate, 6.0); // default pacing
+    }
+
+    #[test]
+    fn mythos_profile_has_no_key_and_reads_workspace_id() {
+        let cfg = Config::resolve(
+            file_with(ProviderFile {
+                profile: Some("mythos".into()),
+                workspace_id: Some("wrkspc_file".into()),
+                ..Default::default()
+            }),
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.profile, Profile::Mythos);
+        assert_eq!(cfg.model, "claude-mythos-5-2");
+        assert!(cfg.api_key.is_none());
+        assert_eq!(cfg.workspace_id.as_deref(), Some("wrkspc_file"));
     }
 
     #[test]

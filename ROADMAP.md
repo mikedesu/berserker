@@ -1768,6 +1768,14 @@ operator delegated the choice (2026-11-18), Claude chose the bridge, and the ope
 as the main plan, skipping further native probing. Slice 7d stays as reference
 and comes back only if some credential is shown to reach Mythos over raw HTTP.
 
+**★ STATUS 2026-11-18 (very late): Slice 7e-i is BUILT (uncommitted), offline tests green.** The
+Python sidecar lives in `bridge/` (`uv` project, `claude-agent-sdk`, JSON lines); the Rust end is
+`src/provider/bridge.rs` + `AnyProvider` dispatch + `Profile::Mythos` + the `--mythos`/`--deepseek`
+clap group, with `[provider] workspace_id` / `$ANTHROPIC_WORKSPACE_ID` / the Claude CLI config file as
+the selector. `chat`/`repl` work in principle; every agentic command is refused with a clear
+`Slice 7e-ii` message. Protocol and history handling are covered by a fake sidecar (no network); the
+live Mythos call is still **operator-run** and has not been made.
+
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
 `the standalone SDK spike` (committed `8a4a4c0`) proved **Claude Mythos 5.2** runs
@@ -2088,16 +2096,19 @@ first; only the calls used in `repl.py` are verified.
 
   **Slice 7e-i — sidecar + protocol, text only.** Runnable: `berserker --mythos chat "hi"` streams
   a Mythos answer through the sidecar.
-  - [ ] `bridge/` in this repo: a `uv` project (`claude-agent-sdk`, Python ≥ 3.10) with one module.
+  - [x] `bridge/` in this repo: a `uv` project (`claude-agent-sdk`, Python ≥ 3.10) with one module.
         JSON-lines protocol on stdin/stdout. berserker → sidecar: `init` (model, system prompt, tool
         specs, workspace id, cost cap, effort), `user`, `tool_result`, `interrupt`. Sidecar →
         berserker: `text_delta`, `thinking_delta`, `tool_call`, `turn_done` (usage, cost, stop
-        reason, SDK session id), `error`.
-  - [ ] Rust side: spawn and supervise the sidecar; map its events onto the existing `EventSink`;
+        reason, SDK session id), `error`. *(Built 2026-11-18: `bridge/`, 10 stdlib tests green.)*
+  - [x] Rust side: spawn and supervise the sidecar; map its events onto the existing `EventSink`;
         a clear error when Python, `uv`, or the Claude Code login is missing.
-  - [ ] Minimal `Profile::Mythos` + `--mythos` so the command runs (the flag design from Slice 7d-iv
+        *(Built 2026-11-18: `src/provider/bridge.rs`, 8 fake-sidecar tests green.)*
+  - [x] Minimal `Profile::Mythos` + `--mythos` so the command runs (the flag design from Slice 7d-iv
         stands: `--mythos` / `--deepseek` sugar in one clap group with `--profile`).
-  - [ ] Tests: protocol encode/decode both sides, with a fake sidecar (no network).
+        *(Built 2026-11-18; `AnyProvider` dispatch; agentic commands gated to 7e-ii.)*
+  - [x] Tests: protocol encode/decode both sides, with a fake sidecar (no network).
+        *(Built 2026-11-18. The live Mythos call remains operator-run and untested.)*
 
   **Slice 7e-ii — berserker tools through the bridge.** Runnable: `berserker --mythos run "list
   files then read README"` drives berserker's own tools.

@@ -35,7 +35,8 @@ use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
 use berserker::pricing;
 use berserker::provider::{
-    FinishReason, Message, OpenAiCompatible, Provider, StreamEvent, ToolChoice, Usage,
+    AnyProvider, BridgeConfig, FinishReason, Message, MythosBridge, OpenAiCompatible, Profile,
+    Provider, StreamEvent, ToolChoice, Usage, resolve_workspace_id,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::sandbox::{self, WriteSandbox};
@@ -87,10 +88,19 @@ async fn run() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // `--mythos` / `--deepseek` are sugar in one clap group with `--profile`
+    // (mutually exclusive), so at most one of these is set.
+    let profile = if cli.mythos {
+        Some("mythos".to_string())
+    } else if cli.deepseek {
+        Some("deepseek".to_string())
+    } else {
+        cli.profile.clone()
+    };
     let overrides = Overrides {
-        profile: cli.profile,
-        model: cli.model,
-        base_url: cli.base_url,
+        profile,
+        model: cli.model.clone(),
+        base_url: cli.base_url.clone(),
         scope: cli.scope,
         bb_handle: cli.bb_handle,
         context_window: cli.context_window,
@@ -158,6 +168,8 @@ async fn run() -> Result<()> {
     // Bare `berserker` (no subcommand) ⇒ an interactive session: the full-screen TUI on a
     // terminal, or the plain REPL when piped / `--no-tui`. (clap errored before; running
     // the tool with no args should just start a chat.)
+    // Slice 7e-i: Mythos reaches only chat/repl; its tool round trip lands in 7e-ii.
+    mythos_capability_gate(&cfg, &cli.command, cli.no_tui)?;
     let command = match cli.command {
         Some(c) => c,
         None => {
@@ -397,7 +409,20 @@ async fn run() -> Result<()> {
 }
 
 /// Build the provider client, failing fast if a key is required but absent.
-fn build_provider(cfg: &Config) -> Result<OpenAiCompatible> {
+fn build_provider(cfg: &Config) -> Result<AnyProvider> {
+    if cfg.profile == Profile::Mythos {
+        let workspace_id = resolve_workspace_id(cfg.workspace_id.as_deref());
+        if workspace_id.is_none() {
+            anyhow::bail!(
+                "no Anthropic workspace id for Mythos — set [provider] workspace_id, \
+                 $ANTHROPIC_WORKSPACE_ID, or workspace_id in \
+                 ~/.config/anthropic/configs/default.json"
+            );
+        }
+        let mut bridge = BridgeConfig::new(cfg.model.clone());
+        bridge.workspace_id = workspace_id;
+        return Ok(AnyProvider::Mythos(MythosBridge::new(bridge)));
+    }
     if cfg.api_key.is_none() && cfg.profile.requires_key() {
         let vars = cfg.profile.key_env_vars().join(" or ");
         anyhow::bail!(
@@ -405,18 +430,44 @@ fn build_provider(cfg: &Config) -> Result<OpenAiCompatible> {
             cfg.profile.as_str()
         );
     }
-    Ok(OpenAiCompatible::new(
+    Ok(AnyProvider::OpenAi(OpenAiCompatible::new(
         cfg.base_url.clone(),
         cfg.model.clone(),
         cfg.api_key.clone(),
-    ))
+    )))
 }
 
-/// Build the redaction chokepoint, seeding program-name detection from the
-/// engagement scope and adding any operator word list. Always returns a channel
-/// (so the runtime toggle in a later slice can activate it); it starts **on**
-/// iff `--redacted`, and when off it passes every string through unchanged.
-/// Shared (via `Arc`) across every display sink.
+/// Slice 7e-i capability gate: the bridge ships text-only. Tool use through the
+/// bridge is Slice 7e-ii, so refuse the agentic entry points explicitly rather
+/// than silently running them without tools. `chat` and `repl` (including a
+/// piped bare `berserker`) are allowed. Utility commands never build a provider.
+fn mythos_capability_gate(cfg: &Config, command: &Option<Commands>, no_tui: bool) -> Result<()> {
+    if cfg.profile != Profile::Mythos {
+        return Ok(());
+    }
+    let needs_tools = match command {
+        // Bare invocation: the TUI path is agentic; piped/--no-tui is the REPL.
+        None => tui_will_render(command, no_tui),
+        Some(
+            Commands::Run { .. }
+            | Commands::Loop { .. }
+            | Commands::Hunt { .. }
+            | Commands::Resume { .. },
+        ) => true,
+        Some(Commands::Schedule {
+            action: ScheduleCmd::Run { .. },
+        }) => true,
+        _ => false,
+    };
+    if needs_tools {
+        anyhow::bail!(
+            "Mythos tool use through the bridge lands in Slice 7e-ii; \
+             use `berserker --mythos chat \"...\"` or `berserker --mythos repl` for now"
+        );
+    }
+    Ok(())
+}
+
 /// Whether the startup banner should show for this invocation: the interactive / agentic
 /// entry points (bare, `chat`, `repl`, `run`, `loop`, `hunt`, `resume`), not the quiet
 /// utility subcommands (`sessions`/`parked`/`findings`/`prompt`/`sandbox`).
@@ -453,6 +504,11 @@ fn tui_will_render(command: &Option<Commands>, no_tui: bool) -> bool {
     tui_capable && !no_tui && std::io::stdout().is_terminal()
 }
 
+/// Build the redaction chokepoint, seeding program-name detection from the
+/// engagement scope and adding any operator word list. Always returns a channel
+/// (so the runtime toggle in a later slice can activate it); it starts **on**
+/// iff `--redacted`, and when off it passes every string through unchanged.
+/// Shared (via `Arc`) across every display sink.
 fn make_channel(
     redacted: bool,
     style: Option<&str>,
@@ -505,7 +561,7 @@ struct TurnOutcome {
 /// are shown. The returned `content` stays **raw** — history/model fidelity is
 /// never redacted; only the display is.
 async fn stream_turn(
-    provider: &OpenAiCompatible,
+    provider: &AnyProvider,
     messages: &[Message],
     stream: bool,
     channel: &RedactionChannel,
@@ -617,7 +673,7 @@ fn report_usage(cfg: &Config, usage: Option<Usage>) {
 /// Interactive multi-turn chat. History lives in memory; Ctrl-C cancels the
 /// current generation; Ctrl-D or `/exit` quits; `/reset` clears history.
 async fn run_repl(
-    provider: &OpenAiCompatible,
+    provider: &AnyProvider,
     cfg: &Config,
     stream: bool,
     channel: &RedactionChannel,
@@ -673,7 +729,7 @@ async fn run_repl(
 /// messages past `persisted` are written, then a recorder persists every message
 /// and checkpoint, and the final status is recorded.
 async fn run_agent(
-    provider: OpenAiCompatible,
+    provider: AnyProvider,
     cfg: &Config,
     mut messages: Vec<Message>,
     opts: RunOpts,
@@ -1070,10 +1126,10 @@ fn fold_telegram_inbound(
 /// project-context note (the loaded working-dir files) for the caller to surface in
 /// the TUI conversation pane; `None` when no project context was loaded.
 fn build_agent(
-    provider: OpenAiCompatible,
+    provider: AnyProvider,
     cfg: &Config,
     build: AgentBuild,
-) -> Result<(Agent<OpenAiCompatible>, Option<String>)> {
+) -> Result<(Agent<AnyProvider>, Option<String>)> {
     let AgentBuild {
         prompted,
         remember,
@@ -1336,12 +1392,7 @@ fn parse_loop_budget(
 /// redactor-analog); the model only chooses what to do *within* each iteration. In
 /// 5a the loop reaches `Exhausted` (budget) or `Blocked` (Ctrl-C) — never `Done`
 /// (goal completion is 5b's stop engine), so a stopped loop stays resumable.
-async fn run_loop(
-    provider: OpenAiCompatible,
-    cfg: &Config,
-    task: String,
-    opts: LoopOpts,
-) -> Result<()> {
+async fn run_loop(provider: AnyProvider, cfg: &Config, task: String, opts: LoopOpts) -> Result<()> {
     let LoopOpts {
         budget,
         interval,
@@ -1629,7 +1680,7 @@ async fn finalize_loop(
 /// Run a single loop iteration (one full agent run), teed through the log when one
 /// is open. Separated so the caller can race it against Ctrl-C.
 async fn run_one_iteration(
-    agent: &Agent<OpenAiCompatible>,
+    agent: &Agent<AnyProvider>,
     messages: &mut Vec<Message>,
     sink: &mut TtySink,
     log: Option<&mut LogSink>,
@@ -1720,12 +1771,7 @@ struct HuntOpts {
 /// plain streaming sink (the TUI hunt-view is a follow-on); always persists a
 /// resumable session. The engine is the rail; the model only chooses what to do
 /// *within* an iteration.
-async fn run_hunt(
-    provider: OpenAiCompatible,
-    cfg: &Config,
-    goal: String,
-    opts: HuntOpts,
-) -> Result<()> {
+async fn run_hunt(provider: AnyProvider, cfg: &Config, goal: String, opts: HuntOpts) -> Result<()> {
     let HuntOpts {
         budget,
         interval,
@@ -3379,6 +3425,86 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2.0 KB");
         assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
+
+    #[test]
+    fn mythos_gate_allows_text_only_and_blocks_agentic_commands() {
+        let cfg = Config::resolve(
+            config::FileConfig {
+                provider: config::ProviderFile {
+                    profile: Some("mythos".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        let allowed = [
+            Commands::Chat {
+                prompt: "hi".into(),
+            },
+            Commands::Repl,
+            Commands::Sessions,
+        ];
+        for command in allowed {
+            assert!(
+                mythos_capability_gate(&cfg, &Some(command), false).is_ok(),
+                "text-only command must be allowed"
+            );
+        }
+        let blocked = [
+            Commands::Run {
+                task: "x".into(),
+                session: false,
+            },
+            Commands::Loop {
+                task: "x".into(),
+                interval: None,
+                max_iterations: None,
+                max_wall: None,
+                deadline: None,
+            },
+            Commands::Hunt {
+                goal: "x".into(),
+                interval: None,
+                max_iterations: None,
+                max_wall: None,
+                deadline: None,
+            },
+            Commands::Resume {
+                id: "s1".into(),
+                instruction: None,
+            },
+            Commands::Schedule {
+                action: ScheduleCmd::Run { tick: 30 },
+            },
+        ];
+        for command in blocked {
+            assert!(
+                mythos_capability_gate(&cfg, &Some(command), false).is_err(),
+                "agentic command must be refused in 7e-i"
+            );
+        }
+        // Non-Mythos profiles are never gated.
+        let deepseek = Config::resolve(
+            config::FileConfig::default(),
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(
+            mythos_capability_gate(
+                &deepseek,
+                &Some(Commands::Run {
+                    task: "x".into(),
+                    session: false
+                }),
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]
