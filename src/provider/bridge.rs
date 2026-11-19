@@ -72,6 +72,9 @@ pub struct BridgeConfig {
     /// remaining allowance after restarts.
     pub max_budget_usd: Option<f64>,
     pub effort: String,
+    /// Model context window selected by the Rust config. `0` means unknown;
+    /// forwarded to the sidecar only as the denominator for SDK usage updates.
+    pub context_window: u64,
     /// Best-effort spend ledger; `None` in tests and when the DB is unavailable.
     pub ledger: Option<SpendLedger>,
     /// `None` uses the `uv run --project <bridge>` recipe. Tests inject a fake
@@ -90,6 +93,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("profile", &self.profile)
             .field("max_budget_usd", &self.max_budget_usd)
             .field("effort", &self.effort)
+            .field("context_window", &self.context_window)
             .field("command", &self.command)
             .field("bridge_dir", &self.bridge_dir)
             .finish_non_exhaustive()
@@ -104,6 +108,7 @@ impl BridgeConfig {
             workspace_id: None,
             max_budget_usd: Some(DEFAULT_MAX_BUDGET_USD),
             effort: DEFAULT_EFFORT.into(),
+            context_window: 0,
             ledger: None,
             command: None,
             bridge_dir: None,
@@ -321,6 +326,7 @@ impl Inner {
             "workspace_id": cfg.workspace_id,
             "max_budget_usd": remaining,
             "effort": cfg.effort,
+            "context_window": cfg.context_window,
             "credential_source": "stored",
             "text_chat": cfg.text_chat,
             "resume": resume.map(|saved| saved.sdk_id.to_string()),
@@ -588,6 +594,10 @@ enum BridgeEvent {
     ThinkingDelta {
         text: String,
     },
+    Context {
+        used: u64,
+        window: u64,
+    },
     ToolCall {
         call_id: String,
         name: String,
@@ -733,6 +743,14 @@ impl MythosBridge {
                     }
                     Ok(BridgeEvent::ThinkingDelta { text }) => {
                         yield StreamEvent::Reasoning(text);
+                    }
+                    Ok(BridgeEvent::Context { used, window }) => {
+                        // The sidecar already rejects zero/unknown windows and
+                        // malformed counters. Keep one defensive check at the
+                        // typed boundary so no fabricated percentage escapes.
+                        if used > 0 && window > 0 {
+                            yield StreamEvent::Context { used, window };
+                        }
                     }
                     Ok(BridgeEvent::ToolCall { call_id, name, arguments }) => {
                         if text_chat {
@@ -1151,6 +1169,7 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_bridge.py");
         let mut cfg = BridgeConfig::new("claude-mythos-5-2");
         cfg.workspace_id = Some("wrkspc_test".into());
+        cfg.context_window = 1_000_000;
         cfg.command = Some(vec!["python3".into(), path.display().to_string()]);
         cfg
     }
@@ -1232,6 +1251,13 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, StreamEvent::Usage(u) if u.total_tokens == 12))
         );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Context {
+                used: 12,
+                window: 1_000_000
+            }
+        )));
         assert!(
             events
                 .iter()

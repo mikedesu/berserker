@@ -233,6 +233,10 @@ pub enum StreamEvent {
         cap_usd: Option<f64>,
         warning_percent: Option<u32>,
     },
+    /// Latest provider-reported context occupancy. SDK-backed providers can
+    /// report this for an individual model response; native HTTP providers use
+    /// the agent's existing pre-request estimate instead.
+    Context { used: u64, window: u64 },
     /// The provider refused the request. `category` is the API's
     /// `stop_details.category` when available, else `"unspecified"`. Surfaced,
     /// never rerouted; the agent runs no tools for this turn.

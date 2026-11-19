@@ -32,7 +32,7 @@ The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 ## Requests (berserker -> sidecar)
 
 ```json
-{"type":"init","model":"...","system_prompt":"...","tools":[],"workspace_id":"...","max_budget_usd":50.0,"effort":"high","credential_source":"stored"}
+{"type":"init","model":"...","system_prompt":"...","tools":[],"workspace_id":"...","max_budget_usd":50.0,"effort":"high","context_window":1000000,"credential_source":"stored"}
 {"type":"user","text":"..."}
 {"type":"tool_result","call_id":"mythos-...","content":"...","is_error":false}
 {"type":"interrupt"}
@@ -46,6 +46,8 @@ entry becomes an SDK custom tool; its model-facing name is
 `max_budget_usd` may be a positive number, `0`, or `null`; `null`/`0` means no
 SDK budget. The Rust side sends only the run's **remaining** allowance after a
 sidecar restart, so the per-run cap survives a history-rewrite restart.
+`context_window` is the selected profile/CLI value in tokens; `0` means unknown.
+It is used only to turn the SDK's per-response usage into a display percentage.
 
 Saved Mythos chats send `text_chat: true`. The TUI advertises
 `list_project_files` and `read_project_file` and asks for access to the launch
@@ -69,6 +71,7 @@ handler's future, which resumes the SDK turn.
 {"type":"ready","resumed":false}
 {"type":"text_delta","text":"..."}
 {"type":"thinking_delta","text":"..."}
+{"type":"context","used":350000,"window":1000000}
 {"type":"tool_call","call_id":"mythos-...","name":"shell","arguments":{}}
 {"type":"tools_pending","count":1}
 {"type":"refusal","category":"cyber"}
@@ -82,6 +85,12 @@ and answers with `tool_result` frames; the same SDK turn then continues and ends
 in another `tools_pending` or a `turn_done`. The sidecar mints the call id
 because the SDK's custom-tool handler receives only the arguments, never the
 Anthropic `tool_use` id.
+
+`context` is emitted from each top-level `AssistantMessage.usage`. `used` sums
+the current input, cache-read, cache-creation, and output counters for that one
+model response; it deliberately does not use the turn-level result usage, which
+can aggregate repeated tool-continuation requests. The update drives the TUI
+gauge only. Mythos compaction remains owned by the Claude Agent SDK.
 
 `stop_reason` is normalized to the OpenAI vocabulary berserker already parses:
 `stop`, `length`, `tool_calls`, `content_filter`, `interrupted`, or the raw SDK

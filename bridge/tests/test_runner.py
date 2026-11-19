@@ -79,6 +79,18 @@ class BudgetTests(unittest.TestCase):
                 runner._sdk_budget(bad)
 
 
+class ContextWindowTests(unittest.TestCase):
+    def test_positive_window_and_unknown_values(self):
+        self.assertEqual(runner._context_window(1_000_000), 1_000_000)
+        self.assertEqual(runner._context_window(0), 0)
+        self.assertEqual(runner._context_window(None), 0)
+
+    def test_rejects_malformed_window(self):
+        for bad in (-1, 1.5, "1000000", True, []):
+            with self.assertRaises(runner.BridgeError):
+                runner._context_window(bad)
+
+
 class HeaderTests(unittest.TestCase):
     def test_workspace_header_is_the_only_custom_header(self):
         with mock.patch.dict(

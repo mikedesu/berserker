@@ -57,6 +57,9 @@ class Bridge:
         self._started = 0
         # Canonical names installed in the current SDK session.
         self._tool_names: set[str] = set()
+        # Configured by Rust from the selected profile/CLI override. The SDK
+        # owns compaction; this is only the denominator for its live usage gauge.
+        self.context_window = 0
         # Exact request selectors scrubbed from SDK exception text.
         self._sensitive_values: list[str] = []
 
@@ -77,6 +80,7 @@ class Bridge:
             raise BridgeError(f"unknown effort level: {effort!r}")
         budget = request.get("max_budget_usd")
         sdk_budget = _sdk_budget(budget)
+        context_window = _context_window(request.get("context_window"))
 
         specs = _tool_specs(request.get("tools") or [])
         # text_chat is the existing saved-chat protocol mode.
@@ -182,6 +186,7 @@ class Bridge:
         await client.connect()
         self._client = client
         self.text_chat = text_chat
+        self.context_window = context_window
         return resume is not None
 
     def _tool_handler(self, name: str):
@@ -329,6 +334,16 @@ class Bridge:
                     elif isinstance(block, ThinkingBlock) and not saw_thinking:
                         if block.thinking:
                             await self._emit(protocol.thinking_delta(block.thinking))
+                # This is the latest individual API response, unlike the result
+                # usage which may add several tool-continuation calls together.
+                # Ignore nested/subagent messages (SDK built-ins are disabled,
+                # but the top-level check keeps the protocol truthful).
+                if message.parent_tool_use_id is None:
+                    context = protocol.context_from_sdk(
+                        message.usage, self.context_window
+                    )
+                    if context is not None:
+                        await self._emit(context)
                 if tool_blocks:
                     expected_calls += tool_blocks
                     await self._wait_for_handlers(expected_calls)
@@ -513,6 +528,16 @@ def _sdk_budget(value: Any) -> float | None:
     ):
         return float(value)
     raise BridgeError("max_budget_usd must be a positive number, 0, or null")
+
+
+def _context_window(value: Any) -> int:
+    """`init.context_window`: positive tokens, `0`/null = unknown."""
+
+    if value is None or value == 0:
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    raise BridgeError("context_window must be a positive integer, 0, or null")
 
 
 def _tool_specs(tools: Any) -> list[tuple[str, str, dict[str, Any]]]:

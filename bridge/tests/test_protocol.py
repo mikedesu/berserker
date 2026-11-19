@@ -38,6 +38,7 @@ class EncodeTests(unittest.TestCase):
         events = [
             protocol.text_delta("x"),
             protocol.thinking_delta("y"),
+            protocol.context(350_000, 1_000_000),
             protocol.tool_call("c1", "shell", {"cmd": "id"}),
             protocol.tools_pending(1),
             protocol.refusal("cyber"),
@@ -96,9 +97,32 @@ class UsageTests(unittest.TestCase):
 
     def test_missing_and_bogus_values_are_zero(self):
         self.assertEqual(protocol.usage_from_sdk(None)["total_tokens"], 0)
-        usage = protocol.usage_from_sdk({"input_tokens": True, "output_tokens": "9"})
+        usage = protocol.usage_from_sdk(
+            {"input_tokens": True, "output_tokens": "9", "cache_read_input_tokens": -1}
+        )
         self.assertEqual(usage["prompt_tokens"], 0)
         self.assertEqual(usage["completion_tokens"], 0)
+
+    def test_context_uses_latest_response_including_cache_and_output(self):
+        event = protocol.context_from_sdk(
+            {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 340_000,
+                "cache_creation_input_tokens": 5_000,
+                "output_tokens": 20,
+            },
+            1_000_000,
+        )
+        self.assertEqual(
+            event, {"type": "context", "used": 345_030, "window": 1_000_000}
+        )
+
+    def test_context_ignores_unknown_or_malformed_readings(self):
+        usage = {"input_tokens": 10}
+        for window in (None, 0, -1, 1.5, True, "1000000"):
+            self.assertIsNone(protocol.context_from_sdk(usage, window))
+        for raw in (None, [], "usage", {"input_tokens": -1}):
+            self.assertIsNone(protocol.context_from_sdk(raw, 1_000_000))
 
 
 if __name__ == "__main__":

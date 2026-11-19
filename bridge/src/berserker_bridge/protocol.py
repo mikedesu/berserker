@@ -15,6 +15,7 @@ EVENT_TYPES = frozenset(
     {
         "text_delta",
         "thinking_delta",
+        "context",
         "tool_call",
         "tools_pending",
         "refusal",
@@ -69,6 +70,12 @@ def text_delta(text: str) -> dict[str, Any]:
 
 def thinking_delta(text: str) -> dict[str, Any]:
     return {"type": "thinking_delta", "text": text}
+
+
+def context(used: int, window: int) -> dict[str, Any]:
+    """Latest top-level model context occupancy for display/accounting."""
+
+    return {"type": "context", "used": used, "window": window}
 
 
 def tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
@@ -151,5 +158,29 @@ def usage_from_sdk(raw: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
+def context_from_sdk(raw: Any, window: Any) -> dict[str, Any] | None:
+    """Build a context event from one top-level SDK assistant response.
+
+    Unlike ``ResultMessage.usage`` (which can aggregate several API calls in an
+    SDK turn), ``AssistantMessage.usage`` describes the response whose prompt is
+    currently occupying the model window. Unknown or malformed values produce no
+    gauge rather than a fabricated percentage.
+    """
+
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(window, int)
+        or isinstance(window, bool)
+        or window <= 0
+    ):
+        return None
+    used = usage_from_sdk(raw)["total_tokens"]
+    return context(used, window) if used > 0 else None
+
+
 def _int(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else 0
+    )

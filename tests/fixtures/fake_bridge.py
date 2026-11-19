@@ -23,6 +23,7 @@ MODE = "idle"
 RESULTS: dict[str, str] = {}
 TEXT_SESSION = "42f89cee-0c10-478e-8968-e3f3900642e3"
 PROJECT_TOOLS = {"list_project_files", "read_project_file"}
+CONTEXT_WINDOW = 0
 
 
 def emit(kind: str, **fields: object) -> None:
@@ -36,6 +37,8 @@ def turn_done(
     error: str | None = None,
     error_kind: str | None = None,
 ) -> None:
+    if CONTEXT_WINDOW > 0:
+        emit("context", used=12, window=CONTEXT_WINDOW)
     emit(
         "turn_done",
         usage={
@@ -64,7 +67,7 @@ def finish_tool_turn(ids: list[str]) -> None:
 
 
 def main() -> int:
-    global MODE, RESULTS
+    global MODE, RESULTS, CONTEXT_WINDOW
     turns = 0
     resumed = False
     wrap_up = False
@@ -82,6 +85,7 @@ def main() -> int:
             for spec in request.get("tools") or []:
                 TOOLS.add(spec["function"]["name"])
             max_budget = request.get("max_budget_usd")
+            CONTEXT_WINDOW = request.get("context_window") or 0
             if request.get("text_chat"):
                 if TOOLS and TOOLS != PROJECT_TOOLS:
                     emit("error", message="unexpected tools in saved Mythos chat", fatal=True)

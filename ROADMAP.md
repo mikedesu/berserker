@@ -2360,6 +2360,33 @@ first; only the calls used in `repl.py` are verified.
         Run fmt, clippy `-D warnings`, the full Rust suite, and bridge tests without a live model call.
         *(Built 2026-11-19: 480 library + 26 binary tests, 26 Python bridge tests,
         fmt and clippy `-D warnings` clean; no live call.)*
+
+  **7e-vi-d2 — context percentage beside TUI cost (plan, 2026-11-19).**
+  Acceptance found two gaps behind the missing percentage: the ordinary `Agent` loop already
+  publishes an estimated context gauge, but saved Mythos chat drives `MythosChat` directly and the
+  bridge currently drops the SDK's per-response context occupancy; separately, the footer renders
+  its long control hint before both metrics, so a narrower terminal can clip context/cost off the
+  right edge.
+  - [x] Extend the private bridge protocol with a context update sourced from each top-level SDK
+        `AssistantMessage.usage`: current input + cache-read + cache-creation + output tokens against
+        the configured model context window. Validate the values at the bridge boundary and ignore
+        unusable/unknown readings rather than inventing a percentage.
+  - [x] Translate that update through the provider stream and existing `EventSink::on_context`
+        surface for tool-bearing Mythos turns, text-only hunt assessments, and saved Mythos chats.
+        Let the latest SDK reading replace the pre-request Rust estimate. This is display/accounting
+        only: the Claude Agent SDK continues to own Mythos compaction, and the signal must not trigger
+        berserker's native compactor.
+  - [x] Render the high-value metrics first as a compact adjacent pair (for example
+        `ctx 35% · $0.123456`) before the long keyboard hint, preserving token-only fallback when the
+        window is unknown and the existing exact-Mythos-vs-estimated-HTTP cost distinction. This
+        keeps both values visible under ordinary terminal-width clipping.
+  - [x] Pin bridge usage math (including cache tokens and malformed/unknown values), Rust event/sink
+        delivery for agent, assessment, and saved-chat paths, reducer precedence, and a constrained
+        frame proving the percentage sits beside cost and survives clipping. Run fmt, clippy
+        `-D warnings`, the full Rust suite, bridge tests, and `git diff --check`; make no live model
+        call.
+        *(Built 2026-11-19: 481 library + 26 binary tests, 30 Python bridge tests,
+        fmt and clippy `-D warnings` clean; no live call.)*
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

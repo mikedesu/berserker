@@ -194,6 +194,9 @@ impl MythosChat {
                             sink.on_cost_warning(spent_usd, cap, percent);
                         }
                     }
+                    StreamEvent::Context { used, window } => {
+                        sink.on_context(used, None, window);
+                    }
                     StreamEvent::Refusal { category } => {
                         sink.on_refusal(&category);
                         refusal = Some(category);
@@ -401,16 +404,23 @@ mod tests {
     impl EventSink for Quiet {}
 
     #[derive(Default)]
-    struct Costs(Vec<(f64, Option<f64>)>);
+    struct Costs {
+        costs: Vec<(f64, Option<f64>)>,
+        contexts: Vec<(u64, Option<u64>, u64)>,
+    }
     impl EventSink for Costs {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
-            self.0.push((spent_usd, cap_usd));
+            self.costs.push((spent_usd, cap_usd));
+        }
+        fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+            self.contexts.push((used, threshold, window));
         }
     }
 
     fn fixture(store: &Store) -> BridgeConfig {
         let mut config = BridgeConfig::new(MODEL);
         config.workspace_id = Some("fixture-workspace".into());
+        config.context_window = 1_000;
         config.ledger = Some(SpendLedger::new(store.clone()));
         config.command = Some(vec![
             "python3".into(),
@@ -429,7 +439,8 @@ mod tests {
             chat.turn("first", &mut costs).await.unwrap().final_text,
             "hello"
         );
-        assert_eq!(costs.0, [(0.0001, Some(50.0))]);
+        assert_eq!(costs.costs, [(0.0001, Some(50.0))]);
+        assert_eq!(costs.contexts, [(12, None, 1_000)]);
         chat.close().await;
 
         let mut resumed =
@@ -439,7 +450,8 @@ mod tests {
         let outcome = resumed.turn("second", &mut costs).await.unwrap();
         assert_eq!(outcome.final_text, "resumed:second");
         assert_eq!(outcome.cost_usd, Some(0.0001));
-        assert_eq!(costs.0, [(0.0001, Some(50.0))]);
+        assert_eq!(costs.costs, [(0.0001, Some(50.0))]);
+        assert_eq!(costs.contexts, [(12, None, 1_000)]);
         assert_eq!(store.message_count(&id).unwrap(), 4);
         let charges = store.spend_rows(Some(&id), None).unwrap();
         assert_eq!(

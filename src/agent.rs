@@ -100,7 +100,9 @@ impl TurnBuilder {
             StreamEvent::Content(text) => self.content.push_str(text),
             // Cost/refusal signals are consumed by the agent loop, not folded
             // into the assistant turn.
-            StreamEvent::Cost { .. } | StreamEvent::Refusal { .. } => {}
+            StreamEvent::Cost { .. }
+            | StreamEvent::Context { .. }
+            | StreamEvent::Refusal { .. } => {}
             StreamEvent::ToolCallDelta {
                 index,
                 id,
@@ -700,6 +702,12 @@ impl<P: Provider> Agent<P> {
                             sink.on_cost_warning(*spent_usd, cap_usd.unwrap_or(0.0), *percent);
                         }
                     }
+                    StreamEvent::Context { used, window } => {
+                        // Mythos reports the latest individual SDK request.
+                        // It supersedes the pre-request estimate for display,
+                        // but never drives Rust compaction (the SDK owns that).
+                        sink.on_context(*used, None, *window);
+                    }
                     StreamEvent::Refusal { category } => {
                         refusal = Some(category.clone());
                         sink.on_refusal(category);
@@ -878,6 +886,11 @@ impl<P: Provider> Agent<P> {
                         if let Some(percent) = warning_percent {
                             sink.on_cost_warning(spent_usd, cap_usd.unwrap_or(0.0), percent);
                         }
+                    }
+                }
+                StreamEvent::Context { used, window } => {
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.on_context(used, None, window);
                     }
                 }
                 StreamEvent::Refusal { category } => refusal = Some(category),
@@ -1067,6 +1080,7 @@ mod tests {
     struct CostSink {
         costs: Vec<(f64, Option<f64>)>,
         warnings: Vec<u32>,
+        contexts: Vec<(u64, Option<u64>, u64)>,
     }
     impl EventSink for CostSink {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
@@ -1074,6 +1088,9 @@ mod tests {
         }
         fn on_cost_warning(&mut self, _: f64, _: f64, percent: u32) {
             self.warnings.push(percent);
+        }
+        fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+            self.contexts.push((used, threshold, window));
         }
     }
 
@@ -1205,6 +1222,10 @@ mod tests {
     async fn provider_spend_reaches_the_sink_below_warning_thresholds() {
         let provider = FakeProvider::new(vec![vec![
             StreamEvent::Content("done".into()),
+            StreamEvent::Context {
+                used: 350_000,
+                window: 1_000_000,
+            },
             StreamEvent::Cost {
                 spent_usd: 0.25,
                 cap_usd: Some(10.0),
@@ -1224,6 +1245,7 @@ mod tests {
         assert_eq!(outcome.cost_usd, Some(0.25));
         assert_eq!(sink.costs, [(0.25, Some(10.0))]);
         assert!(sink.warnings.is_empty());
+        assert_eq!(sink.contexts, [(350_000, None, 1_000_000)]);
     }
 
     #[tokio::test]
@@ -1330,6 +1352,10 @@ mod tests {
                 total_tokens: 12,
                 ..Default::default()
             }),
+            StreamEvent::Context {
+                used: 420_000,
+                window: 1_000_000,
+            },
             StreamEvent::Cost {
                 spent_usd: 1.25,
                 cap_usd: Some(10.0),
@@ -1355,6 +1381,7 @@ mod tests {
         assert_eq!(outcome.refusal, None);
         assert_eq!(sink.costs, [(1.25, Some(10.0))]);
         assert!(sink.warnings.is_empty());
+        assert_eq!(sink.contexts, [(420_000, None, 1_000_000)]);
     }
 
     #[tokio::test]

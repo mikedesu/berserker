@@ -545,6 +545,7 @@ fn mythos_bridge_config(cfg: &Config) -> Result<BridgeConfig> {
     bridge.workspace_id = workspace_id;
     bridge.max_budget_usd = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
     bridge.effort = cfg.effort.clone();
+    bridge.context_window = cfg.context_window;
     bridge.ledger = ledger;
     Ok(bridge)
 }
@@ -566,6 +567,7 @@ fn mythos_bridge_config_for_store(cfg: &Config, store: &Store) -> Result<BridgeC
     bridge.workspace_id = workspace_id;
     bridge.max_budget_usd = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
     bridge.effort = cfg.effort.clone();
+    bridge.context_window = cfg.context_window;
     bridge.ledger = ledger;
     Ok(bridge)
 }
@@ -732,6 +734,7 @@ async fn stream_turn(
                         );
                     }
                 }
+                Some(Ok(StreamEvent::Context { .. })) => {}
                 Some(Ok(StreamEvent::Refusal { category })) => {
                     eprintln!("[refusal] model refused (category: {category})");
                 }

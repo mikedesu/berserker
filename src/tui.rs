@@ -1221,7 +1221,10 @@ fn footer_line(app: &App) -> Line<'static> {
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let mut spans = vec![Span::styled(hint, hint_style)];
+    // Put the high-value live metrics first. Ratatui clips a long footer at the
+    // right edge, so keyboard hints must yield to context and cost rather than
+    // hiding them on an ordinary-width terminal.
+    let mut spans = Vec::new();
     if let Some((used, _, window)) = app.context {
         let ctx = if window > 0 {
             let pct = used
@@ -1229,13 +1232,9 @@ fn footer_line(app: &App) -> Line<'static> {
                 .checked_div(window)
                 .unwrap_or(0)
                 .min(100);
-            format!(
-                "· ctx {}/{} ({pct}%) ",
-                fmt_tokens(used),
-                fmt_tokens(window)
-            )
+            format!(" ctx {pct}% ")
         } else {
-            format!("· ctx {} tok ", fmt_tokens(used))
+            format!(" ctx {} tok ", fmt_tokens(used))
         };
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
     }
@@ -1261,6 +1260,12 @@ fn footer_line(app: &App) -> Line<'static> {
             Style::default().fg(Color::Yellow),
         ));
     }
+    let hint = if spans.is_empty() {
+        hint
+    } else {
+        format!("·{}", hint)
+    };
+    spans.push(Span::styled(hint, hint_style));
     // Optional berserk-flavored status line (off unless `[theme].status_line` is set).
     if let Some(flavor) = &crate::style::active().status_line {
         spans.push(Span::styled(
@@ -3621,6 +3626,42 @@ mod tests {
         });
         assert_eq!(app.activity.len(), 1);
         assert!(app.activity[0].1.contains("50% of cap"));
+    }
+
+    #[test]
+    fn sdk_context_replaces_estimate_and_stays_beside_cost_when_clipped() {
+        let mut app = App::new();
+        app.mode = Mode::Idle;
+        app.provider_cost_usd = Some(1.25);
+
+        // The agent may publish a pre-request estimate first; the later SDK
+        // response is authoritative for the current model request.
+        app.apply(UiEvent::Context {
+            used: 200_000,
+            threshold: None,
+            window: 1_000_000,
+        });
+        app.apply(UiEvent::Context {
+            used: 350_000,
+            threshold: None,
+            window: 1_000_000,
+        });
+        assert_eq!(app.context, Some((350_000, None, 1_000_000)));
+
+        let footer = footer_str(&app);
+        let context_at = footer.find("ctx 35%").expect("context percentage");
+        let cost_at = footer.find("$1.250000").expect("provider cost");
+        let hint_at = footer.find("Enter send").expect("keyboard hint");
+        assert!(
+            context_at < cost_at && cost_at < hint_at,
+            "wrong order: {footer}"
+        );
+
+        // Forty columns is the supported minimum. Metrics render first, so the
+        // long control hint may clip but the adjacent percentage + cost survive.
+        let screen = frame_string(&app, MIN_WIDTH, MIN_HEIGHT);
+        assert!(screen.contains("ctx 35%"), "context clipped: {screen}");
+        assert!(screen.contains("$1.250000"), "cost clipped: {screen}");
     }
 
     // -- Slice 4d: whole-TUI redaction + the badge --------------------------
