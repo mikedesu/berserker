@@ -2445,6 +2445,39 @@ first; only the calls used in `repl.py` are verified.
         fmt and clippy `-D warnings` clean; full-tool write/edit, read-only, multi-turn,
         persistence, migration, legacy-promotion, and CLI help/retired-flag smokes passed;
         no live call.)*
+
+  **7e-vi-d5 — compact large-paste capsules in the TUI — ✅ DONE (2026-11-19).**
+  Bracketed paste currently preserves a block correctly but inserts every character into the
+  four-line message editor, so a large prompt overwhelms the pane. Match the compact-input
+  behavior operators expect from Claude Code/Codex: keep the payload verbatim off-screen while
+  showing a short, editable position marker where it was pasted.
+  - [x] Add a TUI-owned paste-capsule store and route both bracketed-paste handlers through one
+        `App` method. Pasted blocks of at least 1,024 Unicode characters become unique visible
+        markers such as `[pasted-1-1024-chars]`; smaller pastes retain today's inline behavior.
+        Support text before/after a marker and multiple capsules in one draft without writing the
+        payload to disk or exposing it in the frame.
+  - [x] At submit, expand markers against the original visible draft in one pass so capsule text
+        cannot accidentally expand marker-looking text inside another payload. Send, persist,
+        redact-register, log, and store in history the exact full-fidelity message, while the TUI
+        conversation echo remains compact. Clearing/deleting a marker drops its payload; submit or
+        clear releases every capsule.
+  - [x] Preserve the abstraction across editor lifecycle edges: slash/literal submission, multiple
+        pastes, history Up/Down and draft restoration, palette completion, `/clear`, and the retained
+        legacy Mythos-chat TUI. Recalled long history entries should be re-capsulated instead of
+        flooding the pane. In `--redacted` mode, generated capsule labels are safe UI metadata while
+        all operator-authored text remains wholesale masked.
+  - [x] Add deterministic TUI tests for the 1,023/1,024 boundary, Unicode character counts,
+        mixed text plus one/multiple capsules, exact newline-preserving transmission, compact echo,
+        deletion/clear cleanup, history recall, slash/literal handling, and redacted rendering.
+        Update the operator docs, then run fmt, clippy `-D warnings`, the full Rust suite, bridge
+        tests, and `git diff --check`; make no live model call.
+        *(Built 2026-11-19: `App` now owns unique in-memory paste capsules and a dual
+        compact/full submission value shared by both TUI loops. Exact payloads survive model,
+        recorder, history, logging/redaction, slash/literal, and recall paths while frames and
+        conversation echoes retain only generated labels; damaged/cleared/submitted markers
+        release their payloads. 494 library + 31 binary tests and 30 Python bridge tests passed;
+        fmt and clippy `-D warnings` clean; no live model call.)*
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

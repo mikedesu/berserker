@@ -72,6 +72,9 @@ const MIN_HEIGHT: u16 = 15;
 const ACTIVITY_HEIGHT: u16 = 6;
 const INPUT_HEIGHT: u16 = 4;
 const ESC_CANCEL_WINDOW: Duration = Duration::from_secs(2);
+/// Bracketed pastes at or above this many Unicode scalar values stay out of the
+/// visible editor and are represented by a short capsule label instead.
+const PASTE_CAPSULE_MIN_CHARS: usize = 1_024;
 
 // ---------------------------------------------------------------------------
 // Events + sink
@@ -233,6 +236,53 @@ enum ConvKind {
 struct ConvBlock {
     kind: ConvKind,
     text: String,
+    /// Generated paste-capsule labels that are safe to show in redacted mode. Only
+    /// user blocks populated from [`InputSubmission`] carry these; authored text that
+    /// merely resembles a capsule remains masked.
+    safe_labels: Vec<String>,
+}
+
+/// One large bracketed paste held off-screen while its marker remains in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PasteCapsule {
+    marker: String,
+    payload: String,
+}
+
+/// A submitted editor draft in its two deliberate forms: compact text for the local
+/// conversation echo and exact full-fidelity text for every durable/model-facing sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InputSubmission {
+    display: String,
+    full: String,
+    safe_labels: Vec<String>,
+}
+
+impl InputSubmission {
+    fn plain(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            display: text.clone(),
+            full: text,
+            safe_labels: Vec::new(),
+        }
+    }
+
+    /// Preserve only generated labels that survived a display-text transformation
+    /// (for example `/xss-hunt <capsule>` becoming a skill-steering prompt).
+    fn transformed(&self, display: String, full: String) -> Self {
+        let safe_labels = self
+            .safe_labels
+            .iter()
+            .filter(|label| display.contains(label.as_str()))
+            .cloned()
+            .collect();
+        Self {
+            display,
+            full,
+            safe_labels,
+        }
+    }
 }
 
 /// Idle = awaiting typed input; Running = an agent turn is in flight.
@@ -384,8 +434,14 @@ pub struct App {
     /// draft (not browsing). Reset on submit / clear.
     history_pos: Option<usize>,
     /// The live draft stashed when cycling begins, restored when Down returns past the
-    /// newest entry.
+    /// newest entry. This is the expanded full-fidelity form; restoration re-capsules
+    /// it so a large draft never floods the editor.
     history_draft: String,
+    /// Large bracketed-paste payloads currently referenced by generated markers in
+    /// `input`. Payloads live only in memory until submission and never enter a frame.
+    paste_capsules: Vec<PasteCapsule>,
+    /// Monotonic per-App id used to make capsule markers unambiguous within a draft.
+    next_paste_capsule_id: u64,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -429,6 +485,8 @@ impl Default for App {
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
+            paste_capsules: Vec::new(),
+            next_paste_capsule_id: 1,
         }
     }
 }
@@ -583,14 +641,22 @@ impl App {
         self.conversation.push(ConvBlock {
             kind,
             text: text.to_string(),
+            safe_labels: Vec::new(),
         });
     }
 
     /// Record the operator's typed turn in the transcript view.
     fn push_user(&mut self, text: &str) {
+        self.push_user_display(text, Vec::new());
+    }
+
+    /// Record a compact operator turn, retaining only the generated labels that may
+    /// remain visible when the rest of the user-authored echo is wholesale-masked.
+    fn push_user_display(&mut self, text: &str, safe_labels: Vec<String>) {
         self.conversation.push(ConvBlock {
             kind: ConvKind::User,
             text: text.to_string(),
+            safe_labels,
         });
         self.conv_scroll = 0; // jump to the bottom on a new turn
     }
@@ -606,6 +672,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Banner,
             text: art.to_string(),
+            safe_labels: Vec::new(),
         });
     }
 
@@ -618,6 +685,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Note,
             text: text.to_string(),
+            safe_labels: Vec::new(),
         });
     }
 
@@ -665,15 +733,66 @@ impl App {
         self.input.lines().iter().all(|l| l.is_empty())
     }
 
-    /// Take the typed text and reset the editor.
-    fn take_input(&mut self) -> String {
-        let text = self.input.lines().join("\n");
+    /// The compact text currently visible in the editor.
+    fn visible_input(&self) -> String {
+        self.input.lines().join("\n")
+    }
+
+    /// Expand capsule markers found in `visible` exactly once. Scanning only the
+    /// original visible string is intentional: marker-looking bytes inside a pasted
+    /// payload are data and must never recursively expand another capsule.
+    fn expand_paste_capsules(&self, visible: &str) -> String {
+        let mut expanded = String::with_capacity(visible.len());
+        let mut cursor = 0;
+        while cursor < visible.len() {
+            let next = self
+                .paste_capsules
+                .iter()
+                .filter_map(|capsule| {
+                    visible[cursor..]
+                        .find(&capsule.marker)
+                        .map(|offset| (cursor + offset, capsule))
+                })
+                .min_by_key(|(at, _)| *at);
+            let Some((at, capsule)) = next else {
+                expanded.push_str(&visible[cursor..]);
+                break;
+            };
+            expanded.push_str(&visible[cursor..at]);
+            expanded.push_str(&capsule.payload);
+            cursor = at + capsule.marker.len();
+        }
+        expanded
+    }
+
+    /// Snapshot the editor without consuming it.
+    fn input_submission(&self) -> InputSubmission {
+        let display = self.visible_input();
+        let full = self.expand_paste_capsules(&display);
+        let safe_labels = self
+            .paste_capsules
+            .iter()
+            .filter(|capsule| display.contains(&capsule.marker))
+            .map(|capsule| capsule.marker.clone())
+            .collect();
+        InputSubmission {
+            display,
+            full,
+            safe_labels,
+        }
+    }
+
+    /// Take both forms of the typed draft and release every in-memory paste payload.
+    fn take_input(&mut self) -> InputSubmission {
+        let submission = self.input_submission();
         self.input = fresh_input();
-        text
+        self.paste_capsules.clear();
+        submission
     }
 
     fn clear_input(&mut self) {
         self.input = fresh_input();
+        self.paste_capsules.clear();
         self.history_pos = None; // stop browsing history on a clear
         self.history_draft.clear();
     }
@@ -695,13 +814,70 @@ impl App {
     /// Feed a raw key to the text editor.
     fn edit(&mut self, key: KeyEvent) {
         self.input.input(Event::Key(key));
+        self.prune_paste_capsules();
     }
 
-    /// Replace the input box with `text`, cursor at the end (used by history recall).
+    /// Insert one bracketed paste. Small blocks retain the ordinary inline behavior;
+    /// large blocks become an editable marker backed by an off-screen payload.
+    fn paste(&mut self, data: &str) {
+        let char_count = data.chars().count();
+        if char_count < PASTE_CAPSULE_MIN_CHARS {
+            self.input.insert_str(data);
+            return;
+        }
+        let id = self.next_paste_capsule_id;
+        self.next_paste_capsule_id = self.next_paste_capsule_id.saturating_add(1);
+        let marker = format!("[pasted-{id}-{char_count}-chars]");
+        self.input.insert_str(&marker);
+        self.paste_capsules.push(PasteCapsule {
+            marker,
+            payload: data.to_string(),
+        });
+    }
+
+    /// Drop a payload as soon as its complete marker is no longer present. A partial
+    /// marker left after Backspace becomes ordinary authored text and cannot expand.
+    fn prune_paste_capsules(&mut self) {
+        let visible = self.visible_input();
+        self.paste_capsules
+            .retain(|capsule| visible.contains(&capsule.marker));
+    }
+
+    /// Replace the input box with full-fidelity text, cursor at the end (history
+    /// recall/draft restore). Long entries are immediately re-capsulated; a leading
+    /// slash-command token stays visible so recalled commands retain palette behavior.
     fn set_input(&mut self, text: &str) {
-        let mut ta = fresh_input();
-        ta.insert_str(text);
-        self.input = ta;
+        self.input = fresh_input();
+        self.paste_capsules.clear();
+        if text.chars().count() < PASTE_CAPSULE_MIN_CHARS {
+            self.input.insert_str(text);
+            return;
+        }
+
+        if text.starts_with('/')
+            && let Some(split) = text.find(char::is_whitespace)
+        {
+            let (prefix, payload) =
+                text.split_at(split + text[split..].chars().next().unwrap().len_utf8());
+            self.input.insert_str(prefix);
+            self.insert_capsule(payload);
+            return;
+        }
+        self.insert_capsule(text);
+    }
+
+    /// Insert a capsule regardless of size (history recall may preserve a short slash
+    /// prefix, leaving a payload just below the live-paste threshold).
+    fn insert_capsule(&mut self, payload: &str) {
+        let char_count = payload.chars().count();
+        let id = self.next_paste_capsule_id;
+        self.next_paste_capsule_id = self.next_paste_capsule_id.saturating_add(1);
+        let marker = format!("[pasted-{id}-{char_count}-chars]");
+        self.input.insert_str(&marker);
+        self.paste_capsules.push(PasteCapsule {
+            marker,
+            payload: payload.to_string(),
+        });
     }
 
     /// Record a submitted operator turn for Up/Down recall, and end any cycling. Skips
@@ -738,7 +914,7 @@ impl App {
         }
         let pos = match self.history_pos {
             None => {
-                self.history_draft = self.input.lines().join("\n");
+                self.history_draft = self.input_submission().full;
                 self.history.len() - 1
             }
             Some(0) => 0, // already at the oldest
@@ -786,6 +962,7 @@ impl App {
     fn newline_continuation(&mut self) {
         self.input.delete_char(); // removes the `\` immediately before the cursor
         self.input.insert_newline();
+        self.prune_paste_capsules();
     }
 
     fn scroll(&mut self, delta: i32) {
@@ -861,13 +1038,14 @@ impl App {
                 .name
                 .clone()
         };
-        self.input = fresh_input();
+        self.clear_input();
         self.input.insert_str(format!("/{name} "));
     }
 
     /// Run the selected command (Enter). Returns what the run loop should do.
     fn palette_run(&mut self) -> PaletteRun {
-        let line = self.input.lines().first().cloned().unwrap_or_default();
+        let draft = self.input_submission();
+        let line = draft.display.lines().next().unwrap_or_default();
         // Resolve the selected command + its args (text after the first token).
         let resolved = {
             let matches = self.palette_matches();
@@ -876,20 +1054,29 @@ impl App {
             } else {
                 let cmd = matches[self.palette_sel.min(matches.len() - 1)].clone();
                 let after = line.strip_prefix('/').unwrap_or("");
-                let args = after
+                let display_args = after
                     .split_once(char::is_whitespace)
                     .map(|x| x.1)
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                Some((cmd, args))
+                let full_after = draft.full.strip_prefix('/').unwrap_or("");
+                let full_args = full_after
+                    .split_once(char::is_whitespace)
+                    .map(|x| x.1)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                Some((cmd, display_args, full_args))
             }
         };
-        let Some((cmd, args)) = resolved else {
+        let Some((cmd, display_args, full_args)) = resolved else {
             // No match ⇒ the typed `/`-line is not a command; send it verbatim.
             return PaletteRun::Submit(self.take_input());
         };
-        match slash::run_command(&cmd, &args, &self.commands) {
+        let display_outcome = slash::run_command(&cmd, &display_args, &self.commands);
+        let full_outcome = slash::run_command(&cmd, &full_args, &self.commands);
+        match full_outcome {
             SlashOutcome::Quit => PaletteRun::Quit,
             SlashOutcome::ClearContext => {
                 // Input is cleared as part of the context reset (handled in the run loop,
@@ -903,17 +1090,35 @@ impl App {
                 }
                 PaletteRun::Handled
             }
-            SlashOutcome::Steer(text) => {
+            SlashOutcome::Steer(full) => {
                 let _ = self.take_input(); // drop the command line; send the steer prompt
-                PaletteRun::Submit(text)
+                let display = match display_outcome {
+                    SlashOutcome::Steer(display) => display,
+                    _ => full.clone(),
+                };
+                PaletteRun::Submit(draft.transformed(display, full))
             }
-            SlashOutcome::StartGoal(goal) => {
+            SlashOutcome::StartGoal(full) => {
                 let _ = self.take_input(); // drop the `/goal …` command line
-                PaletteRun::StartGoal(goal)
+                let display = match display_outcome {
+                    SlashOutcome::StartGoal(display) => display,
+                    _ => full.clone(),
+                };
+                PaletteRun::StartGoal(draft.transformed(display, full))
             }
-            SlashOutcome::StartLoop { task, max_wall } => {
+            SlashOutcome::StartLoop {
+                task: full,
+                max_wall,
+            } => {
                 let _ = self.take_input(); // drop the `/loop …` command line
-                PaletteRun::StartLoop { task, max_wall }
+                let display = match display_outcome {
+                    SlashOutcome::StartLoop { task, .. } => task,
+                    _ => full.clone(),
+                };
+                PaletteRun::StartLoop {
+                    task: draft.transformed(display, full),
+                    max_wall,
+                }
             }
             SlashOutcome::Compact => {
                 let _ = self.take_input(); // drop the `/compact` command line
@@ -932,14 +1137,14 @@ impl App {
 enum PaletteRun {
     Quit,
     /// Send this text to the model as a user turn.
-    Submit(String),
+    Submit(InputSubmission),
     /// Start a goal-driven hunt in this session (`/goal <text>`): the run loop flips into
     /// hunt mode and seeds the goal.
-    StartGoal(String),
+    StartGoal(InputSubmission),
     /// Start a plain loop in this session (`/loop <duration> <task>`): the run loop flips
     /// into loop mode (no stop engine), seeds the task, and runs until `max_wall` elapses.
     StartLoop {
-        task: String,
+        task: InputSubmission,
         max_wall: Duration,
     },
     /// Compact the conversation now (`/compact`): fold the settled prefix into a digest
@@ -1092,7 +1297,7 @@ fn conversation_text(app: &App) -> Text<'static> {
                     // (thinking/answer) still use the entity detector, so they stay
                     // readable; only the operator's own turns get the full mask.
                     let shown = if redacted {
-                        mask_fully(l)
+                        mask_except_labels(l, &block.safe_labels)
                     } else {
                         l.to_string()
                     };
@@ -1384,12 +1589,18 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
     } else if app.channel.is_on() && !app.input_empty() {
         // Redacted: mask the operator's free-text **wholesale** (every char), not via the
         // entity detector — a novel, unseeded target is likeliest to appear here, so fail
-        // closed. Editing is "blind"; equal-length glyphs preserve the layout.
+        // closed. Generated capsule labels are safe UI metadata and remain readable;
+        // partial/authored marker-like text is masked with everything else.
+        let safe_labels = app
+            .paste_capsules
+            .iter()
+            .map(|capsule| capsule.marker.clone())
+            .collect::<Vec<_>>();
         let masked = Text::from(
             app.input
                 .lines()
                 .iter()
-                .map(|l| Line::raw(mask_fully(l)))
+                .map(|l| Line::raw(mask_except_labels(l, &safe_labels)))
                 .collect::<Vec<_>>(),
         );
         frame.render_widget(Paragraph::new(masked).wrap(Wrap { trim: false }), in_body);
@@ -1532,6 +1743,31 @@ fn badge_style() -> Style {
 /// in full, not entity-detected; see the input-pane render).
 fn mask_fully(line: &str) -> String {
     crate::redact::REDACT_GLYPH.repeat(line.chars().count())
+}
+
+/// Mask authored text wholesale while preserving structurally generated capsule
+/// labels. Like paste expansion, this scans only the original line once.
+fn mask_except_labels(line: &str, safe_labels: &[String]) -> String {
+    let mut masked = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while cursor < line.len() {
+        let next = safe_labels
+            .iter()
+            .filter_map(|label| {
+                line[cursor..]
+                    .find(label)
+                    .map(|offset| (cursor + offset, label))
+            })
+            .min_by_key(|(at, _)| *at);
+        let Some((at, label)) = next else {
+            masked.push_str(&mask_fully(&line[cursor..]));
+            break;
+        };
+        masked.push_str(&mask_fully(&line[cursor..at]));
+        masked.push_str(label);
+        cursor = at + label.len();
+    }
+    masked
 }
 
 // ---------------------------------------------------------------------------
@@ -1714,12 +1950,17 @@ fn submit_turn(
     app: &mut App,
     recorder: &Option<Arc<dyn Recorder>>,
     messages: &mut Vec<Message>,
-    text: String,
+    submission: InputSubmission,
 ) {
-    app.push_user(&text);
-    app.channel.note_operator_input(&text);
-    app.log_user_turn(&text);
-    let m = Message::user(text);
+    let InputSubmission {
+        display,
+        full,
+        safe_labels,
+    } = submission;
+    app.push_user_display(&display, safe_labels);
+    app.channel.note_operator_input(&full);
+    app.log_user_turn(&full);
+    let m = Message::user(full);
     if let Some(r) = recorder {
         r.on_message(&m);
     }
@@ -2371,7 +2612,12 @@ pub async fn run<P: Provider>(
                         // Tag the provenance so the agent replies over Telegram (the
                         // operator is remote), not just in this local conversation.
                         let tagged = crate::autonomy::wrap_telegram_inbound(&text);
-                        submit_turn(&mut app, &recorder, messages, tagged);
+                        submit_turn(
+                            &mut app,
+                            &recorder,
+                            messages,
+                            InputSubmission::plain(tagged),
+                        );
                         pending_turn = true;
                     }
                     None => tg_inbound = None, // poller ended; stop racing it
@@ -2410,7 +2656,7 @@ pub async fn run<P: Provider>(
                             // Capture the typed command line before `palette_run` consumes
                             // it, so slash commands (/goal, /compact, /schedule) enter the
                             // Up/Down recall ring + persisted history like a plain turn.
-                            let typed = app.input.lines().join("\n");
+                            let typed = app.input_submission();
                             match app.palette_run() {
                                 PaletteRun::Quit => break 'outer,
                                 PaletteRun::Clear => {
@@ -2418,14 +2664,16 @@ pub async fn run<P: Provider>(
                                     messages.clear();
                                     app.clear_conversation();
                                 }
-                                PaletteRun::Submit(text) if !text.trim().is_empty() => {
-                                    record_input(&mut app, &history_path, &text);
-                                    submit_turn(&mut app, &recorder, messages, text);
+                                PaletteRun::Submit(submission)
+                                    if !submission.full.trim().is_empty() =>
+                                {
+                                    record_input(&mut app, &history_path, &typed.full);
+                                    submit_turn(&mut app, &recorder, messages, submission);
                                     pending_turn = true;
                                 }
                                 PaletteRun::StartGoal(goal) => {
                                     // Record the `/goal …` line for Up/Down recall + history.
-                                    record_input(&mut app, &history_path, &typed);
+                                    record_input(&mut app, &history_path, &typed.full);
                                     // Flip this interactive session into a goal-driven hunt,
                                     // reusing the 5b StopEngine loop below. Unbounded budget —
                                     // Ctrl-C/Esc stops it; the 10k hard cap backstops a runaway.
@@ -2446,17 +2694,16 @@ pub async fn run<P: Provider>(
                                     app.status = Some("hunt — iteration 1 running".to_string());
                                     // Seed the goal + doctrine as a normal user turn (no agent
                                     // rebuild); the stop engine governs the rest.
-                                    submit_turn(
-                                        &mut app,
-                                        &recorder,
-                                        messages,
-                                        crate::autonomy::goal_seed(&goal),
+                                    let seed = goal.transformed(
+                                        crate::autonomy::goal_seed(&goal.display),
+                                        crate::autonomy::goal_seed(&goal.full),
                                     );
+                                    submit_turn(&mut app, &recorder, messages, seed);
                                     pending_turn = true;
                                 }
                                 PaletteRun::StartLoop { task, max_wall } => {
                                     // Record the `/loop …` line for Up/Down recall + history.
-                                    record_input(&mut app, &history_path, &typed);
+                                    record_input(&mut app, &history_path, &typed.full);
                                     // Flip this interactive session into a plain loop (no stop
                                     // engine): the loop body below re-runs the transcript on the
                                     // budget with the continue-nudge. Bounded by `max_wall` (the
@@ -2489,7 +2736,7 @@ pub async fn run<P: Provider>(
                                     pending_turn = true;
                                 }
                                 PaletteRun::Compact => {
-                                    record_input(&mut app, &history_path, &typed);
+                                    record_input(&mut app, &history_path, &typed.full);
                                     // Fold the settled prefix into a digest now (below the
                                     // auto threshold), keeping the UI responsive; Ctrl-C/Esc
                                     // cancels (a canceled fold persists nothing). The in-progress
@@ -2511,7 +2758,7 @@ pub async fn run<P: Provider>(
                                     }
                                 }
                                 PaletteRun::Schedule(req) => {
-                                    record_input(&mut app, &history_path, &typed);
+                                    record_input(&mut app, &history_path, &typed.full);
                                     let lines = match &schedule_store {
                                         Some(store) => run_schedule_request(store, req),
                                         None => {
@@ -2564,10 +2811,10 @@ pub async fn run<P: Provider>(
                             // `\`+Enter is a line continuation, not a send.
                             app.newline_continuation();
                         } else {
-                            let text = app.take_input();
-                            if !text.trim().is_empty() {
-                                record_input(&mut app, &history_path, &text);
-                                submit_turn(&mut app, &recorder, messages, text);
+                            let submission = app.take_input();
+                            if !submission.full.trim().is_empty() {
+                                record_input(&mut app, &history_path, &submission.full);
+                                submit_turn(&mut app, &recorder, messages, submission);
                                 pending_turn = true;
                             }
                         }
@@ -2581,12 +2828,11 @@ pub async fn run<P: Provider>(
                 }
                 guard.draw(&app)?;
             }
-            // Bracketed paste (e.g. pasted from an external editor): insert the
-            // whole block verbatim — embedded newlines become real lines, so a
-            // multi-line paste never submits early. Masked on render when redacting.
+            // Bracketed paste: keep small blocks inline; large blocks live behind a
+            // compact marker while their exact bytes remain in memory for submit.
             Some(Ok(Event::Paste(data))) => {
                 app.disarm_quit(); // pasting is activity — cancel a pending quit
-                app.input.insert_str(&data);
+                app.paste(&data);
                 guard.draw(&app)?;
             }
             Some(Ok(Event::Resize(_, _))) => guard.draw(&app)?,
@@ -2673,18 +2919,26 @@ pub async fn run_mythos_chat(
             | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
     )?;
     let mut input = EventStream::new();
-    let mut pending = first_prompt;
+    let mut pending = first_prompt.map(InputSubmission::plain);
     let mut last_answer = None;
     loop {
-        if let Some(prompt) = pending.take().filter(|text| !text.trim().is_empty()) {
-            app.channel.note_operator_input(&prompt);
-            app.push_user(&prompt);
-            app.log_user_turn(&prompt);
+        if let Some(submission) = pending
+            .take()
+            .filter(|submission| !submission.full.trim().is_empty())
+        {
+            let InputSubmission {
+                display,
+                full,
+                safe_labels,
+            } = submission;
+            app.channel.note_operator_input(&full);
+            app.push_user_display(&display, safe_labels);
+            app.log_user_turn(&full);
             app.escape_to_cancel = EscapeToCancel::Twice { deadline: None };
             app.mode = Mode::Running;
             guard.draw(&app)?;
             let end = wait_for_turn(
-                chat.turn_with_project(&prompt, &mut sink, project.as_mut()),
+                chat.turn_with_project(&full, &mut sink, project.as_mut()),
                 &mut app,
                 &mut rx,
                 &mut input,
@@ -2742,21 +2996,29 @@ pub async fn run_mythos_chat(
                             app.edit(key);
                             app.palette_reset();
                         }
-                        PaletteAction::Run => match app.palette_run() {
-                            PaletteRun::Quit => break,
-                            PaletteRun::Clear => {
-                                chat.reset().await?;
-                                last_answer = None;
-                                app.clear_conversation();
-                                app.note(Role::Dim, format!("Mythos chat {}", chat.id()));
+                        PaletteAction::Run => {
+                            let typed = app.input_submission();
+                            match app.palette_run() {
+                                PaletteRun::Quit => break,
+                                PaletteRun::Clear => {
+                                    chat.reset().await?;
+                                    last_answer = None;
+                                    app.clear_conversation();
+                                    app.note(Role::Dim, format!("Mythos chat {}", chat.id()));
+                                }
+                                PaletteRun::Submit(submission) => {
+                                    if !submission.full.trim().is_empty() {
+                                        record_input(&mut app, &cfg.history_path, &typed.full);
+                                    }
+                                    pending = Some(submission);
+                                }
+                                PaletteRun::Compact => app.note(
+                                    Role::Dim,
+                                    "The Claude Agent SDK manages context for Mythos chat.",
+                                ),
+                                _ => {}
                             }
-                            PaletteRun::Submit(text) => pending = Some(text),
-                            PaletteRun::Compact => app.note(
-                                Role::Dim,
-                                "The Claude Agent SDK manages context for Mythos chat.",
-                            ),
-                            _ => {}
-                        },
+                        }
                     }
                 } else if key.modifiers.is_empty()
                     && key.code == KeyCode::Up
@@ -2774,7 +3036,13 @@ pub async fn run_mythos_chat(
                         Action::Submit if app.backslash_before_cursor() => {
                             app.newline_continuation()
                         }
-                        Action::Submit => pending = Some(app.take_input()),
+                        Action::Submit => {
+                            let submission = app.take_input();
+                            if !submission.full.trim().is_empty() {
+                                record_input(&mut app, &cfg.history_path, &submission.full);
+                            }
+                            pending = Some(submission);
+                        }
                         Action::ClearInput => app.clear_input(),
                         Action::ScrollUp(n) => app.scroll(n as i32),
                         Action::ScrollDown(n) => app.scroll(-(n as i32)),
@@ -2783,13 +3051,10 @@ pub async fn run_mythos_chat(
                         _ => {}
                     }
                 }
-                if let Some(text) = pending.as_deref().filter(|text| !text.trim().is_empty()) {
-                    record_input(&mut app, &cfg.history_path, text);
-                }
             }
             Event::Paste(data) => {
                 app.disarm_quit();
-                app.input.insert_str(&data);
+                app.paste(&data);
             }
             _ => {}
         }
@@ -3205,9 +3470,25 @@ fn fmt_remaining(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn large_paste(ch: char) -> String {
+        ch.to_string().repeat(PASTE_CAPSULE_MIN_CHARS)
+    }
+
+    #[derive(Default)]
+    struct CaptureRecorder(Mutex<Vec<Message>>);
+
+    impl Recorder for CaptureRecorder {
+        fn on_message(&self, msg: &Message) {
+            self.0.lock().unwrap().push(msg.clone());
+        }
+
+        fn on_checkpoint(&self, _step: usize) {}
     }
 
     #[test]
@@ -3466,8 +3747,126 @@ mod tests {
             app.edit(key(KeyCode::Char(c)));
         }
         assert!(!app.input_empty());
-        assert_eq!(app.take_input(), "hi");
+        assert_eq!(app.take_input().full, "hi");
         assert!(app.input_empty()); // reset after take
+    }
+
+    #[test]
+    fn paste_capsules_start_at_1024_unicode_characters() {
+        let mut app = App::new();
+        let below = "🦀".repeat(PASTE_CAPSULE_MIN_CHARS - 1);
+        app.paste(&below);
+        assert!(app.paste_capsules.is_empty());
+        assert_eq!(app.visible_input(), below);
+
+        app.clear_input();
+        let boundary = "🦀".repeat(PASTE_CAPSULE_MIN_CHARS);
+        app.paste(&boundary);
+        assert_eq!(app.paste_capsules.len(), 1);
+        assert_eq!(
+            app.visible_input(),
+            "[pasted-1-1024-chars]",
+            "the label count must use Unicode characters, not UTF-8 bytes"
+        );
+        let submission = app.take_input();
+        assert_eq!(submission.full, boundary);
+        assert_eq!(submission.display, "[pasted-1-1024-chars]");
+        assert!(app.paste_capsules.is_empty(), "submit releases payloads");
+    }
+
+    #[test]
+    fn paste_capsules_preserve_mixed_text_newlines_and_multiple_payloads() {
+        let mut app = App::new();
+        let first = "α\n".repeat(PASTE_CAPSULE_MIN_CHARS / 2);
+        let second = large_paste('b');
+        app.input.insert_str("before:");
+        app.paste(&first);
+        app.input.insert_str(":between:");
+        app.paste(&second);
+        app.input.insert_str(":after");
+
+        let visible = app.visible_input();
+        assert!(visible.contains("[pasted-1-1024-chars]"));
+        assert!(visible.contains("[pasted-2-1024-chars]"));
+        assert!(!visible.contains('α') && !visible.contains(&second));
+        let submission = app.take_input();
+        assert_eq!(
+            submission.full,
+            format!("before:{first}:between:{second}:after")
+        );
+        assert_eq!(submission.safe_labels.len(), 2);
+    }
+
+    #[test]
+    fn paste_expansion_is_one_pass_not_recursive() {
+        let marker_two = "[pasted-2-1024-chars]";
+        let first = format!(
+            "{marker_two}{}",
+            "a".repeat(PASTE_CAPSULE_MIN_CHARS - marker_two.chars().count())
+        );
+        let second = large_paste('b');
+        let mut app = App::new();
+        app.paste(&first);
+        app.input.insert_str("|");
+        app.paste(&second);
+
+        let submission = app.take_input();
+        assert_eq!(submission.full, format!("{first}|{second}"));
+        assert_eq!(submission.full.matches(marker_two).count(), 1);
+    }
+
+    #[test]
+    fn deleting_or_clearing_a_capsule_releases_its_payload() {
+        let payload = large_paste('x');
+        let mut app = App::new();
+        app.paste(&payload);
+        let marker = app.visible_input();
+        app.edit(key(KeyCode::Backspace));
+        assert!(
+            app.paste_capsules.is_empty(),
+            "a damaged marker must immediately drop its hidden payload"
+        );
+        let submission = app.take_input();
+        assert_eq!(submission.full, &marker[..marker.len() - 1]);
+        assert!(!submission.full.contains(&payload));
+
+        app.paste(&payload);
+        app.clear_input();
+        assert!(app.input_empty());
+        assert!(app.paste_capsules.is_empty());
+    }
+
+    #[test]
+    fn compact_echo_but_full_model_history_and_recorder_submission() {
+        let payload = large_paste('q');
+        let mut app = App::new();
+        app.input.insert_str("prefix ");
+        app.paste(&payload);
+        app.input.insert_str(" suffix");
+        let submission = app.take_input();
+        let expected = format!("prefix {payload} suffix");
+        let display = submission.display.clone();
+
+        let history_path =
+            std::env::temp_dir().join(format!("bsk-tui-capsule-hist-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&history_path);
+        record_input(&mut app, &Some(history_path.clone()), &submission.full);
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder: Option<Arc<dyn Recorder>> = Some(capture.clone());
+        let mut messages = Vec::new();
+        submit_turn(&mut app, &recorder, &mut messages, submission);
+
+        assert_eq!(messages[0].content.as_deref(), Some(expected.as_str()));
+        assert_eq!(app.history, vec![expected.clone()]);
+        assert_eq!(crate::history::load(&history_path), vec![expected.clone()]);
+        assert_eq!(
+            capture.0.lock().unwrap()[0].content.as_deref(),
+            Some(expected.as_str())
+        );
+        let echo = app.conversation.last().unwrap();
+        assert_eq!(echo.text, display);
+        assert!(!echo.text.contains(&payload));
+        std::fs::remove_file(history_path).ok();
     }
 
     #[test]
@@ -3482,7 +3881,7 @@ mod tests {
         for c in "line2".chars() {
             app.edit(key(KeyCode::Char(c)));
         }
-        assert_eq!(app.take_input(), "line1\nline2");
+        assert_eq!(app.take_input().full, "line1\nline2");
     }
 
     #[test]
@@ -3791,6 +4190,36 @@ mod tests {
     }
 
     #[test]
+    fn history_recapsules_long_entries_and_restores_full_draft() {
+        let history_payload = large_paste('h');
+        let history_entry = format!("/goal {history_payload}");
+        let draft_payload = large_paste('d');
+        let draft_full = format!("draft:{draft_payload}:tail");
+        let mut app = App::new();
+        app.commands = slash::build_commands(&[]);
+        app.mode = Mode::Idle;
+        app.push_history(&history_entry);
+        app.input.insert_str("draft:");
+        app.paste(&draft_payload);
+        app.input.insert_str(":tail");
+
+        app.history_prev();
+        assert!(app.visible_input().starts_with("/goal "));
+        assert!(app.visible_input().contains("[pasted-"));
+        assert!(!app.visible_input().contains(&history_payload));
+        assert_eq!(app.input_submission().full, history_entry);
+        assert!(
+            app.palette_open(),
+            "a recalled slash command must retain palette behavior"
+        );
+
+        app.history_next();
+        assert_eq!(app.input_submission().full, draft_full);
+        assert!(app.visible_input().contains("[pasted-"));
+        assert_eq!(app.history_pos, None);
+    }
+
+    #[test]
     fn input_history_skips_blanks_and_consecutive_dupes() {
         let mut app = App::new();
         app.push_history("a");
@@ -4035,7 +4464,7 @@ mod tests {
 
     #[test]
     fn pasted_multiline_input_is_full_fidelity_but_masked_on_screen() {
-        // Simulates a bracketed paste from an external editor: `insert_str` keeps
+        // Simulates a small bracketed paste from an external editor: inline insertion keeps
         // the newlines (real multi-line input), the internal buffer stays full
         // fidelity (what the model gets on submit), and the rendered frame masks
         // every line wholesale while redacting — nothing leaks before Enter.
@@ -4043,18 +4472,58 @@ mod tests {
         let mut app = App::new();
         app.channel = chan(true, &[]);
         app.mode = Mode::Idle;
-        app.input.insert_str(pasted);
+        app.paste(pasted);
         // Full-fidelity buffer: two real lines, newline preserved.
         assert_eq!(app.input.lines().len(), 2);
-        assert_eq!(app.take_input(), pasted);
+        assert_eq!(app.take_input().full, pasted);
 
         // Re-paste (take_input reset the editor) and assert the frame masks it.
-        app.input.insert_str(pasted);
+        app.paste(pasted);
         let screen = frame_string(&app, 80, 24);
         assert!(
             !screen.contains("secret") && !screen.contains("example") && !screen.contains("header"),
             "pasted multi-line input leaked to the frame: {screen}"
         );
+    }
+
+    #[test]
+    fn redacted_frames_show_only_generated_capsule_labels() {
+        let payload = large_paste('z');
+        let mut app = App::new();
+        app.channel = chan(true, &[]);
+        app.mode = Mode::Idle;
+        app.input.insert_str("secret-prefix ");
+        app.paste(&payload);
+        app.input.insert_str(" secret-suffix");
+        let marker = app.paste_capsules[0].marker.clone();
+
+        let screen = frame_string(&app, 100, 24);
+        assert!(
+            screen.contains(&marker),
+            "capsule metadata was masked: {screen}"
+        );
+        assert!(!screen.contains("secret-prefix"));
+        assert!(!screen.contains("secret-suffix"));
+        assert!(!screen.contains(&payload));
+
+        let submission = app.take_input();
+        let mut messages = Vec::new();
+        submit_turn(&mut app, &None, &mut messages, submission);
+        let echo = flatten(&conversation_text(&app));
+        assert!(
+            echo.contains(&marker),
+            "compact echo lost its safe label: {echo}"
+        );
+        assert!(!echo.contains("secret-prefix"));
+        assert!(!echo.contains("secret-suffix"));
+        assert!(!echo.contains(&payload));
+
+        // Marker-looking text authored without a live capsule is not trusted metadata.
+        let mut authored = App::new();
+        authored.channel = chan(true, &[]);
+        authored.mode = Mode::Idle;
+        authored.set_input("[pasted-99-1024-chars]");
+        assert!(!frame_string(&authored, 80, 24).contains("[pasted-99-1024-chars]"));
     }
 
     #[test]
@@ -4336,16 +4805,59 @@ mod tests {
         let mut app = with_commands("/xss-hunt acme.com");
         match app.palette_run() {
             PaletteRun::Submit(t) => {
-                assert_eq!(t, "Use the \"xss-hunt\" skill now. acme.com");
+                assert_eq!(t.full, "Use the \"xss-hunt\" skill now. acme.com");
             }
             _ => panic!("expected a steering submit"),
         }
     }
 
     #[test]
+    fn palette_skill_and_literal_expand_capsules_only_for_full_submission() {
+        let payload = large_paste('s');
+        let mut skill = with_commands("/xss-hunt ");
+        skill.paste(&payload);
+        let marker = skill.visible_input().split_once(' ').unwrap().1.to_string();
+        match skill.palette_run() {
+            PaletteRun::Submit(submission) => {
+                assert_eq!(
+                    submission.full,
+                    format!("Use the \"xss-hunt\" skill now. {payload}")
+                );
+                assert_eq!(
+                    submission.display,
+                    format!("Use the \"xss-hunt\" skill now. {marker}")
+                );
+                assert_eq!(submission.safe_labels, vec![marker]);
+            }
+            _ => panic!("expected a steering submit"),
+        }
+
+        let mut literal = with_commands("/not-a-command ");
+        literal.paste(&payload);
+        match literal.palette_run() {
+            PaletteRun::Submit(submission) => {
+                assert_eq!(submission.full, format!("/not-a-command {payload}"));
+                assert!(submission.display.contains("[pasted-"));
+                assert!(!submission.display.contains(&payload));
+            }
+            _ => panic!("expected a literal submit"),
+        }
+    }
+
+    #[test]
+    fn palette_completion_releases_replaced_capsules() {
+        let mut app = with_commands("/x ");
+        app.paste(&large_paste('p'));
+        assert_eq!(app.paste_capsules.len(), 1);
+        app.palette_complete();
+        assert!(app.paste_capsules.is_empty());
+        assert_eq!(app.visible_input(), "/xss-hunt ");
+    }
+
+    #[test]
     fn palette_run_starts_a_goal() {
         match with_commands("/goal find an IDOR in the API").palette_run() {
-            PaletteRun::StartGoal(g) => assert_eq!(g, "find an IDOR in the API"),
+            PaletteRun::StartGoal(g) => assert_eq!(g.full, "find an IDOR in the API"),
             _ => panic!("expected StartGoal"),
         }
         // Bare /goal shows usage (handled in place), does not start an empty-goal hunt.
@@ -4359,7 +4871,7 @@ mod tests {
     fn palette_run_starts_a_loop() {
         match with_commands("/loop 10m keep scanning the API").palette_run() {
             PaletteRun::StartLoop { task, max_wall } => {
-                assert_eq!(task, "keep scanning the API");
+                assert_eq!(task.full, "keep scanning the API");
                 assert_eq!(max_wall, Duration::from_secs(600));
             }
             _ => panic!("expected StartLoop"),
@@ -4395,11 +4907,13 @@ mod tests {
             threshold: Some(800),
             window: 1000,
         });
+        app.paste(&large_paste('c'));
         app.clear_conversation();
         assert!(app.activity.is_empty());
         assert_eq!(app.context, None);
         // The transcript is reset to just the "cleared" marker.
         assert!(app.input_empty());
+        assert!(app.paste_capsules.is_empty());
     }
 
     #[test]

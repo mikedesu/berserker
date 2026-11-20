@@ -202,7 +202,12 @@ high-entropy tokens/keys/JWTs, **filenames (`name.ext`)**, **absolute paths (`/e
 prompt can't leak). When unsure, it redacts. `[thinking]` is hidden by default in
 redacted mode (reasoning is the leakiest surface; `--thinking` overrides). Intended
 workflow: compose in an external editor, paste in (you see mask glyphs confirming no
-leak), press Enter.
+leak), press Enter. A bracketed paste of 1,024 or more Unicode characters appears as a
+compact marker such as `[pasted-1-1024-chars]`; the exact payload stays in memory and is
+sent to the model and persisted/recalled at full fidelity when you submit (logging still
+obeys the redaction mode above). Smaller pastes remain inline. Multiple markers and
+surrounding typed text are supported, and generated markers remain readable as safe
+metadata in the otherwise masked redacted input/echo.
 
 ## Operator channels
 
