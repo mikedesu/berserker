@@ -122,7 +122,8 @@ pub enum SessionStatus {
     Running,
     /// The loop reached a plain-text answer.
     Done,
-    /// The loop stopped at the tool-step budget.
+    /// The loop stopped at the tool-round budget. The serialized value remains
+    /// `max_steps` for compatibility with existing session rows.
     MaxSteps,
     /// The provider's cost cap stopped the run — resumable.
     CostCap,

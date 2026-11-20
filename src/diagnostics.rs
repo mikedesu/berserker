@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
+#[cfg(test)]
+use std::cell::RefCell;
+
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -30,6 +33,12 @@ pub const DEFAULT_RETAIN_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_BATCH_ENTRIES: usize = 128;
 
 static GLOBAL: OnceLock<GlobalDiagnostics> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EVENTS: RefCell<Option<Vec<(EventKind, serde_json::Value)>>> =
+        const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone)]
 pub enum Destination {
@@ -250,6 +259,9 @@ pub struct Fields {
     message_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result_count: Option<u64>,
+    /// Effective per-`Agent::run` cap; `0` means unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tool_rounds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     system_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -339,6 +351,11 @@ impl Fields {
 
     pub fn with_result_count(mut self, count: usize) -> Self {
         self.result_count = Some(count as u64);
+        self
+    }
+
+    pub fn with_tool_round_budget(mut self, max_tool_rounds: usize) -> Self {
+        self.max_tool_rounds = Some(max_tool_rounds as u64);
         self
     }
 
@@ -760,9 +777,25 @@ pub fn correlation_tag() -> Option<String> {
 }
 
 pub fn emit(kind: EventKind, fields: Fields) {
+    #[cfg(test)]
+    TEST_EVENTS.with(|captured| {
+        if let Some(events) = captured.borrow_mut().as_mut() {
+            events.push((kind, serde_json::to_value(&fields).unwrap()));
+        }
+    });
     if let Some(journal) = global_journal() {
         journal.record(kind, &fields);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn begin_test_capture() {
+    TEST_EVENTS.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_events() -> Vec<(EventKind, serde_json::Value)> {
+    TEST_EVENTS.with(|captured| captured.borrow_mut().take().unwrap_or_default())
 }
 
 pub fn emit_error(kind: ErrorKind, chain: &[ErrorStage]) {
@@ -1217,6 +1250,14 @@ mod tests {
         assert!(!raw.contains("result_text"), "{raw}");
         assert!(raw.contains("unknown-"));
         assert!(raw.contains("sha256:"));
+    }
+
+    #[test]
+    fn tool_round_budget_is_recorded_including_unlimited_zero() {
+        let finite = serde_json::to_value(Fields::new().with_tool_round_budget(25)).unwrap();
+        assert_eq!(finite["max_tool_rounds"], 25);
+        let unlimited = serde_json::to_value(Fields::new().with_tool_round_budget(0)).unwrap();
+        assert_eq!(unlimited["max_tool_rounds"], 0);
     }
 
     #[test]

@@ -7,6 +7,7 @@ tests can assert the Rust side's history and tool handling:
 - "use-tool"            -> one tool_call + tools_pending, then echoes the result
 - "use-two-tools"       -> two tool_calls + tools_pending, then echoes both
 - "d4 write <path>"     -> write_file then edit_file, or reports read-only
+- "d9b cap wrap"        -> one allowed tool, then one forbidden wrap-up tool
 - "inspect project"     -> list the root, read src/main.rs, then echo the excerpt
 - "read fixture <path>" -> one scoped read, echoing the result or error
 - "inspect past project file limit" -> request enough reads to trigger wrap-up
@@ -110,8 +111,12 @@ def main() -> int:
         if kind in {"shutdown", "eof"}:
             return 0
         if kind == "interrupt" and (
-            MODE == "waiting-for-interrupt" or MODE.startswith("project-")
+            MODE == "waiting-for-interrupt"
+            or MODE.startswith("project-")
+            or MODE.startswith("d9b-")
         ):
+            emit("diagnostic", event="interrupt_requested")
+            emit("diagnostic", event="interrupted")
             if MODE == "project-repeat-limit" and limit_mode == "missing charge":
                 MODE = "idle"
                 turn_done(stop="interrupted", cost=None)
@@ -200,6 +205,13 @@ def main() -> int:
                 MODE = "idle"
                 emit("text_delta", text="write and edit complete")
                 turn_done()
+            elif MODE == "d9b-allowed" and call_id == "d9b-allowed":
+                if request.get("is_error"):
+                    emit("error", message="d9b allowed tool failed", fatal=True)
+                    return 1
+                MODE = "d9b-wrap-tool"
+                tool_call("d9b-denied", "shell", {"command": "echo must-not-run"})
+                emit("tools_pending", count=1)
             elif MODE in {"autonomy-progress", "autonomy-park"}:
                 expected = "progress" if MODE == "autonomy-progress" else "park"
                 if call_id != expected:
@@ -340,7 +352,13 @@ def main() -> int:
             emit("text_delta", text="partial answer")
         elif text.startswith("Replay") or text.startswith("The conversation so far"):
             final_user = text.rstrip().rsplit("USER: ", 1)[-1].strip()
-            if final_user.startswith("d4 write "):
+            if "d9b cap wrap" in text:
+                emit(
+                    "text_delta",
+                    text="d9b text-only wrap-up" if not TOOLS else "d9b clean resume",
+                )
+                turn_done()
+            elif final_user.startswith("d4 write "):
                 if "write_file" not in TOOLS or "edit_file" not in TOOLS:
                     emit("text_delta", text="write tools unavailable")
                     turn_done()
@@ -384,6 +402,13 @@ def main() -> int:
             MODE = "await-tool"
             RESULTS = {}
             tool_call("c1", "shell", {"command": "echo hi"})
+            emit("tools_pending", count=1)
+        elif text.startswith("d9b cap wrap"):
+            if "shell" not in TOOLS:
+                emit("error", message="no shell tool installed", fatal=True)
+                return 1
+            MODE = "d9b-allowed"
+            tool_call("d9b-allowed", "shell", {"command": "echo allowed"})
             emit("tools_pending", count=1)
         elif text.startswith("use-two-tools"):
             if "shell" not in TOOLS or "read_file" not in TOOLS:

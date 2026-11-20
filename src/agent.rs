@@ -1,5 +1,5 @@
 //! The agent loop: stream a turn, run any tool calls, feed the results back,
-//! repeat until the model answers in plain text (or the step budget is hit).
+//! repeat until the model answers in plain text (or the tool-round budget is hit).
 //!
 //! Shape (after opencode): an outer **drain** over logical steps; each step is
 //! one provider **attempt** whose streamed events are folded into a single
@@ -22,15 +22,31 @@ use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::context::{self, Budget};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
-    FinishReason, FunctionCall, Message, Provider, StreamEvent, ToolCall, ToolChoice, ToolSpec,
-    Usage,
+    FinishReason, FunctionCall, Message, Provider, ProviderHandoff, StreamEvent, ToolCall,
+    ToolChoice, ToolSpec, Usage,
 };
 use crate::session::{NullRecorder, Recorder};
 use crate::tools::output::{OutputLimits, bound_output};
 use crate::tools::{ToolCtx, ToolRegistry};
 
-/// Default per-run tool-step budget before the loop forces a wrap-up.
-const DEFAULT_MAX_STEPS: usize = 25;
+/// Default number of tool-bearing model responses allowed per [`Agent::run`].
+/// A response containing a batch of calls consumes one round. `0` disables the
+/// per-run cap.
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 25;
+
+/// A provider that ignores a forced text-only wrap-up gets this many
+/// side-effect-free denials before the run terminates at a settled boundary.
+const MAX_WRAP_UP_TOOL_REQUESTS: usize = 2;
+
+const TOOL_ROUND_BUDGET_DENIAL: &str = "[tool denied: tool-round budget reached] No tool was executed. Do not request more tools; provide a final answer using existing results.";
+
+pub fn tool_round_budget_line(max_tool_rounds: usize) -> String {
+    if max_tool_rounds == 0 {
+        "tool rounds: unlimited per run (batches count as one round)".to_string()
+    } else {
+        format!("tool rounds: max {max_tool_rounds} per run (batches count as one round)")
+    }
+}
 
 /// Default verbatim tail kept beside a compaction digest (tokens).
 const DEFAULT_KEEP_TOKENS: u64 = 15_000;
@@ -256,7 +272,7 @@ pub struct Agent<P: Provider> {
     authorizer: Box<dyn Authorizer>,
     approver: Box<dyn Approver>,
     ctx: ToolCtx,
-    max_steps: usize,
+    max_tool_rounds: usize,
     output_limits: OutputLimits,
     system: SystemPrompt,
     protocol: ToolProtocol,
@@ -320,7 +336,7 @@ impl<P: Provider> Agent<P> {
             // real approver is wired in with `with_approver`.
             approver: Box::new(crate::authorize::DenyingApprover),
             ctx,
-            max_steps: DEFAULT_MAX_STEPS,
+            max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             output_limits: OutputLimits::default(),
             system: SystemPrompt::default(),
             protocol: ToolProtocol::Native,
@@ -343,9 +359,29 @@ impl<P: Provider> Agent<P> {
         self
     }
 
-    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
-        self.max_steps = max_steps;
+    /// Set the per-run tool-round cap. A batch of calls is one round; `0` is
+    /// unlimited.
+    pub fn with_max_tool_rounds(mut self, max_tool_rounds: usize) -> Self {
+        self.max_tool_rounds = max_tool_rounds;
         self
+    }
+
+    pub fn max_tool_rounds(&self) -> usize {
+        self.max_tool_rounds
+    }
+
+    /// Interrupt any provider-owned turn that outlived a dropped `run` future.
+    /// Callers use this after operator cancellation before checkpointing or
+    /// accepting another instruction.
+    pub async fn settle_provider_boundary(&self) -> Result<ProviderHandoff, AgentError> {
+        let provider_kind = self.provider.diagnostic_kind();
+        match self.provider.settle_tool_boundary().await {
+            Ok(handoff) => Ok(handoff),
+            Err(error) => {
+                crate::diagnostics::emit_provider_error(provider_kind, &error);
+                Err(error.into())
+            }
+        }
     }
 
     /// Set the model's context window (tokens) for budgeting; `0` = unknown.
@@ -606,6 +642,7 @@ impl<P: Provider> Agent<P> {
         let system_message = Message::system(system_text);
         let tools_arg: &[ToolSpec] = if native { &specs } else { &[] };
         let tool_fingerprint = serde_json::to_vec(&specs).unwrap_or_default();
+        let no_tools_fingerprint = b"[]";
         crate::diagnostics::ensure_correlation();
         crate::diagnostics::emit(
             crate::diagnostics::EventKind::AgentRunStarted,
@@ -614,6 +651,7 @@ impl<P: Provider> Agent<P> {
                 crate::diagnostics::ProviderState::Requesting,
             )
             .with_counts(Some(messages.len()), Some(specs.len()), None)
+            .with_tool_round_budget(self.max_tool_rounds)
             .with_fingerprints(
                 system_message.content.as_deref().unwrap_or("").as_bytes(),
                 &tool_fingerprint,
@@ -624,6 +662,9 @@ impl<P: Provider> Agent<P> {
         let mut usage = Usage::default();
         let mut cost_usd: Option<f64> = None;
         let mut refusal: Option<String> = None;
+        let mut wrap_up_started = false;
+        let mut wrap_up_tool_requests = 0usize;
+        let mut restart_text_only = false;
         // Context budgeting: anchor on the last turn's measured usage (which
         // already counts the system prompt + history up to there) and estimate
         // only the messages appended since (`messages[anchor_len..]`).
@@ -638,24 +679,32 @@ impl<P: Provider> Agent<P> {
         let mut digest_tokens = digest.as_ref().map(context::estimate_message).unwrap_or(0);
 
         loop {
-            // At the step budget, force a final text-only turn (the wrap-up).
-            let wrap_up = steps >= self.max_steps;
-            if wrap_up {
-                if steps == self.max_steps {
-                    crate::diagnostics::transition_phase(crate::diagnostics::Phase::WrapUp);
-                }
+            // At a finite tool-round cap, force a final text-only turn. Keep the
+            // original tool catalog for the first request: Mythos may still be
+            // paused inside the final allowed batch and must receive those tool
+            // results under the exact settings signature that created it.
+            let wrap_up = self.max_tool_rounds > 0 && steps >= self.max_tool_rounds;
+            if wrap_up && !wrap_up_started {
+                crate::diagnostics::transition_phase(crate::diagnostics::Phase::WrapUp);
                 self.push_recorded(
                     messages,
                     Message::user(
-                        "You have reached the tool-step budget. Do not call any more tools; \
+                        "You have reached the tool-round budget. Do not call any more tools; \
                          give your best final answer now using what you already know.",
                     ),
                 );
+                wrap_up_started = true;
             }
             let choice = if wrap_up {
                 ToolChoice::None
             } else {
                 ToolChoice::Auto
+            };
+            let request_tools = if restart_text_only { &[] } else { tools_arg };
+            let request_tool_fingerprint = if restart_text_only {
+                no_tools_fingerprint.as_slice()
+            } else {
+                tool_fingerprint.as_slice()
             };
             crate::diagnostics::set_tool_round(steps);
 
@@ -747,13 +796,17 @@ impl<P: Provider> Agent<P> {
                     provider_kind,
                     crate::diagnostics::ProviderState::Requesting,
                 )
-                .with_counts(Some(full.len()), Some(tools_arg.len()), None)
+                .with_counts(Some(full.len()), Some(request_tools.len()), None)
                 .with_fingerprints(
                     system_message.content.as_deref().unwrap_or("").as_bytes(),
-                    &tool_fingerprint,
+                    request_tool_fingerprint,
                 ),
             );
-            let mut stream = match self.provider.chat_stream(&full, tools_arg, choice).await {
+            let mut stream = match self
+                .provider
+                .chat_stream(&full, request_tools, choice)
+                .await
+            {
                 Ok(s) => s,
                 Err(e) if e.is_context_overflow() => {
                     let half = full.iter().map(context::estimate_message).sum::<u64>() / 2;
@@ -762,7 +815,11 @@ impl<P: Provider> Agent<P> {
                         sink.on_trim(dropped);
                     }
                     tracing::warn!(dropped, "provider rejected context as too long; retrying");
-                    match self.provider.chat_stream(&full, tools_arg, choice).await {
+                    match self
+                        .provider
+                        .chat_stream(&full, request_tools, choice)
+                        .await
+                    {
                         Ok(stream) => stream,
                         Err(error) => {
                             crate::diagnostics::emit_provider_error(provider_kind, &error);
@@ -874,7 +931,138 @@ impl<P: Provider> Agent<P> {
                 return Ok(outcome);
             }
 
-            let native_tool_turn = native && !turn.tool_calls.is_empty() && !wrap_up;
+            let prompted_wrap_call = if wrap_up && !native {
+                crate::prompt::parse_prompted_call(&turn.content)
+            } else {
+                None
+            };
+            if wrap_up && (!turn.tool_calls.is_empty() || prompted_wrap_call.is_some()) {
+                // The cap is a hard side-effect boundary. Preserve a complete
+                // assistant→result exchange, but do not authorize or dispatch any
+                // post-cap call. Stateful providers are then explicitly
+                // interrupted before a tool-free retry, so no SDK handler remains
+                // pending when assessment/continuation starts.
+                let final_text = turn.content.clone();
+                let result_count;
+                let exchange_start = messages.len();
+                if native {
+                    let diagnostic_names = turn
+                        .tool_calls
+                        .iter()
+                        .map(|call| diagnostic_tool_name(&call.function.name, &specs))
+                        .collect::<Vec<_>>();
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::ToolBatch,
+                        crate::diagnostics::Fields::new()
+                            .with_counts(
+                                None,
+                                Some(turn.tool_calls.len()),
+                                Some(turn.tool_calls.len()),
+                            )
+                            .with_tool_batch(
+                                diagnostic_names.iter().map(String::as_str),
+                                turn.tool_calls.iter().map(|call| call.id.as_str()),
+                            ),
+                    );
+                    result_count = turn.tool_calls.len();
+                    let mut exchange = Vec::with_capacity(result_count + 1);
+                    exchange.push(turn.to_message());
+                    exchange.extend(self.deny_budget_tool_calls(&turn.tool_calls, sink));
+                    messages.extend(exchange);
+                } else {
+                    let call = prompted_wrap_call.expect("checked above");
+                    let diagnostic_name = diagnostic_tool_name(&call.function.name, &specs);
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::ToolBatch,
+                        crate::diagnostics::Fields::new()
+                            .with_counts(None, Some(1), Some(1))
+                            .with_tool_batch([diagnostic_name.as_str()], [call.id.as_str()]),
+                    );
+                    sink.on_tool_call(&call.function.name, &call.function.arguments);
+                    sink.on_blocked(&call.function.name, "tool-round budget reached");
+                    sink.on_tool_result(&call.function.name, TOOL_ROUND_BUDGET_DENIAL, false);
+                    messages.push(turn.to_message());
+                    messages.push(Message::user(format!(
+                        "[tool:{} result]\n{TOOL_ROUND_BUDGET_DENIAL}",
+                        call.function.name
+                    )));
+                    result_count = 1;
+                }
+                self.recorder
+                    .on_messages(&messages[exchange_start..messages.len()]);
+
+                let handoff = self.settle_provider_boundary().await?;
+                crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::ToolResultsSettled,
+                    crate::diagnostics::Fields::new()
+                        .with_result_count(result_count)
+                        .with_counts(None, None, Some(0)),
+                );
+                if usage_present(&handoff.usage) {
+                    usage = add_usage(usage, handoff.usage);
+                    sink.on_usage(&usage);
+                }
+                if let Some(spent) = handoff.cost_usd {
+                    cost_usd = Some(spent);
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Usage,
+                        crate::diagnostics::Fields::new()
+                            .with_usage(Some(&handoff.usage))
+                            .with_cost(Some(spent), handoff.cost_cap_usd),
+                    );
+                    sink.on_cost(spent, handoff.cost_cap_usd);
+                }
+                if let Some((spent, cap, percent)) = handoff.cost_warning {
+                    sink.on_cost_warning(spent, cap, percent);
+                }
+                if handoff.cost_cap {
+                    let outcome = RunOutcome {
+                        final_text,
+                        steps,
+                        stop: StopReason::CostCap,
+                        usage,
+                        cost_usd,
+                        refusal: None,
+                    };
+                    diagnose_outcome(&outcome);
+                    return Ok(outcome);
+                }
+                if let Some(category) = handoff.refusal {
+                    sink.on_refusal(&category);
+                    let outcome = RunOutcome {
+                        final_text,
+                        steps,
+                        stop: StopReason::Refused,
+                        usage,
+                        cost_usd,
+                        refusal: Some(category),
+                    };
+                    diagnose_outcome(&outcome);
+                    return Ok(outcome);
+                }
+
+                wrap_up_tool_requests += 1;
+                if wrap_up_tool_requests >= MAX_WRAP_UP_TOOL_REQUESTS {
+                    let outcome = RunOutcome {
+                        final_text,
+                        steps,
+                        stop: StopReason::MaxSteps,
+                        usage,
+                        cost_usd,
+                        refusal: None,
+                    };
+                    diagnose_outcome(&outcome);
+                    return Ok(outcome);
+                }
+                restart_text_only = true;
+                // The provider restarts from committed history; the old measured
+                // request is no longer a sound context-estimation anchor.
+                last_usage = None;
+                anchor_len = messages.len();
+                continue;
+            }
+
+            let native_tool_turn = native && !turn.tool_calls.is_empty();
             if !native_tool_turn {
                 self.push_recorded(messages, turn.to_message());
             }
@@ -990,8 +1178,8 @@ impl<P: Provider> Agent<P> {
                 }
             }
             steps += 1;
-            // Checkpoint after every completed tool-step, so a crash between here
-            // and the next provider attempt resumes with this step banked.
+            // Checkpoint after every completed tool round, so a crash between
+            // here and the next provider attempt resumes with this round banked.
             self.recorder.on_checkpoint(steps);
         }
     }
@@ -1162,6 +1350,20 @@ impl<P: Provider> Agent<P> {
         messages
     }
 
+    /// Resolve post-budget calls without authorization or dispatch. This is a
+    /// deterministic protocol response only; it cannot produce a side effect.
+    fn deny_budget_tool_calls(&self, calls: &[ToolCall], sink: &mut dyn EventSink) -> Vec<Message> {
+        calls
+            .iter()
+            .map(|call| {
+                sink.on_tool_call(&call.function.name, &call.function.arguments);
+                sink.on_blocked(&call.function.name, "tool-round budget reached");
+                sink.on_tool_result(&call.function.name, TOOL_ROUND_BUDGET_DENIAL, false);
+                Message::tool(call.id.as_str(), TOOL_ROUND_BUDGET_DENIAL)
+            })
+            .collect()
+    }
+
     /// The shared safety path for one call: announce it, authorize it, and (on
     /// `Ask`) get operator approval. Both tool protocols route through this, so
     /// the chokepoint has a single implementation.
@@ -1308,14 +1510,25 @@ pub(crate) fn add_usage(a: Usage, b: Usage) -> Usage {
     }
 }
 
+fn usage_present(usage: &Usage) -> bool {
+    usage.prompt_tokens > 0
+        || usage.completion_tokens > 0
+        || usage.total_tokens > 0
+        || usage.prompt_cache_hit_tokens > 0
+        || usage.prompt_cache_miss_tokens > 0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Agent, EventSink, StopReason, ToolProtocol, TurnBuilder};
+    use super::{
+        Agent, EventSink, StopReason, TOOL_ROUND_BUDGET_DENIAL, ToolProtocol, TurnBuilder,
+    };
     use crate::authorize::{AllowAll, Approver, Authorizer, Decision, Invocation};
     use crate::provider::{
-        EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice,
-        ToolSpec,
+        BridgeConfig, EventStream, FinishReason, Message, MythosBridge, Provider, ProviderError,
+        StreamEvent, ToolChoice, ToolSpec,
     };
+    use crate::session::{Recorder, SqliteRecorder, Store};
     use crate::tools::{Tool, ToolCtx, ToolError, ToolRegistry};
     use async_trait::async_trait;
     use std::collections::VecDeque;
@@ -1422,6 +1635,42 @@ mod tests {
             },
             StreamEvent::Finish(FinishReason::ToolCalls),
         ]
+    }
+
+    fn two_tool_call_events(name: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some(name.into()),
+                arguments: "{}".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 1,
+                id: Some("c2".into()),
+                name: Some(name.into()),
+                arguments: "{}".into(),
+            },
+            StreamEvent::Finish(FinishReason::ToolCalls),
+        ]
+    }
+
+    fn assert_no_dangling_native_calls(messages: &[Message]) {
+        for (index, message) in messages.iter().enumerate() {
+            let Some(calls) = message.tool_calls.as_ref() else {
+                continue;
+            };
+            assert!(
+                index + 1 + calls.len() <= messages.len(),
+                "assistant tool batch at {index} is dangling"
+            );
+            let results = &messages[index + 1..index + 1 + calls.len()];
+            assert_eq!(results.len(), calls.len());
+            for (call, result) in calls.iter().zip(results) {
+                assert_eq!(result.role, "tool");
+                assert_eq!(result.tool_call_id.as_deref(), Some(call.id.as_str()));
+            }
+        }
     }
 
     #[test]
@@ -1713,7 +1962,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_budget_forces_wrap_up() {
+    async fn tool_round_budget_forces_wrap_up() {
         // Step 0 calls a tool; at steps==1 the budget forces a text-only turn,
         // so the wrap-up (2nd) provider call supplies the final answer.
         let provider = FakeProvider::new(vec![
@@ -1731,13 +1980,250 @@ mod tests {
             output: "out".into(),
         }));
         let agent =
-            Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_max_steps(1);
+            Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_max_tool_rounds(1);
         let mut messages = vec![Message::user("loop")];
         let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
         assert_eq!(outcome.stop, StopReason::MaxSteps);
         assert_eq!(outcome.final_text, "final");
         // Exactly one tool step ran before the budget cut in.
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_tool_round_budget_is_unlimited() {
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", "{}"),
+            tool_call_events("c2", "shell", "{}"),
+            vec![
+                StreamEvent::Content("done".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "out".into(),
+        }));
+        let agent =
+            Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_max_tool_rounds(0);
+        let mut messages = vec![Message::user("keep working")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::Done);
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_batched_tool_response_consumes_one_round() {
+        let provider = FakeProvider::new(vec![
+            two_tool_call_events("shell"),
+            vec![
+                StreamEvent::Content("wrapped".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "out".into(),
+        }));
+        let agent =
+            Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_max_tool_rounds(1);
+        let mut messages = vec![Message::user("batch")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::MaxSteps);
+        assert_eq!(outcome.steps, 1);
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        assert_no_dangling_native_calls(&messages);
+    }
+
+    #[tokio::test]
+    async fn post_cap_tool_requests_are_denied_without_side_effects() {
+        let provider = FakeProvider::new(vec![
+            tool_call_events("allowed", "shell", "{}"),
+            tool_call_events("denied-1", "shell", "{}"),
+            tool_call_events("denied-2", "shell", "{}"),
+        ]);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "out".into(),
+        }));
+        let agent =
+            Agent::new(provider, registry, Box::new(AllowAll), test_ctx()).with_max_tool_rounds(1);
+        let mut messages = vec![Message::user("do not stop asking")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::MaxSteps);
+        assert_eq!(outcome.steps, 1);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .is_some_and(|text| text == TOOL_ROUND_BUDGET_DENIAL)
+                })
+                .count(),
+            2
+        );
+        assert_no_dangling_native_calls(&messages);
+    }
+
+    #[tokio::test]
+    async fn mythos_cap_handoff_settles_before_assessment_and_continuation() {
+        crate::diagnostics::begin_test_capture();
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fake_bridge.py");
+        let mut bridge = BridgeConfig::new("fixture-model");
+        bridge.workspace_id = Some("wrkspc_test".into());
+        bridge.max_budget_usd = Some(5.0);
+        bridge.command = Some(vec!["python3".into(), fixture.display().to_string()]);
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "allowed result".into(),
+        }));
+        let store = Store::open_memory().unwrap();
+        store
+            .create_session("d9b", "cap regression", "fixture-model", "mythos")
+            .unwrap();
+        let seed = Message::user("d9b cap wrap");
+        store.append_message("d9b", 0, &seed).unwrap();
+        let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(store.clone(), "d9b", 1));
+        let agent = Agent::new(
+            MythosBridge::new(bridge),
+            registry,
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_max_tool_rounds(1)
+        .with_recorder(recorder.clone());
+        let mut messages = vec![seed];
+
+        let capped = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(capped.stop, StopReason::MaxSteps);
+        assert_eq!(capped.steps, 1);
+        assert_eq!(capped.final_text, "d9b text-only wrap-up");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(capped.usage.total_tokens, 24);
+        assert!(
+            capped
+                .cost_usd
+                .is_some_and(|cost| (cost - 0.0201).abs() < 1e-9),
+            "unexpected reconciled cost: {:?}",
+            capped.cost_usd
+        );
+        assert_no_dangling_native_calls(&messages);
+        let persisted = store.load_messages("d9b").unwrap();
+        assert_eq!(persisted, messages);
+        assert_no_dangling_native_calls(&persisted);
+
+        let diagnostic_events = crate::diagnostics::take_test_events();
+        let find_after =
+            |start: usize, event: crate::diagnostics::EventKind, field: &str, value: &str| {
+                diagnostic_events
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .find_map(|(index, (kind, fields))| {
+                        (*kind == event && fields[field] == value).then_some(index)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing {event:?} with {field}={value}: {diagnostic_events:?}")
+                    })
+            };
+        let started = diagnostic_events
+            .iter()
+            .find(|(event, _)| *event == crate::diagnostics::EventKind::AgentRunStarted)
+            .expect("agent run diagnostic");
+        assert_eq!(started.1["max_tool_rounds"], 1);
+        let interrupt_requested = find_after(
+            0,
+            crate::diagnostics::EventKind::BridgeEvent,
+            "bridge_event",
+            "interrupt_requested",
+        );
+        let interrupted = find_after(
+            interrupt_requested + 1,
+            crate::diagnostics::EventKind::BridgeEvent,
+            "bridge_event",
+            "interrupted",
+        );
+        let turn_done = find_after(
+            interrupted + 1,
+            crate::diagnostics::EventKind::BridgeEvent,
+            "bridge_event",
+            "turn_done",
+        );
+        assert_eq!(diagnostic_events[turn_done].1["total_tokens"], 12);
+        assert_eq!(diagnostic_events[turn_done].1["cost_usd"], 0.02);
+        let provider_interrupted = find_after(
+            turn_done + 1,
+            crate::diagnostics::EventKind::ProviderLifecycle,
+            "provider_state",
+            "interrupted",
+        );
+        assert_eq!(
+            diagnostic_events[provider_interrupted].1["pending_count"],
+            0
+        );
+        let results_settled = diagnostic_events
+            .iter()
+            .enumerate()
+            .skip(provider_interrupted + 1)
+            .find_map(|(index, (event, fields))| {
+                (*event == crate::diagnostics::EventKind::ToolResultsSettled
+                    && fields["pending_count"] == 0)
+                    .then_some(index)
+            })
+            .expect("post-cap results-settled diagnostic");
+        let text_only_restart = diagnostic_events
+            .iter()
+            .enumerate()
+            .skip(results_settled + 1)
+            .find_map(|(index, (event, fields))| {
+                (*event == crate::diagnostics::EventKind::AgentRequest && fields["tool_count"] == 0)
+                    .then_some(index)
+            })
+            .expect("text-only restart diagnostic");
+        assert!(text_only_restart > results_settled);
+        assert!(
+            diagnostic_events
+                .iter()
+                .all(|(event, _)| *event != crate::diagnostics::EventKind::Error)
+        );
+        assert!(diagnostic_events.iter().any(|(event, fields)| {
+            *event == crate::diagnostics::EventKind::Finish
+                && fields["stop_reason"] == "max_tool_rounds"
+        }));
+
+        let mut assessment_messages = messages.clone();
+        assessment_messages.push(Message::user(
+            "Self-assessment checkpoint for the harness: d9b assessment",
+        ));
+        let assessment = agent.complete_text(&assessment_messages).await.unwrap();
+        assert!(assessment.content.contains("\"status\":\"in_progress\""));
+
+        let continuation = Message::user("continue after d9b");
+        recorder.on_message(&continuation);
+        messages.push(continuation);
+        let resumed = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(resumed.stop, StopReason::Done);
+        assert_eq!(resumed.final_text, "d9b clean resume");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_no_dangling_native_calls(&messages);
+        assert_eq!(store.load_messages("d9b").unwrap(), messages);
     }
 
     #[tokio::test]
@@ -1987,15 +2473,13 @@ mod tests {
         // The loop produced: assistant(tool_calls), tool(result), assistant(done).
         // (The pre-run user task is pushed by the caller, not the loop.)
         assert_eq!(messages_n.load(Ordering::SeqCst), 3);
-        // Exactly one tool-step completed, so exactly one checkpoint, at step 1.
+        // Exactly one tool round completed, so exactly one checkpoint, at round 1.
         assert_eq!(checkpoints_n.load(Ordering::SeqCst), 1);
         assert_eq!(last_step.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn interrupted_tool_exchange_persists_no_pending_tool_ids() {
-        use crate::session::{Recorder, SqliteRecorder, Store};
-
         struct HangingTool;
         #[async_trait]
         impl Tool for HangingTool {

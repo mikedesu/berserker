@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{
-    EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
-    Usage,
+    EventStream, FinishReason, Message, Provider, ProviderError, ProviderHandoff, StreamEvent,
+    ToolChoice, ToolSpec, Usage,
 };
 use crate::session::{ChatCheckpoint, SpendLedger};
 
@@ -172,10 +172,13 @@ impl MythosBridge {
         inner.resume = None;
         let result = if inner.turn_active || inner.paused {
             if let Some(process) = &mut inner.process {
-                tokio::time::timeout(Duration::from_secs(2), interrupt_turn(process))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    interrupt_turn(process, self.cfg.max_budget_usd),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
             } else {
                 None
             }
@@ -447,13 +450,32 @@ fn record_charge(
 
 async fn interrupt_turn(
     process: &mut Process,
+    cost_cap_usd: Option<f64>,
 ) -> Result<(Option<BridgeEvent>, Option<String>), ProviderError> {
     send(process, &json!({"type": "interrupt"})).await?;
     let mut refusal = None;
     loop {
         match read_event(process).await {
-            Ok(done @ BridgeEvent::TurnDone { .. }) => return Ok((Some(done), refusal)),
-            Ok(BridgeEvent::Refusal { category }) => refusal = Some(category),
+            Ok(done @ BridgeEvent::TurnDone { .. }) => {
+                if let BridgeEvent::TurnDone {
+                    usage, cost_usd, ..
+                } = &done
+                {
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::BridgeEvent,
+                        crate::diagnostics::Fields::bridge(
+                            crate::diagnostics::BridgeEventKind::TurnDone,
+                        )
+                        .with_usage(usage.as_ref())
+                        .with_cost(*cost_usd, cost_cap_usd),
+                    );
+                }
+                return Ok((Some(done), refusal));
+            }
+            Ok(BridgeEvent::Refusal { category }) => {
+                record_bridge_event(crate::diagnostics::BridgeEventKind::Refusal);
+                refusal = Some(category);
+            }
             Ok(BridgeEvent::Diagnostic {
                 event,
                 tool_names,
@@ -831,12 +853,111 @@ impl Provider for MythosBridge {
         Ok(self.response_stream(!tools.is_empty()))
     }
 
+    async fn settle_tool_boundary(&self) -> Result<ProviderHandoff, ProviderError> {
+        self.interrupt_agent_turn().await
+    }
+
     fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
         crate::diagnostics::ProviderKind::Mythos
     }
 }
 
 impl MythosBridge {
+    /// Interrupt an active full-agent SDK turn, account its final result, and
+    /// tear the sidecar down. The next provider request then starts from Rust's
+    /// fully settled transcript with whatever tool catalog it needs (the budget
+    /// wrap-up uses an empty catalog).
+    async fn interrupt_agent_turn(&self) -> Result<ProviderHandoff, ProviderError> {
+        let mut inner = self.inner.lock().await;
+        if !inner.turn_active && !inner.paused {
+            return Ok(ProviderHandoff::default());
+        }
+
+        let interrupted = if let Some(process) = inner.process.as_mut() {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                interrupt_turn(process, self.cfg.max_budget_usd),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    crate::diagnostics::emit_error(
+                        crate::diagnostics::ErrorKind::BridgeLifecycle,
+                        &[
+                            crate::diagnostics::ErrorStage::Provider,
+                            crate::diagnostics::ErrorStage::BridgeRust,
+                            crate::diagnostics::ErrorStage::BridgePython,
+                            crate::diagnostics::ErrorStage::Sdk,
+                        ],
+                    );
+                    inner.stop().await;
+                    return Err(bridge_error(
+                        "timed out settling the active Mythos provider boundary",
+                    ));
+                }
+            }
+        } else {
+            inner.stop().await;
+            return Ok(ProviderHandoff::default());
+        };
+
+        let (event, refusal) = match interrupted {
+            Ok(result) => result,
+            Err(error) => {
+                inner.stop().await;
+                return Err(error);
+            }
+        };
+        let mut handoff = ProviderHandoff {
+            refusal,
+            cost_cap_usd: self.cfg.max_budget_usd,
+            ..ProviderHandoff::default()
+        };
+        if let Some(BridgeEvent::TurnDone {
+            usage,
+            cost_usd,
+            stop_reason,
+            error_kind,
+            ..
+        }) = event
+        {
+            handoff.usage = usage.unwrap_or_default();
+            handoff.cost_cap = error_kind.as_deref() == Some("cost_cap");
+            if stop_reason.as_deref() == Some("content_filter") {
+                handoff.refusal.get_or_insert_with(unspecified_refusal);
+            }
+            if let Some(cost) = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+                let cap = self.cfg.max_budget_usd;
+                let (delta, warning) = inner.account_cost(cost, cap);
+                record_charge(
+                    self.cfg.ledger.as_ref(),
+                    &self.cfg.profile,
+                    &self.cfg.model,
+                    &self.session_id,
+                    usage,
+                    delta,
+                );
+                handoff.cost_usd = Some(inner.spent_usd);
+                handoff.cost_warning = warning
+                    .zip(cap)
+                    .map(|(percent, cap)| (inner.spent_usd, cap, percent));
+            }
+        }
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::ProviderLifecycle,
+            crate::diagnostics::Fields::provider(
+                crate::diagnostics::ProviderKind::Mythos,
+                crate::diagnostics::ProviderState::Interrupted,
+            )
+            .with_counts(None, None, Some(0))
+            .with_usage(Some(&handoff.usage))
+            .with_cost(handoff.cost_usd, self.cfg.max_budget_usd),
+        );
+        inner.stop().await;
+        Ok(handoff)
+    }
+
     /// Continue the same SDK turn without replaying or saving its tool results.
     pub(crate) async fn continue_saved_chat(
         &self,

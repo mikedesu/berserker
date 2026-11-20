@@ -77,6 +77,7 @@ Verified offline:
 | `--no-debug-log` | explicitly disable the default-on diagnostic journal |
 | `--context-window <TOKENS>` | override context window (0 = unknown, disables auto-compaction) |
 | `--compact-at <TOKENS>` | fold context at N tokens (capped by window ceiling) |
+| `--max-tool-rounds <N>` | tool-bearing model responses per `Agent::run` (default 25; 0 = unlimited; a batch is one round) |
 
 `--redact-style` validates its value: `nope` →
 `Error: unknown --redact-style 'nope' (mask | pseudonym)`.
@@ -107,6 +108,11 @@ scheduled jobs all use `Agent` plus the standard registry built in `build_agent`
 It does not remove `shell`, whose documented redirect/write caveat still applies.
 Bare Mythos sessions persist automatically. Legacy limited Mythos chats are
 promoted to the full-tool transcript path on first resume.
+
+`--max-tool-rounds` is inherited by bare interactive, `chat`, `repl`, `run`,
+`loop`, `hunt`, `resume`, and jobs fired by `schedule run`. Its config equivalent is
+`[agent] max_tool_rounds`; CLI wins. A finite cap denies every later call without
+dispatch and leaves no pending provider tool id before the next assessment or turn.
 
 ## Other runtime behaviors
 

@@ -2622,28 +2622,38 @@ first; only the calls used in `repl.py` are verified.
   unresolved: the full agent still has an undocumented, hard-coded 25-round limit. A round is one
   model response containing one or more tool calls, so it is not an individual-call count; it resets
   for every `Agent::run` (therefore every hunt iteration).
-  - [ ] Add a global, honestly named `--max-tool-rounds <N>` override plus the
+  - [x] Add a global, honestly named `--max-tool-rounds <N>` override plus the
         `[agent] max_tool_rounds` config key: CLI wins over config, the documented default remains
         25, and `0` means no per-run round cap. Apply it to bare interactive, `chat`, `repl`, `run`,
         `resume`, and scheduled agent construction. Show the effective value at startup/in the TUI
         and in diagnostics; document that batched calls consume one round. There must be no second
         hidden project-call limit on the unified full-tool path.
-  - [ ] Make a clean provider boundary an explicit invariant: assessment, the next iteration, user
+  - [x] Make a clean provider boundary an explicit invariant: assessment, the next iteration, user
         continuation, and terminal checkpointing must never begin while the provider owns unanswered
         tool calls. Retain the fail-closed settings-signature guard rather than weakening it.
-  - [ ] At a finite cap, allow no additional tool side effects. If the forced wrap-up requests more
+  - [x] At a finite cap, allow no additional tool side effects. If the forced wrap-up requests more
         tools, return deterministic budget-denied results and boundedly drain to final text, or
         explicitly interrupt/settle the SDK turn and restart a text-only wrap-up from committed
         history. Repeated noncompliance must terminate cleanly with accurate spend and a resumable
         session, never a dangling assistant tool call. With `0`, continue normally until another
         operator-selected/provider/code-owned budget or cancellation ends the run.
-  - [ ] Regress the observed sequence: a pre-d6 hunt reached 25 rounds, reported `turn hit the
+  - [x] Regress the observed sequence: a pre-d6 hunt reached 25 rounds, reported `turn hit the
         tool-step budget`, then the text-only assessment failed with `Mythos provider settings changed
         while tools were pending`. Simulate another tool request during wrap-up and repeated requests;
         assert zero post-cap side effects, no settings-change error, no dangling persisted call, clean
         resume, correct cost reconciliation, and a complete d9a diagnostic trail. Pin CLI/config
         precedence, `0`, large values, all entry points, batch-count semantics, and boundary displays;
         run all offline quality gates and no live model call before a capped operator acceptance hunt.
+        *(Built 2026-11-20: the resolved 25/default, finite, large, and zero/unlimited tool-round
+        budgets now flow through every unified full-tool construction path and are visible in plain,
+        TUI, and JSONL startup state. Post-cap calls are deterministically denied without dispatch;
+        Mythos interrupts and charges the paused SDK turn, clears pending handlers, and replays a
+        tool-free wrap-up from the atomically persisted transcript. Operator cancellation uses the
+        same clean-boundary handoff. The exact 25-round failure shape is covered with an offline fake
+        sidecar, including repeated calls, zero later side effects, durable non-dangling history,
+        assessment and continuation, cost reconciliation, and ordered d9a diagnostics. 514 library +
+        35 binary + 38 Python bridge tests passed; release build, fmt, clippy `-D warnings`, help, and
+        diff checks clean; no live model call.)*
 
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into

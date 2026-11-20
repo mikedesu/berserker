@@ -224,6 +224,11 @@ pub struct Cli {
     #[arg(long = "compact-at", global = true)]
     pub compact_at: Option<u64>,
 
+    /// Maximum tool-bearing model responses per agent run (default 25; 0 =
+    /// unlimited). A response containing a batch of calls consumes one round.
+    #[arg(long = "max-tool-rounds", global = true, value_name = "N")]
+    pub max_tool_rounds: Option<usize>,
+
     /// Color theme: a built-in palette name (`evildojo` | `colorblind`). Overrides
     /// individual role glyphs/colors live in `~/.config/berserker/theme.toml`. Glyph-first,
     /// so output stays readable in monochrome; `NO_COLOR` is still honored.
@@ -481,6 +486,35 @@ mod tests {
             Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "64"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn max_tool_rounds_is_global_for_every_model_facing_entrypoint() {
+        let cases = [
+            vec!["berserker", "--max-tool-rounds", "77"],
+            vec!["berserker", "--max-tool-rounds", "77", "chat", "hi"],
+            vec!["berserker", "--max-tool-rounds", "77", "repl"],
+            vec!["berserker", "--max-tool-rounds", "77", "run", "task"],
+            vec!["berserker", "--max-tool-rounds", "77", "loop", "task"],
+            vec![
+                "berserker",
+                "--max-tool-rounds",
+                "77",
+                "hunt",
+                "--goal",
+                "goal",
+            ],
+            vec!["berserker", "--max-tool-rounds", "77", "resume", "id"],
+            vec!["berserker", "--max-tool-rounds", "77", "schedule", "run"],
+        ];
+        for args in cases {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.max_tool_rounds, Some(77));
+        }
+
+        let unlimited =
+            Cli::try_parse_from(["berserker", "--max-tool-rounds", "0", "run", "task"]).unwrap();
+        assert_eq!(unlimited.max_tool_rounds, Some(0));
     }
 
     #[test]

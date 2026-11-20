@@ -80,6 +80,14 @@ jobs all expose shell, read/write/edit, grep, HTTP, context/compaction, and conf
 optional tools. `--read-only` is the explicit opt-out for `write_file`, `edit_file`,
 and `remember` (the documented shell-redirection caveat still applies).
 
+Each `Agent::run` allows 25 tool-bearing model responses by default. A response
+containing several parallel calls consumes one **tool round**, not one round per call.
+Set `--max-tool-rounds <N>` (or `[agent] max_tool_rounds`) to raise the cap for real
+hunt work; `0` means unlimited. At a finite cap, Berserker permits no further tool
+side effects. If the wrap-up asks for another tool, Berserker settles the pending
+Mythos SDK handlers and restarts from committed history with tools disabled before
+assessment or continuation.
+
 Bare `berserker --mythos` sessions are saved automatically and resume from their
 committed SQLite transcript (and digest) with `berserker --mythos resume <id>`.
 Legacy read-only Mythos text chats are promoted to this full-tool path on first
@@ -156,6 +164,9 @@ run), and automatic journals are retained for 30 days with a 64-file ceiling.
 Budgets for `loop`/`hunt`: `--max-iterations`, `--max-wall 30m`, `--deadline <RFC3339>`,
 `--interval <secs>`.
 
+The independent per-`Agent::run` tool budget is `--max-tool-rounds <N>` (default 25;
+`0` unlimited). In `loop`/`hunt`, it resets for each iteration.
+
 ## Configuration
 
 Resolution precedence is **CLI flag > env var > config file > profile default**. All
@@ -168,6 +179,9 @@ Nothing is created for you.
   [provider]
   profile = "deepseek"        # deepseek | openrouter | openai | local | mythos
   model   = "deepseek-flash"
+
+  [agent]
+  max_tool_rounds = 100       # default 25; 0 = unlimited; batches count as one
 
   [engagement]
   handle  = "your-handle"     # sent as the X-Bug-Bounty self-ID header to targets

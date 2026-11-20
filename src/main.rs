@@ -137,6 +137,7 @@ async fn run() -> Result<()> {
         bb_handle: cli.bb_handle,
         context_window: cli.context_window,
         compact_at: cli.compact_at,
+        max_tool_rounds: cli.max_tool_rounds,
         rate: cli.rate,
         skills_dirs: cli.skills_dir,
         allow_write: cli.allow_write,
@@ -847,14 +848,15 @@ async fn run_agent_repl(
     }
     if !display.quiet {
         eprintln!(
-            "berserker repl — profile={} model={}. Full tools enabled{}. /exit or Ctrl-D to quit, /reset to clear.",
+            "berserker repl — profile={} model={}. Full tools enabled{}. {}. /exit or Ctrl-D to quit, /reset to clear.",
             cfg.profile.as_str(),
             cfg.model,
             if read_only {
                 " (read-only override)"
             } else {
                 ""
-            }
+            },
+            berserker::agent::tool_round_budget_line(cfg.max_tool_rounds),
         );
     }
 
@@ -903,11 +905,16 @@ async fn run_agent_repl(
                     return Err(error.into());
                 }
                 None => {
+                    let handoff =
+                        settle_cancelled_agent(&agent, log.as_mut(), "interactive turn").await;
                     diagnostics::emit(
                         berserker::diagnostics::EventKind::Cancellation,
                         berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
                     );
                     if let Some(log) = log.as_mut() {
+                        if handoff.usage.total_tokens > 0 {
+                            log.log_tokens(&handoff.usage, &cfg.model);
+                        }
                         log.log_harness_note("turn cancelled by operator");
                         log.flush_turn();
                     }
@@ -990,7 +997,7 @@ fn session_status(stop: StopReason) -> SessionStatus {
 async fn report_agent_stop(outcome: &RunOutcome, cost_cap_usd: Option<f64>, notifier: &Notifier) {
     match outcome.stop {
         StopReason::MaxSteps => eprintln!(
-            "[stopped] reached the tool-step budget after {} steps",
+            "[stopped] reached the tool-round budget after {} round(s)",
             outcome.steps
         ),
         StopReason::CostCap => {
@@ -1077,6 +1084,12 @@ async fn run_agent(
     // Decide the display mode up front: it selects the approver (the TUI can't host
     // a stdin prompt, so an `Ask` there is denied — see `build_agent`).
     let use_tui = tui && std::io::stdout().is_terminal();
+    if !use_tui && !display.quiet {
+        eprintln!(
+            "[agent] {}",
+            berserker::agent::tool_round_budget_line(cfg.max_tool_rounds)
+        );
+    }
     // Discover skills once; share them with the agent (the `skill` tool) and the TUI
     // (the slash-command palette lists the same set).
     let discovered = discover_skills(cfg);
@@ -1194,7 +1207,7 @@ async fn run_agent(
             eprintln!("[session] {id} saved — resume with: berserker resume {id}");
         }
         if summary.last_stop == Some(StopReason::MaxSteps) {
-            eprintln!("[stopped] a turn reached the tool-step budget");
+            eprintln!("[stopped] a turn reached the tool-round budget");
         }
         if summary.last_stop == Some(StopReason::CostCap) {
             let reason = cost_stop_line(summary.cost_usd, cost_cap_usd);
@@ -1619,6 +1632,7 @@ fn build_agent(
     };
     let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
         .with_approver(approver)
+        .with_max_tool_rounds(cfg.max_tool_rounds)
         .with_context_window(cfg.context_window)
         .with_compact_at(cfg.compact_at)
         .with_compact_signals(compact_signals);
@@ -1823,6 +1837,12 @@ async fn run_loop_with_store(
     // approver (an `Ask` is blocked → the agent pivots; a raw-mode prompt would
     // corrupt the frame and stall an unattended loop) — see `build_agent`.
     let use_tui = tui && std::io::stdout().is_terminal();
+    if !use_tui && !display.quiet {
+        eprintln!(
+            "[agent] {}",
+            berserker::agent::tool_round_budget_line(cfg.max_tool_rounds)
+        );
+    }
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "loop");
@@ -1961,6 +1981,8 @@ async fn run_loop_with_store(
                 return Err(error.into());
             }
             None => {
+                let handoff = settle_cancelled_agent(&agent, log.as_mut(), "loop iteration").await;
+                total = add_usage(total, &handoff.usage);
                 diagnostics::emit(
                     berserker::diagnostics::EventKind::Cancellation,
                     berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
@@ -1982,7 +2004,7 @@ async fn run_loop_with_store(
             style::line(
                 Role::Dim,
                 &format!(
-                    "[loop] iteration {n} finished ({}, {} step(s))",
+                    "[loop] iteration {n} finished ({}, {} tool round(s))",
                     stop_label(outcome.stop),
                     outcome.steps
                 ),
@@ -1991,7 +2013,7 @@ async fn run_loop_with_store(
         );
         if let Some(log) = log.as_mut() {
             log.log_harness_note(&format!(
-                "[loop] iteration {n} finished ({}, {} step(s))",
+                "[loop] iteration {n} finished ({}, {} tool round(s))",
                 stop_label(outcome.stop),
                 outcome.steps
             ));
@@ -2102,6 +2124,28 @@ async fn run_one_iteration(
     }
 }
 
+/// A canceled agent/assessment future can leave Mythos paused inside an SDK
+/// custom-tool handler. Interrupt it before checkpointing or accepting another
+/// turn; the bridge still records any final charge in the spend ledger.
+async fn settle_cancelled_agent(
+    agent: &Agent<AnyProvider>,
+    mut log: Option<&mut LogSink>,
+    context: &str,
+) -> berserker::provider::ProviderHandoff {
+    match agent.settle_provider_boundary().await {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            let note = format!("{context}: provider cleanup after cancellation failed: {error}");
+            if let Some(log) = log.as_mut() {
+                log.log_harness_note(&note);
+                log.flush_turn();
+            }
+            eprintln!("[cancelled] {note}");
+            berserker::provider::ProviderHandoff::default()
+        }
+    }
+}
+
 /// A one-line summary of the loop's budget for the startup banner.
 fn describe_budget(budget: &Budget, interval: Option<u64>) -> String {
     let mut parts = Vec::new();
@@ -2131,7 +2175,7 @@ fn describe_budget(budget: &Budget, interval: Option<u64>) -> String {
 fn stop_label(stop: StopReason) -> &'static str {
     match stop {
         StopReason::Done => "answered",
-        StopReason::MaxSteps => "hit step budget",
+        StopReason::MaxSteps => "hit tool-round budget",
         StopReason::CostCap => "cost cap reached",
         StopReason::Refused => "model refusal",
     }
@@ -2303,6 +2347,12 @@ async fn run_hunt_with_store(
     // approver (an `Ask` is blocked → the agent pivots; a raw-mode prompt would
     // corrupt the frame and stall an unattended hunt) — see `build_agent`.
     let use_tui = tui && std::io::stdout().is_terminal();
+    if !use_tui && !display.quiet {
+        eprintln!(
+            "[agent] {}",
+            berserker::agent::tool_round_budget_line(cfg.max_tool_rounds)
+        );
+    }
     let discovered = discover_skills(cfg);
     let telegram = connect_telegram(cfg).await;
     let notifier = Notifier::new(telegram.clone(), "hunt");
@@ -2444,6 +2494,9 @@ async fn run_hunt_with_store(
                         return Err(e.into());
                     }
                     None => {
+                        let handoff =
+                            settle_cancelled_agent(&agent, log.as_mut(), "hunt settlement").await;
+                        total = add_usage(total, &handoff.usage);
                         diagnostics::emit(
                             berserker::diagnostics::EventKind::Cancellation,
                             berserker::diagnostics::Fields::new()
@@ -2517,6 +2570,8 @@ async fn run_hunt_with_store(
                 return Err(error.into());
             }
             None => {
+                let handoff = settle_cancelled_agent(&agent, log.as_mut(), "hunt iteration").await;
+                total = add_usage(total, &handoff.usage);
                 diagnostics::emit(
                     berserker::diagnostics::EventKind::Cancellation,
                     berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
@@ -2587,6 +2642,8 @@ async fn run_hunt_with_store(
                 return Err(e.into());
             }
             None => {
+                let handoff = settle_cancelled_agent(&agent, log.as_mut(), "hunt assessment").await;
+                total = add_usage(total, &handoff.usage);
                 diagnostics::emit(
                     berserker::diagnostics::EventKind::Cancellation,
                     berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
@@ -4163,6 +4220,29 @@ mod tests {
 
     struct QuietSink;
     impl EventSink for QuietSink {}
+
+    #[test]
+    fn standard_agent_inherits_the_resolved_tool_round_budget() {
+        let mut cfg = mythos_test_config(None);
+        cfg.max_tool_rounds = 83;
+        let store = Store::open_memory().unwrap();
+        let (agent, _) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(agent.max_tool_rounds(), 83);
+    }
 
     async fn run_d4_file_fixture(read_only: bool, path: &std::path::Path) -> Vec<Message> {
         let cfg = mythos_test_config(None);

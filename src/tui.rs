@@ -2180,6 +2180,10 @@ pub async fn run<P: Provider>(
     }
     app.log = log;
     app.note_diagnostic_status();
+    app.note(
+        Role::Prompt,
+        crate::agent::tool_round_budget_line(agent.max_tool_rounds()),
+    );
     app.commands = slash::build_commands(&skills);
     if !allow_automation {
         app.commands
@@ -2271,6 +2275,9 @@ pub async fn run<P: Provider>(
                 None,
             )
             .await?;
+            if matches!(&turn_end, TurnEnd::Cancelled) {
+                settle_cancelled_agent(agent, &mut app, &mut summary).await;
+            }
             match &turn_end {
                 TurnEnd::Done(o) => {
                     add_usage(&mut summary.usage, &o.usage);
@@ -2284,7 +2291,7 @@ pub async fn run<P: Provider>(
                     summary.refusal = o.refusal.clone();
                     app.note_tokens(&o.usage);
                     if o.stop == StopReason::MaxSteps {
-                        app.note(Role::Error, "turn hit the tool-step budget");
+                        app.note(Role::Error, "turn hit the tool-round budget");
                     }
                     if o.stop == StopReason::CostCap {
                         app.note(Role::Usage, "cost cap reached — stopping, no write-up");
@@ -2394,6 +2401,8 @@ pub async fn run<P: Provider>(
                                     messages.pop();
                                     match assessed {
                                         None => {
+                                            settle_cancelled_agent(agent, &mut app, &mut summary)
+                                                .await;
                                             summary.terminal = Some(LoopTerminal::Blocked(
                                                 "interrupted by operator".to_string(),
                                             ));
@@ -3351,6 +3360,36 @@ fn provider_stop_terminal(stop: StopReason, refusal: Option<&str>) -> Option<Loo
     }
 }
 
+/// A canceled future may leave a stateful provider paused inside custom-tool
+/// handlers. Settle it before the TUI checkpoints the cancellation or accepts a
+/// new instruction, and retain any usage/cost the provider reports on interrupt.
+async fn settle_cancelled_agent<P: Provider>(
+    agent: &Agent<P>,
+    app: &mut App,
+    summary: &mut TurnsSummary,
+) {
+    match agent.settle_provider_boundary().await {
+        Ok(handoff) => {
+            if handoff.usage.total_tokens > 0 {
+                add_usage(&mut summary.usage, &handoff.usage);
+                add_usage(&mut app.usage, &handoff.usage);
+                app.note_tokens(&handoff.usage);
+            }
+            if let Some(cost) = handoff.cost_usd {
+                summary.cost_usd = Some(cost);
+                app.provider_cost_usd = Some(cost);
+            }
+            if let Some(category) = handoff.refusal {
+                summary.refusal = Some(category);
+            }
+        }
+        Err(error) => app.note(
+            Role::Error,
+            format!("provider cleanup after cancellation failed: {error}"),
+        ),
+    }
+}
+
 fn diagnostic_loop_stop(terminal: &LoopTerminal) -> crate::diagnostics::StopKind {
     match terminal {
         LoopTerminal::Done => crate::diagnostics::StopKind::Done,
@@ -3660,6 +3699,16 @@ mod tests {
         assert_eq!(app.activity[0].0, Role::ToolCall);
         assert_eq!(app.activity[1].0, Role::Ok);
         assert_eq!(app.context, Some((10, Some(800), 1000)));
+    }
+
+    #[test]
+    fn tool_round_budget_startup_note_distinguishes_finite_and_unlimited() {
+        let mut app = App::new();
+        app.note(Role::Prompt, crate::agent::tool_round_budget_line(25));
+        app.note(Role::Prompt, crate::agent::tool_round_budget_line(0));
+        assert!(app.activity[0].1.contains("max 25 per run"));
+        assert!(app.activity[0].1.contains("batches count as one"));
+        assert!(app.activity[1].1.contains("unlimited per run"));
     }
 
     #[test]

@@ -158,7 +158,7 @@ impl ToolSpec {
 }
 
 /// Whether the model may call tools this turn. `None` forces a text-only answer
-/// (used for the loop's wrap-up turn at the step budget).
+/// (used for the loop's wrap-up turn at the tool-round budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolChoice {
     Auto,
@@ -180,6 +180,25 @@ pub struct Usage {
     /// DeepSeek-specific: prompt tokens not in cache (full price).
     #[serde(default)]
     pub prompt_cache_miss_tokens: u64,
+}
+
+/// Provider state recovered while forcing a clean boundary after a capped or
+/// cancelled turn.
+///
+/// Most HTTP-compatible providers are already settled once their response
+/// stream ends, so their default handoff is empty. Stateful providers (Mythos)
+/// use this to interrupt an SDK turn that is paused inside tool handlers while
+/// preserving any final usage, spend, cap, or refusal signal.
+#[derive(Debug, Default)]
+pub struct ProviderHandoff {
+    pub usage: Usage,
+    /// Run-cumulative spend after the interrupted turn, when reported.
+    pub cost_usd: Option<f64>,
+    pub cost_cap_usd: Option<f64>,
+    /// A cost warning crossed while settling: `(spent, cap, percent)`.
+    pub cost_warning: Option<(f64, f64, u32)>,
+    pub cost_cap: bool,
+    pub refusal: Option<String>,
 }
 
 /// Why the model stopped generating this turn.
@@ -297,6 +316,15 @@ pub trait Provider: Send + Sync {
         tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError>;
 
+    /// End any stateful provider turn that still owns unanswered tool calls.
+    ///
+    /// The agent invokes this after refusing a post-budget request, or after a
+    /// caller drops an in-flight run on cancellation. Implementations must leave
+    /// the next request at a clean provider boundary.
+    async fn settle_tool_boundary(&self) -> Result<ProviderHandoff, ProviderError> {
+        Ok(ProviderHandoff::default())
+    }
+
     /// Coarse provider family for the privacy-safe diagnostic journal. Custom
     /// and test providers use the HTTP-compatible default unless overridden.
     fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
@@ -345,6 +373,13 @@ impl Provider for AnyProvider {
             AnyProvider::Mythos(provider) => {
                 provider.chat_stream(messages, tools, tool_choice).await
             }
+        }
+    }
+
+    async fn settle_tool_boundary(&self) -> Result<ProviderHandoff, ProviderError> {
+        match self {
+            AnyProvider::OpenAi(provider) => provider.settle_tool_boundary().await,
+            AnyProvider::Mythos(provider) => provider.settle_tool_boundary().await,
         }
     }
 

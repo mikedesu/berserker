@@ -59,7 +59,11 @@ and its source references. Resuming restores the SDK's prior spend, which
 berserker subtracts when recording new charges.
 
 On cancellation, berserker sends `interrupt`, collects any reported charge,
-and closes the SDK client. The transcript retains completed exchanges.
+and closes the SDK client. The transcript retains completed exchanges. The same
+clean boundary is enforced at Berserker's tool-round cap: a post-cap call is never
+executed, the paused SDK turn is interrupted and charged, and the wrap-up restarts
+from the settled Rust transcript with an empty tool catalog. Assessment or user
+continuation therefore never inherits unanswered SDK tool handlers.
 
 `tool_result` answers one `tool_call` frame by the sidecar-minted `call_id`. It
 is delivered immediately (not queued behind the blocked turn) and resolves the

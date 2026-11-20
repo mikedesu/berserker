@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
+use crate::agent::DEFAULT_MAX_TOOL_ROUNDS;
 use crate::provider::{DEFAULT_EFFORT, EFFORT_LEVELS, Profile};
 
 /// Fully-resolved runtime configuration.
@@ -52,6 +53,9 @@ pub struct Config {
     /// Token threshold at which context is folded (capped by the window ceiling);
     /// `0` = unset (fold only at the ceiling).
     pub compact_at: u64,
+    /// Tool-bearing model responses allowed per `Agent::run`. Batched calls
+    /// consume one round; `0` removes this per-run cap.
+    pub max_tool_rounds: usize,
     /// Directories scanned for `SKILL.md` skills (see [`crate::skills`]). The union
     /// of `--skills-dir`, `$BERSERKER_SKILLS_DIR` (colon-separated), and
     /// `[skills].dirs`, deduped. Empty ⇒ the `skill` tool is not registered.
@@ -118,6 +122,8 @@ pub struct FileConfig {
     pub telegram: TelegramFile,
     #[serde(default)]
     pub prompt: PromptFile,
+    #[serde(default)]
+    pub agent: AgentFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -189,6 +195,12 @@ pub struct PromptFile {
     pub project_context: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentFile {
+    /// Per-run tool-round cap; `0` = unlimited.
+    pub max_tool_rounds: Option<usize>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -203,6 +215,8 @@ pub struct Overrides {
     pub bb_handle: Option<String>,
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
+    /// `--max-tool-rounds <N>`; `0` = unlimited.
+    pub max_tool_rounds: Option<usize>,
     pub rate: Option<f64>,
     /// `--skills-dir` (repeatable); unioned with env + file dirs during resolution.
     pub skills_dirs: Vec<PathBuf>,
@@ -353,6 +367,13 @@ impl Config {
             .or(file.provider.compact_at)
             .unwrap_or_else(|| profile.default_compact_at());
 
+        // One tool-bearing model response is one round even when it contains a
+        // batch. CLI > file > documented default; 0 deliberately means no cap.
+        let max_tool_rounds = cli
+            .max_tool_rounds
+            .or(file.agent.max_tool_rounds)
+            .unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+
         // Skill dirs are **additive** (unlike scope's replace): a skill is a
         // capability, so every configured source contributes. Union CLI (`--skills-dir`)
         // + env (`$BERSERKER_SKILLS_DIR`, colon-separated) + file (`[skills].dirs`),
@@ -482,6 +503,7 @@ impl Config {
             rate,
             context_window,
             compact_at,
+            max_tool_rounds,
             skills_dirs,
             allow_write,
             slayer,
@@ -550,6 +572,40 @@ mod tests {
         assert_eq!(cfg.base_url, "https://api.deepseek.com");
         assert_eq!(cfg.model, "deepseek-flash");
         assert!(cfg.api_key.is_none());
+        assert_eq!(cfg.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
+    }
+
+    #[test]
+    fn tool_round_budget_cli_overrides_file_and_zero_means_unlimited() {
+        let file = FileConfig {
+            agent: AgentFile {
+                max_tool_rounds: Some(64),
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.max_tool_rounds, 64);
+
+        let file = FileConfig {
+            agent: AgentFile {
+                max_tool_rounds: Some(64),
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(
+            file,
+            |_| None,
+            Overrides {
+                max_tool_rounds: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.max_tool_rounds, 0);
+
+        let parsed: FileConfig = toml::from_str("[agent]\nmax_tool_rounds = 1000000\n").unwrap();
+        let cfg = Config::resolve(parsed, |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.max_tool_rounds, 1_000_000);
     }
 
     #[test]
