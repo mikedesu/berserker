@@ -30,6 +30,10 @@ use berserker::agent::{
 use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
 use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
+use berserker::diagnostics::{
+    self, CommandKind as DiagnosticCommand, Destination as DiagnosticDestination, ErrorKind,
+    ErrorStage, StopKind as DiagnosticStop,
+};
 use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
 use berserker::pricing;
@@ -73,10 +77,24 @@ fn main() -> Result<()> {
     berserker::tui::set_local_offset(
         time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
     );
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run());
+    match &result {
+        Ok(()) => diagnostics::finish(DiagnosticStop::Done),
+        Err(_) => {
+            diagnostics::emit_error(
+                ErrorKind::Unknown,
+                &[ErrorStage::Process, ErrorStage::Orchestrator],
+            );
+            diagnostics::finish(DiagnosticStop::Failed);
+            if let Some(status) = diagnostics::status() {
+                eprintln!("[debug] {}", status.startup_line());
+            }
+        }
+    }
+    result
 }
 
 async fn run() -> Result<()> {
@@ -88,6 +106,18 @@ async fn run() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(command) = diagnostic_command(&cli.command) {
+        let destination = if cli.no_debug_log {
+            DiagnosticDestination::Disabled
+        } else if let Some(path) = &cli.debug_log {
+            DiagnosticDestination::Explicit(path.clone())
+        } else {
+            DiagnosticDestination::Automatic
+        };
+        let status = diagnostics::initialize(destination, command, cli.redacted)
+            .context("initializing diagnostic journal")?;
+        eprintln!("[debug] {}", status.startup_line());
+    }
     // `--mythos` / `--deepseek` are sugar in one clap group with `--profile`
     // (mutually exclusive), so at most one of these is set.
     let profile = if cli.mythos {
@@ -631,6 +661,32 @@ fn banner_wanted(cmd: &Option<Commands>) -> bool {
     )
 }
 
+/// Commands that can contact a model get a default-on diagnostic journal.
+/// Read-only utility subcommands deliberately do not create one.
+fn diagnostic_command(command: &Option<Commands>) -> Option<DiagnosticCommand> {
+    match command {
+        None => Some(DiagnosticCommand::Interactive),
+        Some(Commands::Chat { .. }) => Some(DiagnosticCommand::Chat),
+        Some(Commands::Repl) => Some(DiagnosticCommand::Repl),
+        Some(Commands::Run { .. }) => Some(DiagnosticCommand::Run),
+        Some(Commands::Loop { .. }) => Some(DiagnosticCommand::Loop),
+        Some(Commands::Hunt { .. }) => Some(DiagnosticCommand::Hunt),
+        Some(Commands::Resume { .. }) => Some(DiagnosticCommand::Resume),
+        Some(Commands::Schedule {
+            action: ScheduleCmd::Run { .. },
+        }) => Some(DiagnosticCommand::ScheduleDaemon),
+        Some(
+            Commands::Sessions
+            | Commands::Spend { .. }
+            | Commands::Sandbox
+            | Commands::Parked
+            | Commands::Findings { .. }
+            | Commands::Prompt { .. }
+            | Commands::Schedule { .. },
+        ) => None,
+    }
+}
+
 /// Whether this invocation will run the full-screen TUI, which renders the startup
 /// banner inside its own conversation pane. Used to suppress the pre-alt-screen stderr
 /// banner for those runs — otherwise it shows twice: once in-pane, and again on the
@@ -786,6 +842,9 @@ async fn run_agent_repl(
         Some(path) => Some(LogSink::open(path, channel.clone(), &cfg.model)?),
         None => None,
     };
+    if let Some(log) = log.as_mut() {
+        log_diagnostic_status(log);
+    }
     if !display.quiet {
         eprintln!(
             "berserker repl — profile={} model={}. Full tools enabled{}. /exit or Ctrl-D to quit, /reset to clear.",
@@ -808,6 +867,7 @@ async fn run_agent_repl(
     loop {
         if pending_turn {
             pending_turn = false;
+            diagnostics::begin_phase(berserker::diagnostics::Phase::Work, None);
             let mut sink = TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
             let outcome = if let Some(log) = log.as_mut() {
                 let mut tee = TeeSink {
@@ -815,21 +875,47 @@ async fn run_agent_repl(
                     log,
                 };
                 tokio::select! {
-                    result = agent.run(&mut messages, &mut tee) => Some(result?),
+                    result = agent.run(&mut messages, &mut tee) => Some(result),
                     _ = tokio::signal::ctrl_c() => None,
                 }
             } else {
                 tokio::select! {
-                    result = agent.run(&mut messages, &mut sink) => Some(result?),
+                    result = agent.run(&mut messages, &mut sink) => Some(result),
                     _ = tokio::signal::ctrl_c() => None,
                 }
             };
             sink.finish();
-            let Some(outcome) = outcome else {
-                if !display.quiet {
-                    eprintln!("[cancelled]");
+            let outcome = match outcome {
+                Some(Ok(outcome)) => outcome,
+                Some(Err(error)) => {
+                    diagnostics::emit_error(
+                        ErrorKind::Agent,
+                        &[
+                            ErrorStage::Orchestrator,
+                            ErrorStage::Agent,
+                            ErrorStage::Provider,
+                        ],
+                    );
+                    if let Some(log) = log.as_mut() {
+                        log.log_harness_note(&format!("turn failed: {error}"));
+                        log.flush_turn();
+                    }
+                    return Err(error.into());
                 }
-                continue;
+                None => {
+                    diagnostics::emit(
+                        berserker::diagnostics::EventKind::Cancellation,
+                        berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
+                    );
+                    if let Some(log) = log.as_mut() {
+                        log.log_harness_note("turn cancelled by operator");
+                        log.flush_turn();
+                    }
+                    if !display.quiet {
+                        eprintln!("[cancelled]");
+                    }
+                    continue;
+                }
             };
             if let Some(log) = log.as_mut() {
                 log.log_tokens(&outcome.usage, &cfg.model);
@@ -964,6 +1050,9 @@ async fn run_agent(
         Some(p) => Some(LogSink::open(p, channel.clone(), &cfg.model)?),
         None => None,
     };
+    if let Some(log) = log.as_mut() {
+        log_diagnostic_status(log);
+    }
     if let Some(l) = log.as_mut()
         && let Some(last) = messages.last()
         && last.role == "user"
@@ -1131,18 +1220,38 @@ async fn run_agent(
         return Ok(());
     }
 
+    diagnostics::begin_phase(berserker::diagnostics::Phase::Work, None);
     let mut sink = TtySink::new(display, channel).with_notifier(run_notifier.clone());
     // Tee the loop through the log when one is open (so the plain CLI sink and the
     // transcript get the same events); otherwise drive the display sink directly.
-    let outcome = match log.as_mut() {
+    let result = match log.as_mut() {
         Some(l) => {
             let mut tee = TeeSink {
                 display: &mut sink,
                 log: l,
             };
-            agent.run(&mut messages, &mut tee).await?
+            agent.run(&mut messages, &mut tee).await
         }
-        None => agent.run(&mut messages, &mut sink).await?,
+        None => agent.run(&mut messages, &mut sink).await,
+    };
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            sink.finish();
+            diagnostics::emit_error(
+                ErrorKind::Agent,
+                &[
+                    ErrorStage::Orchestrator,
+                    ErrorStage::Agent,
+                    ErrorStage::Provider,
+                ],
+            );
+            if let Some(log) = log.as_mut() {
+                log.log_harness_note(&format!("turn failed: {error}"));
+                log.flush_turn();
+            }
+            return Err(error.into());
+        }
     };
     sink.finish();
     if let Some(l) = log.as_mut() {
@@ -1699,6 +1808,9 @@ async fn run_loop_with_store(
         Some(p) => Some(LogSink::open(p, channel.clone(), &cfg.model)?),
         None => None,
     };
+    if let Some(log) = log.as_mut() {
+        log_diagnostic_status(log);
+    }
     if let Some(l) = log.as_mut() {
         l.log_user(&task);
     }
@@ -1793,6 +1905,7 @@ async fn run_loop_with_store(
             break Terminal::Exhausted(hit);
         }
         let n = tracker.iterations() + 1;
+        diagnostics::begin_phase(berserker::diagnostics::Phase::Work, Some(n));
         eprintln!(
             "{}",
             style::line(
@@ -1801,6 +1914,9 @@ async fn run_loop_with_store(
                 stderr_color()
             )
         );
+        if let Some(log) = log.as_mut() {
+            log.log_harness_note(&format!("[loop] iteration {n}"));
+        }
 
         // Fold in any operator messages the background Telegram poller queued (5g-iii)
         // as user turns before this iteration runs. Content goes to the model (full
@@ -1818,17 +1934,44 @@ async fn run_loop_with_store(
         // A fresh sink per iteration (its buffers/flags start clean each pass).
         let mut sink = TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
         // Run one iteration, racing Ctrl-C so the operator can stop mid-run.
-        let outcome = {
+        let iteration = {
             let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
             tokio::pin!(fut);
             tokio::select! {
-                res = &mut fut => res?,
-                _ = tokio::signal::ctrl_c() => {
-                    break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
-                }
+                res = &mut fut => Some(res),
+                _ = tokio::signal::ctrl_c() => None,
             }
         };
         sink.finish();
+        let outcome = match iteration {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(error)) => {
+                diagnostics::emit_error(
+                    ErrorKind::Agent,
+                    &[
+                        ErrorStage::Orchestrator,
+                        ErrorStage::Agent,
+                        ErrorStage::Provider,
+                    ],
+                );
+                if let Some(log) = log.as_mut() {
+                    log.log_harness_note(&format!("[loop] iteration {n} failed: {error}"));
+                    log.flush_turn();
+                }
+                return Err(error.into());
+            }
+            None => {
+                diagnostics::emit(
+                    berserker::diagnostics::EventKind::Cancellation,
+                    berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
+                );
+                if let Some(log) = log.as_mut() {
+                    log.log_harness_note("[loop] interrupted by operator (Ctrl-C)");
+                    log.flush_turn();
+                }
+                break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+            }
+        };
         total = add_usage(total, &outcome.usage);
         if let Some(l) = log.as_mut() {
             l.log_tokens(&outcome.usage, &cfg.model);
@@ -1846,6 +1989,13 @@ async fn run_loop_with_store(
                 stderr_color()
             )
         );
+        if let Some(log) = log.as_mut() {
+            log.log_harness_note(&format!(
+                "[loop] iteration {n} finished ({}, {} step(s))",
+                stop_label(outcome.stop),
+                outcome.steps
+            ));
+        }
 
         tracker.complete_iteration();
 
@@ -1903,6 +2053,7 @@ async fn finalize_loop(
     notifier: &Notifier,
     send_notification: bool,
 ) {
+    emit_autonomy_terminal(terminal);
     if let Err(e) = store.set_status(id, autonomy_session_status(terminal, false)) {
         tracing::warn!(error = %e, "failed to finalize loop session status");
     }
@@ -2004,6 +2155,13 @@ fn refusal_stop_line(category: Option<&str>) -> String {
         "[refusal] model refused (category: {}) — stopping; never rerouted",
         category.unwrap_or("unspecified")
     )
+}
+
+fn log_diagnostic_status(log: &mut LogSink) {
+    if let Some(status) = diagnostics::status() {
+        log.log_harness_note(&status.startup_line());
+        log.flush_turn();
+    }
 }
 
 /// Sum two usage tallies (the loop reports a session-cumulative total).
@@ -2131,6 +2289,9 @@ async fn run_hunt_with_store(
         Some(p) => Some(LogSink::open(p, channel.clone(), &cfg.model)?),
         None => None,
     };
+    if let Some(log) = log.as_mut() {
+        log_diagnostic_status(log);
+    }
     if let Some(l) = log.as_mut() {
         l.log_user(&seed);
     }
@@ -2233,6 +2394,10 @@ async fn run_hunt_with_store(
         // stop. The branch always breaks after, so settlement runs at most once.
         if let Some(hit) = tracker.hit() {
             if tracker.iterations() > 0 {
+                diagnostics::begin_phase(
+                    berserker::diagnostics::Phase::Settlement,
+                    Some(tracker.iterations() + 1),
+                );
                 eprintln!(
                     "{}",
                     style::line(
@@ -2263,14 +2428,41 @@ async fn run_hunt_with_store(
                             l.flush_turn();
                         }
                     }
-                    Some(Err(e)) => return Err(e.into()),
-                    None => {} // interrupted during settlement — stop anyway
+                    Some(Err(e)) => {
+                        diagnostics::emit_error(
+                            ErrorKind::Agent,
+                            &[
+                                ErrorStage::Orchestrator,
+                                ErrorStage::Agent,
+                                ErrorStage::Provider,
+                            ],
+                        );
+                        if let Some(log) = log.as_mut() {
+                            log.log_harness_note(&format!("[hunt] settlement call failed: {e}"));
+                            log.flush_turn();
+                        }
+                        return Err(e.into());
+                    }
+                    None => {
+                        diagnostics::emit(
+                            berserker::diagnostics::EventKind::Cancellation,
+                            berserker::diagnostics::Fields::new()
+                                .with_stop(DiagnosticStop::Cancelled),
+                        );
+                        if let Some(log) = log.as_mut() {
+                            log.log_harness_note(
+                                "[hunt] settlement interrupted by operator (Ctrl-C)",
+                            );
+                            log.flush_turn();
+                        }
+                    } // interrupted during settlement — stop anyway
                 }
             }
             break Terminal::Exhausted(hit);
         }
 
         let n = tracker.iterations() + 1;
+        diagnostics::begin_phase(berserker::diagnostics::Phase::Work, Some(n));
         eprintln!(
             "{}",
             style::line(
@@ -2279,6 +2471,9 @@ async fn run_hunt_with_store(
                 stderr_color()
             )
         );
+        if let Some(log) = log.as_mut() {
+            log.log_harness_note(&format!("[hunt] iteration {n}"));
+        }
 
         // Fold in any operator messages the background Telegram poller queued (5g-iii)
         // as user turns before this iteration runs (full fidelity to the model; only a
@@ -2295,17 +2490,44 @@ async fn run_hunt_with_store(
 
         // One iteration toward the goal, racing Ctrl-C.
         let mut sink = TtySink::new(display, channel.clone()).with_notifier(notifier.clone());
-        let outcome = {
+        let iteration = {
             let fut = run_one_iteration(&agent, &mut messages, &mut sink, log.as_mut());
             tokio::pin!(fut);
             tokio::select! {
-                res = &mut fut => res?,
-                _ = tokio::signal::ctrl_c() => {
-                    break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
-                }
+                res = &mut fut => Some(res),
+                _ = tokio::signal::ctrl_c() => None,
             }
         };
         sink.finish();
+        let outcome = match iteration {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(error)) => {
+                diagnostics::emit_error(
+                    ErrorKind::Agent,
+                    &[
+                        ErrorStage::Orchestrator,
+                        ErrorStage::Agent,
+                        ErrorStage::Provider,
+                    ],
+                );
+                if let Some(log) = log.as_mut() {
+                    log.log_harness_note(&format!("[hunt] iteration {n} failed: {error}"));
+                    log.flush_turn();
+                }
+                return Err(error.into());
+            }
+            None => {
+                diagnostics::emit(
+                    berserker::diagnostics::EventKind::Cancellation,
+                    berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
+                );
+                if let Some(log) = log.as_mut() {
+                    log.log_harness_note("[hunt] interrupted by operator (Ctrl-C)");
+                    log.flush_turn();
+                }
+                break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+            }
+        };
         total = add_usage(total, &outcome.usage);
         if let Some(l) = log.as_mut() {
             l.log_tokens(&outcome.usage, &cfg.model);
@@ -2326,6 +2548,7 @@ async fn run_hunt_with_store(
         // kept OUT of the persisted transcript (pushed then popped, recorded
         // nowhere). Race Ctrl-C so a long call can be interrupted.
         messages.push(Message::user(autonomy::ASSESSMENT_REQUEST.to_string()));
+        diagnostics::begin_phase(berserker::diagnostics::Phase::Assessment, Some(n));
         let assess = {
             let fut = agent.complete_text(messages.as_slice());
             tokio::pin!(fut);
@@ -2348,8 +2571,32 @@ async fn run_hunt_with_store(
                 }
                 outcome.content
             }
-            Some(Err(e)) => return Err(e.into()),
-            None => break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into()),
+            Some(Err(e)) => {
+                diagnostics::emit_error(
+                    ErrorKind::Assessment,
+                    &[
+                        ErrorStage::Orchestrator,
+                        ErrorStage::Agent,
+                        ErrorStage::Provider,
+                    ],
+                );
+                if let Some(log) = log.as_mut() {
+                    log.log_harness_note(&format!("[hunt] assessment call failed: {e}"));
+                    log.flush_turn();
+                }
+                return Err(e.into());
+            }
+            None => {
+                diagnostics::emit(
+                    berserker::diagnostics::EventKind::Cancellation,
+                    berserker::diagnostics::Fields::new().with_stop(DiagnosticStop::Cancelled),
+                );
+                if let Some(log) = log.as_mut() {
+                    log.log_harness_note("[hunt] assessment interrupted by operator (Ctrl-C)");
+                    log.flush_turn();
+                }
+                break 'outer Terminal::Blocked("interrupted by operator (Ctrl-C)".into());
+            }
         };
         let parsed = autonomy::parse_assessment(&assessment_text);
         report_assessment(parsed.as_ref(), &channel, log.as_mut());
@@ -2373,7 +2620,7 @@ async fn run_hunt_with_store(
         let verdict_line = format!("[hunt] {}", describe_verdict(&verdict));
         eprintln!("{}", style::line(Role::Dim, &verdict_line, stderr_color()));
         if let Some(l) = log.as_mut() {
-            l.log_note(&verdict_line);
+            l.log_harness_note(&verdict_line);
         }
 
         // Notify the operator when the engine banks new evidence-backed finding(s).
@@ -2485,16 +2732,16 @@ fn report_assessment(
     }
     if let Some(l) = log {
         match assessment {
-            None => l.log_note("[hunt] assessment unparseable — treating as continue"),
+            None => l.log_harness_note("[hunt] assessment unparseable — treating as continue"),
             Some(a) => {
-                l.log_note(&format!(
+                l.log_harness_note(&format!(
                     "[hunt] assessment status={status:?} findings={n} progress={progress}",
                     status = a.status,
                     n = a.findings.len(),
                     progress = a.progress.trim(),
                 ));
                 for f in &a.findings {
-                    l.log_note(&format!(
+                    l.log_harness_note(&format!(
                         "[finding] {} — {}",
                         f.title.trim(),
                         f.evidence.trim()
@@ -2528,6 +2775,7 @@ async fn finalize_hunt(
     notifier: &Notifier,
     send_notification: bool,
 ) {
+    emit_autonomy_terminal(terminal);
     let status = autonomy_session_status(terminal, true);
     if let Err(e) = store.set_status(id, status) {
         tracing::warn!(error = %e, "failed to finalize hunt session status");
@@ -2568,6 +2816,26 @@ fn autonomy_session_status(terminal: Option<&Terminal>, hunt: bool) -> SessionSt
         }
         _ => SessionStatus::Running,
     }
+}
+
+fn emit_autonomy_terminal(terminal: Option<&Terminal>) {
+    let stop = match terminal {
+        Some(Terminal::Done) => DiagnosticStop::Done,
+        Some(Terminal::Exhausted(BudgetHit::Cost)) => DiagnosticStop::CostCap,
+        Some(Terminal::Exhausted(_)) => DiagnosticStop::Budget,
+        Some(Terminal::Blocked(reason)) if reason.starts_with("model refusal:") => {
+            DiagnosticStop::Refused
+        }
+        Some(Terminal::Blocked(reason)) if reason.contains("interrupted by operator") => {
+            DiagnosticStop::Cancelled
+        }
+        Some(Terminal::Blocked(_)) => DiagnosticStop::Blocked,
+        None => DiagnosticStop::Blocked,
+    };
+    diagnostics::emit(
+        berserker::diagnostics::EventKind::Finish,
+        berserker::diagnostics::Fields::new().with_stop(stop),
+    );
 }
 
 /// Load the editable system-prompt body and the persistent-memory layer from
@@ -3076,6 +3344,10 @@ async fn fire_due_job_with<F>(
             );
         }
         Err(e) => {
+            diagnostics::emit_error(
+                ErrorKind::Configuration,
+                &[ErrorStage::Orchestrator, ErrorStage::Provider],
+            );
             eprintln!(
                 "{}",
                 style::line(
@@ -4593,6 +4865,33 @@ mod tests {
                     })
             ));
         }
+    }
+
+    #[test]
+    fn diagnostics_are_defaulted_only_for_model_facing_commands() {
+        assert_eq!(
+            diagnostic_command(&None),
+            Some(DiagnosticCommand::Interactive)
+        );
+        assert_eq!(
+            diagnostic_command(&Some(Commands::Chat {
+                prompt: "hello".into(),
+            })),
+            Some(DiagnosticCommand::Chat)
+        );
+        assert_eq!(diagnostic_command(&Some(Commands::Sessions)), None);
+        assert_eq!(
+            diagnostic_command(&Some(Commands::Schedule {
+                action: ScheduleCmd::Run { tick: 30 },
+            })),
+            Some(DiagnosticCommand::ScheduleDaemon)
+        );
+        assert_eq!(
+            diagnostic_command(&Some(Commands::Schedule {
+                action: ScheduleCmd::List,
+            })),
+            None
+        );
     }
 
     #[test]

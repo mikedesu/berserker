@@ -458,19 +458,60 @@ impl<P: Provider> Agent<P> {
     /// One text-only, non-tool provider call, collecting the content. `None` on
     /// error or empty output — a failed compaction must not abort the run.
     async fn summarize(&self, ctx: &[Message]) -> Option<String> {
+        let provider_kind = self.provider.diagnostic_kind();
+        let system = ctx
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or("");
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::AgentRequest,
+            crate::diagnostics::Fields::provider(
+                provider_kind,
+                crate::diagnostics::ProviderState::Requesting,
+            )
+            .with_counts(Some(ctx.len()), Some(0), None)
+            .with_fingerprints(system.as_bytes(), b"[]"),
+        );
         let mut stream = match self.provider.chat_stream(ctx, &[], ToolChoice::None).await {
             Ok(s) => s,
             Err(e) => {
+                crate::diagnostics::emit_provider_error(provider_kind, &e);
                 tracing::warn!(error = %e, "compaction summary request failed");
                 return None;
             }
         };
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::ProviderLifecycle,
+            crate::diagnostics::Fields::provider(
+                provider_kind,
+                crate::diagnostics::ProviderState::Streaming,
+            ),
+        );
         let mut out = String::new();
         while let Some(ev) = stream.next().await {
             match ev {
                 Ok(StreamEvent::Content(c)) => out.push_str(&c),
+                Ok(StreamEvent::Usage(usage)) => crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Usage,
+                    crate::diagnostics::Fields::new().with_usage(Some(&usage)),
+                ),
+                Ok(StreamEvent::Cost {
+                    spent_usd, cap_usd, ..
+                }) => crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Usage,
+                    crate::diagnostics::Fields::new().with_cost(Some(spent_usd), cap_usd),
+                ),
+                Ok(StreamEvent::Context { used, window }) => crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Context,
+                    crate::diagnostics::Fields::new().with_context(used, window),
+                ),
+                Ok(StreamEvent::Finish(finish)) => crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Finish,
+                    crate::diagnostics::Fields::new().with_finish(diagnostic_finish(&finish), None),
+                ),
                 Ok(_) => {}
                 Err(e) => {
+                    crate::diagnostics::emit_provider_error(provider_kind, &e);
                     tracing::warn!(error = %e, "compaction summary stream error");
                     return None;
                 }
@@ -520,6 +561,10 @@ impl<P: Provider> Agent<P> {
                 let new_tokens = context::estimate_message(&wrapped);
                 self.store_fold(b, Some(wrapped));
                 let after = estimate_now(messages, b, new_tokens, None, 0, system_tokens);
+                crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Compaction,
+                    crate::diagnostics::Fields::new().with_compaction(n, context::estimate(&text)),
+                );
                 FoldReport {
                     folded: n,
                     before,
@@ -542,6 +587,7 @@ impl<P: Provider> Agent<P> {
         sink: &mut dyn EventSink,
     ) -> Result<RunOutcome, AgentError> {
         let specs = self.tools.specs();
+        let provider_kind = self.provider.diagnostic_kind();
         let native = self.protocol == ToolProtocol::Native;
         // The system message: editable body + non-removable safety tails, plus
         // (in the prompted protocol) a text tool catalog. Prepended to every
@@ -559,6 +605,20 @@ impl<P: Provider> Agent<P> {
         let system_tokens = context::estimate(&system_text);
         let system_message = Message::system(system_text);
         let tools_arg: &[ToolSpec] = if native { &specs } else { &[] };
+        let tool_fingerprint = serde_json::to_vec(&specs).unwrap_or_default();
+        crate::diagnostics::ensure_correlation();
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::AgentRunStarted,
+            crate::diagnostics::Fields::provider(
+                provider_kind,
+                crate::diagnostics::ProviderState::Requesting,
+            )
+            .with_counts(Some(messages.len()), Some(specs.len()), None)
+            .with_fingerprints(
+                system_message.content.as_deref().unwrap_or("").as_bytes(),
+                &tool_fingerprint,
+            ),
+        );
 
         let mut steps = 0usize;
         let mut usage = Usage::default();
@@ -581,6 +641,9 @@ impl<P: Provider> Agent<P> {
             // At the step budget, force a final text-only turn (the wrap-up).
             let wrap_up = steps >= self.max_steps;
             if wrap_up {
+                if steps == self.max_steps {
+                    crate::diagnostics::transition_phase(crate::diagnostics::Phase::WrapUp);
+                }
                 self.push_recorded(
                     messages,
                     Message::user(
@@ -594,6 +657,7 @@ impl<P: Provider> Agent<P> {
             } else {
                 ToolChoice::Auto
             };
+            crate::diagnostics::set_tool_round(steps);
 
             // Estimate context use every iteration and publish it for the
             // `context_usage` tool (the model can't see the display-only `[context]`
@@ -635,6 +699,11 @@ impl<P: Provider> Agent<P> {
                         self.store_fold(covers, digest.clone());
                         last_usage = None; // folded request is smaller; re-anchor next turn
                         sink.on_compaction(n, context::estimate(&text));
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::Compaction,
+                            crate::diagnostics::Fields::new()
+                                .with_compaction(n, context::estimate(&text)),
+                        );
                         let used = estimate_now(
                             messages,
                             covers,
@@ -672,6 +741,18 @@ impl<P: Provider> Agent<P> {
 
             // If the provider still rejects the context as too long (our heuristic
             // under-counted, or the window is unknown), trim harder and retry once.
+            crate::diagnostics::emit(
+                crate::diagnostics::EventKind::AgentRequest,
+                crate::diagnostics::Fields::provider(
+                    provider_kind,
+                    crate::diagnostics::ProviderState::Requesting,
+                )
+                .with_counts(Some(full.len()), Some(tools_arg.len()), None)
+                .with_fingerprints(
+                    system_message.content.as_deref().unwrap_or("").as_bytes(),
+                    &tool_fingerprint,
+                ),
+            );
             let mut stream = match self.provider.chat_stream(&full, tools_arg, choice).await {
                 Ok(s) => s,
                 Err(e) if e.is_context_overflow() => {
@@ -681,13 +762,35 @@ impl<P: Provider> Agent<P> {
                         sink.on_trim(dropped);
                     }
                     tracing::warn!(dropped, "provider rejected context as too long; retrying");
-                    self.provider.chat_stream(&full, tools_arg, choice).await?
+                    match self.provider.chat_stream(&full, tools_arg, choice).await {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            crate::diagnostics::emit_provider_error(provider_kind, &error);
+                            return Err(error.into());
+                        }
+                    }
                 }
-                Err(e) => return Err(e.into()),
+                Err(error) => {
+                    crate::diagnostics::emit_provider_error(provider_kind, &error);
+                    return Err(error.into());
+                }
             };
+            crate::diagnostics::emit(
+                crate::diagnostics::EventKind::ProviderLifecycle,
+                crate::diagnostics::Fields::provider(
+                    provider_kind,
+                    crate::diagnostics::ProviderState::Streaming,
+                ),
+            );
             let mut builder = TurnBuilder::new();
             while let Some(event) = stream.next().await {
-                let event = event?;
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => {
+                        crate::diagnostics::emit_provider_error(provider_kind, &error);
+                        return Err(error.into());
+                    }
+                };
                 match &event {
                     StreamEvent::Reasoning(text) => sink.on_reasoning(text),
                     StreamEvent::Content(text) => sink.on_content(text),
@@ -697,12 +800,20 @@ impl<P: Provider> Agent<P> {
                         warning_percent,
                     } => {
                         cost_usd = Some(*spent_usd);
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::Usage,
+                            crate::diagnostics::Fields::new().with_cost(Some(*spent_usd), *cap_usd),
+                        );
                         sink.on_cost(*spent_usd, *cap_usd);
                         if let Some(percent) = warning_percent {
                             sink.on_cost_warning(*spent_usd, cap_usd.unwrap_or(0.0), *percent);
                         }
                     }
                     StreamEvent::Context { used, window } => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::Context,
+                            crate::diagnostics::Fields::new().with_context(*used, *window),
+                        );
                         // Mythos reports the latest individual SDK request.
                         // It supersedes the pre-request estimate for display,
                         // but never drives Rust compaction (the SDK owns that).
@@ -717,6 +828,13 @@ impl<P: Provider> Agent<P> {
                 builder.push(&event);
             }
             let turn = builder.build();
+            crate::diagnostics::emit(
+                crate::diagnostics::EventKind::Finish,
+                crate::diagnostics::Fields::new()
+                    .with_finish(diagnostic_finish(&turn.finish), None)
+                    .with_usage(turn.usage.as_ref())
+                    .with_cost(cost_usd, None),
+            );
             if let Some(u) = turn.usage {
                 usage = add_usage(usage, u);
                 // Surface the turn's running total so a live display can price it
@@ -732,24 +850,28 @@ impl<P: Provider> Agent<P> {
             // partial turn. A cost cap must resume from the previous boundary;
             // a refusal is surfaced as-is and never rerouted.
             if turn.finish == FinishReason::CostCap {
-                return Ok(RunOutcome {
+                let outcome = RunOutcome {
                     final_text: turn.content,
                     steps,
                     stop: StopReason::CostCap,
                     usage,
                     cost_usd,
                     refusal: None,
-                });
+                };
+                diagnose_outcome(&outcome);
+                return Ok(outcome);
             }
             if let Some(category) = refusal.take() {
-                return Ok(RunOutcome {
+                let outcome = RunOutcome {
                     final_text: turn.content,
                     steps,
                     stop: StopReason::Refused,
                     usage,
                     cost_usd,
                     refusal: Some(category),
-                });
+                };
+                diagnose_outcome(&outcome);
+                return Ok(outcome);
             }
 
             let native_tool_turn = native && !turn.tool_calls.is_empty() && !wrap_up;
@@ -765,33 +887,61 @@ impl<P: Provider> Agent<P> {
             }
 
             if wrap_up {
-                return Ok(RunOutcome {
+                let outcome = RunOutcome {
                     final_text: turn.content,
                     steps,
                     stop: StopReason::MaxSteps,
                     usage,
                     cost_usd,
                     refusal: None,
-                });
+                };
+                diagnose_outcome(&outcome);
+                return Ok(outcome);
             }
 
             if native {
                 if turn.tool_calls.is_empty() {
-                    return Ok(RunOutcome {
+                    let outcome = RunOutcome {
                         final_text: turn.content,
                         steps,
                         stop: StopReason::Done,
                         usage,
                         cost_usd,
                         refusal: None,
-                    });
+                    };
+                    diagnose_outcome(&outcome);
+                    return Ok(outcome);
                 }
+                let diagnostic_names = turn
+                    .tool_calls
+                    .iter()
+                    .map(|call| diagnostic_tool_name(&call.function.name, &specs))
+                    .collect::<Vec<_>>();
+                crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::ToolBatch,
+                    crate::diagnostics::Fields::new()
+                        .with_counts(
+                            None,
+                            Some(turn.tool_calls.len()),
+                            Some(turn.tool_calls.len()),
+                        )
+                        .with_tool_batch(
+                            diagnostic_names.iter().map(String::as_str),
+                            turn.tool_calls.iter().map(|call| call.id.as_str()),
+                        ),
+                );
                 // Keep the entire native exchange private until tools finish.
                 // Cancellation therefore leaves neither memory nor SQLite with a
                 // pending assistant tool id.
                 let mut exchange = Vec::with_capacity(turn.tool_calls.len() + 1);
                 exchange.push(turn.to_message());
                 exchange.extend(self.run_tool_calls(&turn.tool_calls, sink).await);
+                crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::ToolResultsSettled,
+                    crate::diagnostics::Fields::new()
+                        .with_result_count(turn.tool_calls.len())
+                        .with_counts(None, None, Some(0)),
+                );
                 let exchange_start = messages.len();
                 messages.extend(exchange);
                 self.recorder
@@ -800,16 +950,25 @@ impl<P: Provider> Agent<P> {
                 // Prompted protocol: the call (if any) is parsed from the text.
                 match crate::prompt::parse_prompted_call(&turn.content) {
                     None => {
-                        return Ok(RunOutcome {
+                        let outcome = RunOutcome {
                             final_text: turn.content,
                             steps,
                             stop: StopReason::Done,
                             usage,
                             cost_usd,
                             refusal: None,
-                        });
+                        };
+                        diagnose_outcome(&outcome);
+                        return Ok(outcome);
                     }
                     Some(call) => {
+                        let diagnostic_name = diagnostic_tool_name(&call.function.name, &specs);
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::ToolBatch,
+                            crate::diagnostics::Fields::new()
+                                .with_counts(None, Some(1), Some(1))
+                                .with_tool_batch([diagnostic_name.as_str()], [call.id.as_str()]),
+                        );
                         let outcome = match self.decide(&call, sink).await {
                             Authz::Run => self.execute_one(&call).await,
                             Authz::Blocked(reason) => CallOutcome::Denied(reason),
@@ -820,6 +979,12 @@ impl<P: Provider> Agent<P> {
                         self.push_recorded(
                             messages,
                             Message::user(format!("[tool:{} result]\n{text}", call.function.name)),
+                        );
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::ToolResultsSettled,
+                            crate::diagnostics::Fields::new()
+                                .with_result_count(1)
+                                .with_counts(None, None, Some(0)),
                         );
                     }
                 }
@@ -859,20 +1024,53 @@ impl<P: Provider> Agent<P> {
         messages: &[Message],
         mut sink: Option<&mut dyn EventSink>,
     ) -> Result<TextOutcome, AgentError> {
+        let provider_kind = self.provider.diagnostic_kind();
+        crate::diagnostics::ensure_correlation();
         let mut full = Vec::with_capacity(messages.len() + 1);
-        full.push(Message::system(self.system.render()));
+        let system = self.system.render();
+        full.push(Message::system(system.clone()));
         full.extend_from_slice(messages);
-        let mut stream = self
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::AgentRequest,
+            crate::diagnostics::Fields::provider(
+                provider_kind,
+                crate::diagnostics::ProviderState::Requesting,
+            )
+            .with_counts(Some(full.len()), Some(0), None)
+            .with_fingerprints(system.as_bytes(), b"[]"),
+        );
+        let mut stream = match self
             .provider
             .chat_stream(&full, &[], ToolChoice::None)
-            .await?;
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                crate::diagnostics::emit_provider_error(provider_kind, &error);
+                return Err(error.into());
+            }
+        };
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::ProviderLifecycle,
+            crate::diagnostics::Fields::provider(
+                provider_kind,
+                crate::diagnostics::ProviderState::Streaming,
+            ),
+        );
         let mut out = String::new();
         let mut usage = Usage::default();
         let mut finish = FinishReason::Stop;
         let mut cost_usd = None;
         let mut refusal = None;
         while let Some(event) = stream.next().await {
-            match event? {
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    crate::diagnostics::emit_provider_error(provider_kind, &error);
+                    return Err(error.into());
+                }
+            };
+            match event {
                 StreamEvent::Content(text) => out.push_str(&text),
                 StreamEvent::Usage(u) => usage = u,
                 StreamEvent::Cost {
@@ -889,6 +1087,10 @@ impl<P: Provider> Agent<P> {
                     }
                 }
                 StreamEvent::Context { used, window } => {
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Context,
+                        crate::diagnostics::Fields::new().with_context(used, window),
+                    );
                     if let Some(sink) = sink.as_deref_mut() {
                         sink.on_context(used, None, window);
                     }
@@ -905,13 +1107,21 @@ impl<P: Provider> Agent<P> {
         } else {
             StopReason::Done
         };
-        Ok(TextOutcome {
+        let outcome = TextOutcome {
             content: out,
             usage,
             stop,
             cost_usd,
             refusal,
-        })
+        };
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::Finish,
+            crate::diagnostics::Fields::new()
+                .with_finish(diagnostic_finish(&finish), Some(diagnostic_stop(stop)))
+                .with_usage(Some(&outcome.usage))
+                .with_cost(outcome.cost_usd, None),
+        );
+        Ok(outcome)
     }
 
     /// Authorize each call, execute the allowed ones concurrently, then append
@@ -1023,6 +1233,47 @@ impl<P: Provider> Agent<P> {
             ),
         }
     }
+}
+
+fn diagnostic_finish(reason: &FinishReason) -> crate::diagnostics::FinishKind {
+    match reason {
+        FinishReason::Stop => crate::diagnostics::FinishKind::Stop,
+        FinishReason::ToolCalls => crate::diagnostics::FinishKind::ToolCalls,
+        FinishReason::Length => crate::diagnostics::FinishKind::Length,
+        FinishReason::ContentFilter => crate::diagnostics::FinishKind::ContentFilter,
+        FinishReason::CostCap => crate::diagnostics::FinishKind::CostCap,
+        FinishReason::Other(_) => crate::diagnostics::FinishKind::Other,
+    }
+}
+
+fn diagnostic_tool_name(name: &str, specs: &[ToolSpec]) -> String {
+    if specs.iter().any(|spec| spec.function.name == name) {
+        name.to_string()
+    } else {
+        format!(
+            "unknown-{}",
+            crate::diagnostics::opaque_id(name).trim_start_matches("sha256:")
+        )
+    }
+}
+
+fn diagnostic_stop(reason: StopReason) -> crate::diagnostics::StopKind {
+    match reason {
+        StopReason::Done => crate::diagnostics::StopKind::Done,
+        StopReason::MaxSteps => crate::diagnostics::StopKind::MaxToolRounds,
+        StopReason::CostCap => crate::diagnostics::StopKind::CostCap,
+        StopReason::Refused => crate::diagnostics::StopKind::Refused,
+    }
+}
+
+fn diagnose_outcome(outcome: &RunOutcome) {
+    crate::diagnostics::emit(
+        crate::diagnostics::EventKind::Finish,
+        crate::diagnostics::Fields::new()
+            .with_stop(diagnostic_stop(outcome.stop))
+            .with_usage(Some(&outcome.usage))
+            .with_cost(outcome.cost_usd, None),
+    );
 }
 
 /// Estimated size of the next request given the fold state. With a valid anchor

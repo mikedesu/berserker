@@ -278,6 +278,13 @@ struct Process {
 impl Inner {
     async fn stop(&mut self) {
         if let Some(mut process) = self.process.take() {
+            crate::diagnostics::emit(
+                crate::diagnostics::EventKind::ProviderLifecycle,
+                crate::diagnostics::Fields::provider(
+                    crate::diagnostics::ProviderKind::Mythos,
+                    crate::diagnostics::ProviderState::Stopped,
+                ),
+            );
             let _ = process.stdin.shutdown().await;
             let _ = process.child.kill().await;
             let _ = process.child.wait().await;
@@ -308,6 +315,11 @@ impl Inner {
             return Err(bridge_error("Mythos cost cap exhausted"));
         }
         let mut child = spawn_sidecar(cfg)?;
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::BridgeEvent,
+            crate::diagnostics::Fields::bridge(crate::diagnostics::BridgeEventKind::Spawned)
+                .with_counts(None, Some(tools.len()), Some(0)),
+        );
         let stdin = child
             .stdin
             .take()
@@ -339,13 +351,34 @@ impl Inner {
         send(&mut process, &init).await?;
 
         let resumed = if cfg.text_chat {
-            match read_event(&mut process).await? {
-                BridgeEvent::Ready { resumed } => resumed,
-                BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
-                _ => {
-                    return Err(bridge_error(
-                        "expected the saved Mythos chat bridge to acknowledge init",
-                    ));
+            loop {
+                match read_event(&mut process).await? {
+                    BridgeEvent::Diagnostic {
+                        event,
+                        tool_names,
+                        call_ids,
+                        pending_count,
+                        resumed,
+                        fatal,
+                        ..
+                    } => record_bridge_diagnostic(
+                        event,
+                        &tool_names,
+                        &call_ids,
+                        pending_count,
+                        resumed,
+                        fatal,
+                    ),
+                    BridgeEvent::Ready { resumed } => {
+                        record_bridge_event(crate::diagnostics::BridgeEventKind::Ready);
+                        break resumed;
+                    }
+                    BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
+                    _ => {
+                        return Err(bridge_error(
+                            "expected the saved Mythos chat bridge to acknowledge init",
+                        ));
+                    }
                 }
             }
         } else {
@@ -421,6 +454,22 @@ async fn interrupt_turn(
         match read_event(process).await {
             Ok(done @ BridgeEvent::TurnDone { .. }) => return Ok((Some(done), refusal)),
             Ok(BridgeEvent::Refusal { category }) => refusal = Some(category),
+            Ok(BridgeEvent::Diagnostic {
+                event,
+                tool_names,
+                call_ids,
+                pending_count,
+                resumed,
+                fatal,
+                ..
+            }) => record_bridge_diagnostic(
+                event,
+                &tool_names,
+                &call_ids,
+                pending_count,
+                resumed,
+                fatal,
+            ),
             // Carry a refusal even if the SDK closes the stream before reporting cost.
             Ok(BridgeEvent::Error { .. }) | Err(_) => return Ok((None, refusal)),
             _ => {}
@@ -608,6 +657,22 @@ enum BridgeEvent {
         #[serde(default)]
         count: u32,
     },
+    Diagnostic {
+        event: BridgeDiagnosticCode,
+        #[serde(default)]
+        tool_names: Vec<String>,
+        #[serde(default)]
+        call_ids: Vec<String>,
+        #[serde(default)]
+        pending_count: Option<u64>,
+        #[serde(default)]
+        resumed: Option<bool>,
+        #[serde(default)]
+        fatal: Option<bool>,
+        #[serde(default)]
+        #[serde(rename = "error_kind")]
+        _error_kind: Option<String>,
+    },
     Refusal {
         #[serde(default = "unspecified_refusal")]
         category: String,
@@ -631,6 +696,85 @@ enum BridgeEvent {
         #[serde(default)]
         fatal: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BridgeDiagnosticCode {
+    Initialized,
+    TurnStarted,
+    ToolBatch,
+    ToolResultReceived,
+    TurnResult,
+    InterruptRequested,
+    Interrupted,
+    Closing,
+    Closed,
+    Error,
+    Eof,
+}
+
+impl BridgeDiagnosticCode {
+    fn public(self) -> crate::diagnostics::BridgeEventKind {
+        use crate::diagnostics::BridgeEventKind;
+        match self {
+            Self::Initialized => BridgeEventKind::Initialized,
+            Self::TurnStarted => BridgeEventKind::TurnStarted,
+            Self::ToolBatch => BridgeEventKind::ToolBatch,
+            Self::ToolResultReceived => BridgeEventKind::ToolResultReceived,
+            Self::TurnResult => BridgeEventKind::TurnResult,
+            Self::InterruptRequested => BridgeEventKind::InterruptRequested,
+            Self::Interrupted => BridgeEventKind::Interrupted,
+            Self::Closing => BridgeEventKind::Closing,
+            Self::Closed => BridgeEventKind::Closed,
+            Self::Error => BridgeEventKind::Error,
+            Self::Eof => BridgeEventKind::Eof,
+        }
+    }
+}
+
+fn record_bridge_event(event: crate::diagnostics::BridgeEventKind) {
+    crate::diagnostics::emit(
+        crate::diagnostics::EventKind::BridgeEvent,
+        crate::diagnostics::Fields::bridge(event),
+    );
+}
+
+fn record_bridge_diagnostic(
+    event: BridgeDiagnosticCode,
+    tool_names: &[String],
+    call_ids: &[String],
+    pending_count: Option<u64>,
+    resumed: Option<bool>,
+    fatal: Option<bool>,
+) {
+    let mut fields = crate::diagnostics::Fields::bridge(event.public())
+        .with_counts(
+            None,
+            Some(tool_names.len()),
+            pending_count.map(|n| n as usize),
+        )
+        .with_tool_batch(
+            tool_names.iter().map(String::as_str),
+            call_ids.iter().map(String::as_str),
+        );
+    if let Some(resumed) = resumed {
+        fields = fields.with_resumed(resumed);
+    }
+    if let Some(fatal) = fatal {
+        fields = fields.with_fatal(fatal);
+    }
+    crate::diagnostics::emit(crate::diagnostics::EventKind::BridgeEvent, fields);
+    if matches!(event, BridgeDiagnosticCode::Error) {
+        crate::diagnostics::emit_error(
+            crate::diagnostics::ErrorKind::BridgeLifecycle,
+            &[
+                crate::diagnostics::ErrorStage::BridgeRust,
+                crate::diagnostics::ErrorStage::BridgePython,
+                crate::diagnostics::ErrorStage::Sdk,
+            ],
+        );
+    }
 }
 
 fn unspecified_refusal() -> String {
@@ -686,6 +830,10 @@ impl Provider for MythosBridge {
             .await?;
         Ok(self.response_stream(!tools.is_empty()))
     }
+
+    fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
+        crate::diagnostics::ProviderKind::Mythos
+    }
 }
 
 impl MythosBridge {
@@ -724,6 +872,11 @@ impl MythosBridge {
             let mut assistant_text = String::new();
             let mut tool_index: u32 = 0;
             let mut segment_calls: Vec<String> = Vec::new();
+            // Presence is diagnostically useful; one metadata row per streamed
+            // chunk is not. Long answers can contain thousands of deltas and
+            // would otherwise crowd the causal boundaries out of the journal.
+            let mut saw_text_delta = false;
+            let mut saw_thinking_delta = false;
             loop {
                 let event = {
                     let mut guard = inner.lock().await;
@@ -736,15 +889,30 @@ impl MythosBridge {
 
                 match event {
                     Ok(BridgeEvent::TextDelta { text }) => {
+                        if !saw_text_delta {
+                            record_bridge_event(crate::diagnostics::BridgeEventKind::TextDelta);
+                            saw_text_delta = true;
+                        }
                         if !text_chat {
                             assistant_text.push_str(&text);
                         }
                         yield StreamEvent::Content(text);
                     }
                     Ok(BridgeEvent::ThinkingDelta { text }) => {
+                        if !saw_thinking_delta {
+                            record_bridge_event(crate::diagnostics::BridgeEventKind::ThinkingDelta);
+                            saw_thinking_delta = true;
+                        }
                         yield StreamEvent::Reasoning(text);
                     }
                     Ok(BridgeEvent::Context { used, window }) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::BridgeEvent,
+                            crate::diagnostics::Fields::bridge(
+                                crate::diagnostics::BridgeEventKind::Context,
+                            )
+                            .with_context(used, window),
+                        );
                         // The sidecar already rejects zero/unknown windows and
                         // malformed counters. Keep one defensive check at the
                         // typed boundary so no fabricated percentage escapes.
@@ -753,6 +921,13 @@ impl MythosBridge {
                         }
                     }
                     Ok(BridgeEvent::ToolCall { call_id, name, arguments }) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::BridgeEvent,
+                            crate::diagnostics::Fields::bridge(
+                                crate::diagnostics::BridgeEventKind::ToolCall,
+                            )
+                            .with_tool_batch([name.as_str()], [call_id.as_str()]),
+                        );
                         if text_chat {
                             if !tools_advertised || !is_saved_chat_tool(&name) {
                                 Err(bridge_error("unexpected tool call in saved Mythos chat"))?;
@@ -771,6 +946,13 @@ impl MythosBridge {
                         tool_index += 1;
                     }
                     Ok(BridgeEvent::ToolsPending { count }) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::BridgeEvent,
+                            crate::diagnostics::Fields::bridge(
+                                crate::diagnostics::BridgeEventKind::ToolsPending,
+                            )
+                            .with_counts(None, None, Some(count as usize)),
+                        );
                         let mut guard = inner.lock().await;
                         if segment_calls.is_empty() || segment_calls.len() != count as usize {
                             if !text_chat {
@@ -783,11 +965,38 @@ impl MythosBridge {
                         guard.turn_active = false;
                         guard.paused = true;
                         guard.pending_calls = std::mem::take(&mut segment_calls);
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::ProviderLifecycle,
+                            crate::diagnostics::Fields::provider(
+                                crate::diagnostics::ProviderKind::Mythos,
+                                crate::diagnostics::ProviderState::PausedForTools,
+                            )
+                            .with_counts(None, None, Some(guard.pending_calls.len())),
+                        );
                         yield StreamEvent::Finish(FinishReason::ToolCalls);
                         return;
                     }
                     Ok(BridgeEvent::Refusal { category }) => {
+                        record_bridge_event(crate::diagnostics::BridgeEventKind::Refusal);
                         yield StreamEvent::Refusal { category };
+                    }
+                    Ok(BridgeEvent::Diagnostic {
+                        event,
+                        tool_names,
+                        call_ids,
+                        pending_count,
+                        resumed,
+                        fatal,
+                        ..
+                    }) => {
+                        record_bridge_diagnostic(
+                            event,
+                            &tool_names,
+                            &call_ids,
+                            pending_count,
+                            resumed,
+                            fatal,
+                        );
                     }
                     Ok(BridgeEvent::TurnDone {
                         usage,
@@ -797,6 +1006,14 @@ impl MythosBridge {
                         error,
                         error_kind,
                     }) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::BridgeEvent,
+                            crate::diagnostics::Fields::bridge(
+                                crate::diagnostics::BridgeEventKind::TurnDone,
+                            )
+                            .with_usage(usage.as_ref())
+                            .with_cost(cost_usd, cap),
+                        );
                         tracing::debug!(
                             cost_usd = ?cost_usd,
                             stop_reason = ?stop_reason,
@@ -806,6 +1023,13 @@ impl MythosBridge {
                         guard.turn_active = false;
                         guard.paused = false;
                         guard.pending_calls.clear();
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::ProviderLifecycle,
+                            crate::diagnostics::Fields::provider(
+                                crate::diagnostics::ProviderKind::Mythos,
+                                crate::diagnostics::ProviderState::Settled,
+                            ),
+                        );
 
                         // Cumulative SDK cost -> run-cumulative spend, 50/80
                         // warnings, and one ledger row for this turn's delta.
@@ -866,6 +1090,21 @@ impl MythosBridge {
                         return;
                     }
                     Ok(BridgeEvent::Error { message, fatal }) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::BridgeEvent,
+                            crate::diagnostics::Fields::bridge(
+                                crate::diagnostics::BridgeEventKind::Error,
+                            )
+                            .with_fatal(fatal),
+                        );
+                        crate::diagnostics::emit_error(
+                            crate::diagnostics::ErrorKind::BridgeProtocol,
+                            &[
+                                crate::diagnostics::ErrorStage::Provider,
+                                crate::diagnostics::ErrorStage::BridgeRust,
+                                crate::diagnostics::ErrorStage::BridgePython,
+                            ],
+                        );
                         let mut guard = inner.lock().await;
                         guard.stop().await;
                         let suffix = if fatal { " (sidecar exited)" } else { "" };
@@ -877,6 +1116,7 @@ impl MythosBridge {
                         Err(err)?;
                     }
                     Ok(BridgeEvent::Ready { .. }) => {
+                        record_bridge_event(crate::diagnostics::BridgeEventKind::Ready);
                         Err(bridge_error("unexpected Mythos bridge init acknowledgement"))?;
                     }
                 }
@@ -924,12 +1164,28 @@ impl Inner {
         // A dropped stream means the previous turn never finished; its session
         // state cannot be trusted, so start over.
         if self.turn_active {
+            crate::diagnostics::emit(
+                crate::diagnostics::EventKind::Restart,
+                crate::diagnostics::Fields::provider(
+                    crate::diagnostics::ProviderKind::Mythos,
+                    crate::diagnostics::ProviderState::Restarting,
+                ),
+            );
             self.stop().await;
         }
         let fresh = self.process.is_none()
             || self.system_prompt != system_prompt
             || self.installed_tools.as_deref() != Some(tools_sig.as_str());
         if fresh {
+            if self.process.is_some() {
+                crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Restart,
+                    crate::diagnostics::Fields::provider(
+                        crate::diagnostics::ProviderKind::Mythos,
+                        crate::diagnostics::ProviderState::Restarting,
+                    ),
+                );
+            }
             let resume = self.resume.take().filter(|(_, history)| {
                 convo.len() == history.len() + 1 && prefix_matches(history, &convo)
             });
@@ -1172,6 +1428,28 @@ mod tests {
         cfg.context_window = 1_000_000;
         cfg.command = Some(vec!["python3".into(), path.display().to_string()]);
         cfg
+    }
+
+    #[test]
+    fn sanitized_bridge_diagnostic_event_parses_without_a_payload_field() {
+        let raw = r#"{"type":"diagnostic","event":"tool_batch","tool_names":["shell"],"call_ids":["mythos-c1"],"pending_count":1}"#;
+        let event: BridgeEvent = serde_json::from_str(raw).unwrap();
+        match event {
+            BridgeEvent::Diagnostic {
+                event: BridgeDiagnosticCode::ToolBatch,
+                tool_names,
+                call_ids,
+                pending_count,
+                ..
+            } => {
+                assert_eq!(tool_names, ["shell"]);
+                assert_eq!(call_ids, ["mythos-c1"]);
+                assert_eq!(pending_count, Some(1));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(!raw.contains("arguments"));
+        assert!(!raw.contains("result"));
     }
 
     async fn collect(provider: &MythosBridge, messages: &[Message]) -> Vec<StreamEvent> {

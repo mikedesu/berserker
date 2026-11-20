@@ -442,6 +442,10 @@ pub struct App {
     paste_capsules: Vec<PasteCapsule>,
     /// Monotonic per-App id used to make capsule markers unambiguous within a draft.
     next_paste_capsule_id: u64,
+    /// Last diagnostic writer health shown in the alternate screen. A mid-run
+    /// disk failure/cap transition is surfaced once instead of disappearing on
+    /// stderr behind the TUI.
+    diagnostic_availability: Option<crate::diagnostics::Availability>,
 }
 
 /// A fresh, plainly-styled multi-line input with a placeholder.
@@ -487,6 +491,7 @@ impl Default for App {
             history_draft: String::new(),
             paste_capsules: Vec::new(),
             next_paste_capsule_id: 1,
+            diagnostic_availability: None,
         }
     }
 }
@@ -629,6 +634,7 @@ impl App {
             UiEvent::Usage(u) => self.turn_usage = u,
             UiEvent::ProviderCost { spent_usd } => self.provider_cost_usd = Some(spent_usd),
         }
+        self.refresh_diagnostic_status();
     }
 
     fn append_conv(&mut self, kind: ConvKind, text: &str) {
@@ -695,7 +701,61 @@ impl App {
     }
 
     fn note(&mut self, role: Role, text: impl Into<String>) {
-        self.act(role, text.into());
+        let text = text.into();
+        if let Some(log) = self.log.as_mut() {
+            log.log_harness_note(&text);
+        }
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::HarnessNote,
+            crate::diagnostics::Fields::new(),
+        );
+        self.act(role, text);
+        self.refresh_diagnostic_status();
+    }
+
+    /// Surface the default diagnostic destination inside the alternate screen.
+    /// The stderr startup line is hidden while the TUI owns the terminal.
+    fn note_diagnostic_status(&mut self) {
+        let Some(status) = crate::diagnostics::status() else {
+            return;
+        };
+        self.note_diagnostic_status_value(status);
+    }
+
+    fn note_diagnostic_status_value(&mut self, status: crate::diagnostics::Status) {
+        let role = match status.availability {
+            crate::diagnostics::Availability::Active
+            | crate::diagnostics::Availability::Disabled => Role::Dim,
+            crate::diagnostics::Availability::Unavailable
+            | crate::diagnostics::Availability::WriteFailed
+            | crate::diagnostics::Availability::Capped => Role::Error,
+        };
+        self.diagnostic_availability = Some(status.availability);
+        self.note(role, status.startup_line());
+    }
+
+    fn refresh_diagnostic_status(&mut self) {
+        let Some(status) = crate::diagnostics::status() else {
+            return;
+        };
+        if self.diagnostic_availability == Some(status.availability) {
+            return;
+        }
+        self.diagnostic_availability = Some(status.availability);
+        if !matches!(
+            status.availability,
+            crate::diagnostics::Availability::WriteFailed
+                | crate::diagnostics::Availability::Capped
+                | crate::diagnostics::Availability::Unavailable
+        ) {
+            return;
+        }
+        let line = status.startup_line();
+        if let Some(log) = self.log.as_mut() {
+            log.log_harness_note(&line);
+            log.flush_turn();
+        }
+        self.act(Role::Error, line);
     }
 
     fn note_tokens(&mut self, u: &Usage) {
@@ -2119,6 +2179,7 @@ pub async fn run<P: Provider>(
         app.provider_cost_usd = Some(0.0);
     }
     app.log = log;
+    app.note_diagnostic_status();
     app.commands = slash::build_commands(&skills);
     if !allow_automation {
         app.commands
@@ -2193,6 +2254,13 @@ pub async fn run<P: Provider>(
         if pending_turn {
             pending_turn = false;
             app.mode = Mode::Running;
+            let phase = if hunt_settle_hit.is_some() {
+                crate::diagnostics::Phase::Settlement
+            } else {
+                crate::diagnostics::Phase::Work
+            };
+            let iteration = auto_active.then_some(tracker.iterations() + 1);
+            crate::diagnostics::begin_phase(phase, iteration);
             guard.draw(&app)?;
             let turn_end = wait_for_turn(
                 agent.run(messages, &mut sink),
@@ -2233,6 +2301,11 @@ pub async fn run<P: Provider>(
                     app.log_turn_end(Some(&o.usage));
                 }
                 TurnEnd::Cancelled => {
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Cancellation,
+                        crate::diagnostics::Fields::new()
+                            .with_stop(crate::diagnostics::StopKind::Cancelled),
+                    );
                     app.turn_usage = Usage::default();
                     app.note(Role::Blocked, "turn cancelled by operator");
                     // Keep roles alternating for the next request.
@@ -2244,6 +2317,14 @@ pub async fn run<P: Provider>(
                     app.log_turn_end(None);
                 }
                 TurnEnd::Failed => {
+                    crate::diagnostics::emit_error(
+                        crate::diagnostics::ErrorKind::Agent,
+                        &[
+                            crate::diagnostics::ErrorStage::Orchestrator,
+                            crate::diagnostics::ErrorStage::Agent,
+                            crate::diagnostics::ErrorStage::Provider,
+                        ],
+                    );
                     app.turn_usage = Usage::default();
                     // Error already surfaced in the activity pane; flush the log.
                     app.log_turn_end(None);
@@ -2296,6 +2377,10 @@ pub async fn run<P: Provider>(
                                     messages.push(Message::user(
                                         crate::autonomy::ASSESSMENT_REQUEST.to_string(),
                                     ));
+                                    crate::diagnostics::begin_phase(
+                                        crate::diagnostics::Phase::Assessment,
+                                        Some(tracker.iterations()),
+                                    );
                                     let assessed = assess_or_interrupt(
                                         agent,
                                         messages.as_slice(),
@@ -2314,6 +2399,14 @@ pub async fn run<P: Provider>(
                                             ));
                                         }
                                         Some(Err(e)) => {
+                                            crate::diagnostics::emit_error(
+                                                crate::diagnostics::ErrorKind::Assessment,
+                                                &[
+                                                    crate::diagnostics::ErrorStage::Orchestrator,
+                                                    crate::diagnostics::ErrorStage::Agent,
+                                                    crate::diagnostics::ErrorStage::Provider,
+                                                ],
+                                            );
                                             app.note(
                                                 Role::Error,
                                                 format!("assessment call failed: {e}"),
@@ -2579,6 +2672,20 @@ pub async fn run<P: Provider>(
                     Some(LoopTerminal::Blocked(r)) => r.clone(),
                     _ => "finished".to_string(),
                 };
+                if let Some(terminal) = summary.terminal.as_ref() {
+                    let stop = diagnostic_loop_stop(terminal);
+                    if stop == crate::diagnostics::StopKind::Cancelled {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::Cancellation,
+                            crate::diagnostics::Fields::new().with_stop(stop),
+                        );
+                    }
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Finish,
+                        crate::diagnostics::Fields::new().with_stop(stop),
+                    );
+                }
+                crate::diagnostics::transition_phase(crate::diagnostics::Phase::Idle);
                 notifier
                     .send(crate::tools::telegram::NotifyEvent::Ended {
                         reason: reason.clone(),
@@ -2884,6 +2991,7 @@ pub async fn run_mythos_chat(
     app.model = cfg.model;
     app.provider_cost_usd = Some(0.0);
     app.log = cfg.log;
+    app.note_diagnostic_status();
     app.mode = Mode::Idle;
     app.commands = chat_commands();
     if let Some(path) = &cfg.history_path {
@@ -3243,6 +3351,21 @@ fn provider_stop_terminal(stop: StopReason, refusal: Option<&str>) -> Option<Loo
     }
 }
 
+fn diagnostic_loop_stop(terminal: &LoopTerminal) -> crate::diagnostics::StopKind {
+    match terminal {
+        LoopTerminal::Done => crate::diagnostics::StopKind::Done,
+        LoopTerminal::Exhausted(BudgetHit::Cost) => crate::diagnostics::StopKind::CostCap,
+        LoopTerminal::Exhausted(_) => crate::diagnostics::StopKind::Budget,
+        LoopTerminal::Blocked(reason) if reason.starts_with("model refusal:") => {
+            crate::diagnostics::StopKind::Refused
+        }
+        LoopTerminal::Blocked(reason) if reason.contains("interrupted by operator") => {
+            crate::diagnostics::StopKind::Cancelled
+        }
+        LoopTerminal::Blocked(_) => crate::diagnostics::StopKind::Blocked,
+    }
+}
+
 /// Run the hunt self-assessment (a text-only [`Agent::complete_text`] call) while
 /// keeping the TUI responsive: Ctrl-C/Esc interrupts (→ `None`), scroll/resize
 /// still redraw. Returns the provider result, or `None` if the operator stopped.
@@ -3537,6 +3660,45 @@ mod tests {
         assert_eq!(app.activity[0].0, Role::ToolCall);
         assert_eq!(app.activity[1].0, Role::Ok);
         assert_eq!(app.context, Some((10, Some(800), 1000)));
+    }
+
+    #[test]
+    fn diagnostic_path_survives_the_alternate_screen_and_reaches_human_log() {
+        let transcript = std::env::temp_dir().join(format!(
+            "bsk-diag-tui-transcript-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let journal = std::path::PathBuf::from("/tmp/bsk-fixture-debug.jsonl");
+        let channel = Arc::new(RedactionChannel::disabled());
+        let mut app = App::new();
+        app.log = Some(LogSink::open(&transcript, channel, "fixture-model").unwrap());
+        app.note_diagnostic_status_value(crate::diagnostics::Status {
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+            path: Some(journal.clone()),
+            availability: crate::diagnostics::Availability::Active,
+            error_kind: None,
+        });
+        assert!(
+            app.activity
+                .iter()
+                .any(|(_, line, _)| line.contains(journal.to_str().unwrap()))
+        );
+        app.note_diagnostic_status_value(crate::diagnostics::Status {
+            run_id: "00000000-0000-4000-8000-000000000001".into(),
+            path: Some(journal.clone()),
+            availability: crate::diagnostics::Availability::Unavailable,
+            error_kind: Some("permission_denied"),
+        });
+        assert!(app.activity.iter().any(|(role, line, _)| {
+            *role == Role::Error
+                && line.contains("unavailable")
+                && line.contains("permission_denied")
+        }));
+        drop(app);
+        let logged = std::fs::read_to_string(&transcript).unwrap();
+        assert!(logged.contains(journal.to_str().unwrap()), "{logged}");
+        assert!(logged.contains("permission_denied"), "{logged}");
+        std::fs::remove_file(transcript).ok();
     }
 
     #[test]
@@ -4585,6 +4747,18 @@ mod tests {
         );
         assert_eq!(provider_stop_terminal(StopReason::Done, None), None);
         assert_eq!(provider_stop_terminal(StopReason::MaxSteps, None), None);
+        assert_eq!(
+            diagnostic_loop_stop(&LoopTerminal::Done),
+            crate::diagnostics::StopKind::Done
+        );
+        assert_eq!(
+            diagnostic_loop_stop(&LoopTerminal::Exhausted(BudgetHit::Cost)),
+            crate::diagnostics::StopKind::CostCap
+        );
+        assert_eq!(
+            diagnostic_loop_stop(&LoopTerminal::Blocked("interrupted by operator".into())),
+            crate::diagnostics::StopKind::Cancelled
+        );
     }
 
     #[test]

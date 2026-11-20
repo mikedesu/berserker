@@ -41,27 +41,48 @@ class Emitter:
             self._stream.write(line)
             self._stream.flush()
 
+    async def emit_many(self, messages: list[dict[str, Any]]) -> None:
+        """Write one protocol batch without a cancellation point between lines."""
+
+        lines = [protocol.encode(message) for message in messages]
+        async with self._lock:
+            for line in lines:
+                self._stream.write(line)
+            self._stream.flush()
+
 
 class Bridge:
     """One SDK conversation per sidecar process."""
 
-    def __init__(self, emit) -> None:
+    def __init__(self, emit, emit_many=None) -> None:
         self._emit = emit
+        self._emit_many = emit_many or self._emit_sequentially
         self._client = None
         self.text_chat = False
         self.query_sent = asyncio.Event()
         self.query_sent.set()
         # Tool calls awaiting berserker's results, keyed by the id we minted.
         self._pending: dict[str, asyncio.Future] = {}
-        # Handlers that have emitted their tool_call for the current turn.
-        self._started = 0
-        # Canonical names installed in the current SDK session.
-        self._tool_names: set[str] = set()
+        # Handler callbacks waiting to be announced to berserker. The lock
+        # keeps every tool_call...tools_pending batch contiguous with respect
+        # to other handler batches; non-tool stream events may interleave.
+        self._unannounced: dict[
+            str, tuple[str, dict[str, Any], asyncio.Future]
+        ] = {}
+        self._batch_lock = asyncio.Lock()
         # Configured by Rust from the selected profile/CLI override. The SDK
         # owns compaction; this is only the denominator for its live usage gauge.
         self.context_window = 0
         # Exact request selectors scrubbed from SDK exception text.
         self._sensitive_values: list[str] = []
+
+    async def _emit_sequentially(
+        self, messages: list[dict[str, Any]]
+    ) -> None:
+        """Test/embed fallback; the sidecar runtime supplies atomic emit_many."""
+
+        for message in messages:
+            await self._emit(message)
 
     @property
     def connected(self) -> bool:
@@ -125,9 +146,6 @@ class Bridge:
             allowed_tools = [
                 f"mcp__berserker__{name}" for name, _, _ in specs
             ] + [name for name, _, _ in specs]
-            self._tool_names = {name for name, _, _ in specs}
-        else:
-            self._tool_names = set()
 
         credential_source = _string(request.get("credential_source")) or "stored"
         if credential_source not in protocol.CREDENTIAL_SOURCES:
@@ -187,7 +205,16 @@ class Bridge:
         self._client = client
         self.text_chat = text_chat
         self.context_window = context_window
-        return resume is not None
+        resumed = resume is not None
+        await self._emit(
+            protocol.diagnostic(
+                "initialized",
+                tool_names=[name for name, _, _ in specs],
+                pending_count=0,
+                resumed=resumed,
+            )
+        )
+        return resumed
 
     def _tool_handler(self, name: str):
         """Build one SDK custom-tool handler for a berserker tool.
@@ -200,16 +227,25 @@ class Bridge:
             loop = asyncio.get_running_loop()
             call_id = f"mythos-{uuid.uuid4().hex}"
             future = loop.create_future()
-            # Register before emitting: berserker can answer as soon as it sees
-            # the frame. `_started` counts only after the frame is flushed, so
-            # the pause barrier cannot overtake the tool_call line.
+            # Register before announcing: berserker can answer as soon as the
+            # batch reaches it. Only callbacks that actually enter this handler
+            # become bridge calls; SDK-owned validation failures never do.
             self._pending[call_id] = future
+            self._unannounced[call_id] = (name, arguments, future)
             try:
-                await self._emit(protocol.tool_call(call_id, name, arguments))
-                self._started += 1
-                result = await future
+                await self._announce_tool_batch(call_id)
+                # Keep an announced result slot alive if the SDK cancels this
+                # handler while Rust is already executing it. The late result
+                # is still accepted and cleaned up rather than misreported as
+                # an unknown call; turn teardown clears it if no result comes.
+                result = await asyncio.shield(future)
             finally:
-                self._pending.pop(call_id, None)
+                if self._unannounced.pop(call_id, None) is not None:
+                    pending = self._pending.pop(call_id, None)
+                    if pending is not None and not pending.done():
+                        pending.cancel()
+                elif future.done():
+                    self._pending.pop(call_id, None)
             content = result.get("content")
             return {
                 "content": [
@@ -223,28 +259,61 @@ class Bridge:
 
         return handler
 
-    async def _wait_for_handlers(self, count: int) -> None:
-        """Wait until every tool handler for this assistant message has emitted."""
+    async def _announce_tool_batch(self, call_id: str) -> None:
+        """Announce callbacks that reached berserker as one exact batch.
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 10.0
-        while self._started < count:
-            if loop.time() > deadline:
-                raise BridgeError(
-                    f"model requested {count} tool call(s) but only "
-                    f"{self._started} reached the bridge"
-                )
-            await asyncio.sleep(0.005)
+        The first arriving handler yields once so callbacks dispatched in the
+        same event-loop wave can join it. A callback serialized behind a slow
+        earlier result arrives later and therefore forms its own batch; no
+        model-block count or wall-clock deadline is involved.
+        """
 
-    def _our_tool(self, qualified_name: str) -> bool:
-        # Qualified (`mcp__berserker__shell`) is the default; tolerate the
-        # no-prefix mode some Claude Code configurations use.
-        if qualified_name in self._tool_names:
-            return True
-        prefix = "mcp__berserker__"
-        return qualified_name.startswith(prefix) and (
-            qualified_name[len(prefix):] in self._tool_names
-        )
+        async with self._batch_lock:
+            if call_id not in self._unannounced:
+                return
+            await asyncio.sleep(0)
+            batch = [
+                (queued_id, name, arguments, future)
+                for queued_id, (name, arguments, future) in self._unannounced.items()
+                if not future.cancelled()
+            ]
+            if not batch:
+                return
+            for queued_id, _, _, _ in batch:
+                self._unannounced.pop(queued_id, None)
+            try:
+                messages = [
+                    protocol.diagnostic(
+                        "tool_batch",
+                        tool_names=[name for _, name, _, _ in batch],
+                        call_ids=[queued_id for queued_id, _, _, _ in batch],
+                        pending_count=len(self._pending),
+                    ),
+                ] + [
+                    protocol.tool_call(queued_id, name, arguments)
+                    for queued_id, name, arguments, _ in batch
+                ]
+                messages.append(protocol.tools_pending(len(batch)))
+                await self._emit_many(messages)
+            except BaseException:
+                # A partially written protocol batch makes this SDK turn
+                # unusable. Release every sibling handler; Rust treats the
+                # resulting bridge error as uncertain and restarts cleanly.
+                for _, _, _, future in batch:
+                    if not future.done():
+                        future.cancel()
+                for queued_id, _, _, _ in batch:
+                    self._pending.pop(queued_id, None)
+                raise
+
+    def _clear_tool_state(self) -> None:
+        """Cancel handler waits and discard anything not yet announced."""
+
+        self._unannounced.clear()
+        for future in self._pending.values():
+            if not future.done():
+                future.cancel()
+        self._pending.clear()
 
     async def deliver_tool_result(self, request: dict[str, Any]) -> None:
         call_id = request.get("call_id")
@@ -259,11 +328,35 @@ class Bridge:
                 protocol.error(f"tool_result for unknown call {call_id}")
             )
             return
+        await self._emit(
+            protocol.diagnostic(
+                "tool_result_received",
+                call_ids=[call_id],
+                pending_count=max(0, len(self._pending) - 1),
+            )
+        )
         future.set_result(request)
+        self._pending.pop(call_id, None)
 
     async def turn(self, text: str) -> None:
+        try:
+            await self._run_turn(text)
+        except BaseException:
+            # A dropped SDK stream, cancellation, or protocol write failure
+            # invalidates every handler from this turn. The Rust bridge will
+            # restart the uncertain sidecar before retrying.
+            self._clear_tool_state()
+            raise
+
+    async def _run_turn(self, text: str) -> None:
         if self._client is None:
             raise BridgeError("user sent before init")
+
+        await self._emit(
+            protocol.diagnostic(
+                "turn_started", pending_count=len(self._pending)
+            )
+        )
 
         # These imports are cheap once the SDK is loaded.
         from claude_agent_sdk import (
@@ -272,10 +365,8 @@ class Bridge:
             StreamEvent,
             TextBlock,
             ThinkingBlock,
-            ToolUseBlock,
         )
 
-        self._started = 0
         try:
             await self._client.query(text)
         finally:
@@ -283,7 +374,6 @@ class Bridge:
         saw_text = False
         saw_thinking = False
         saw_result = False
-        expected_calls = 0
         raw_stop_reason = None
         refusal_category = None
         saw_refusal = False
@@ -319,15 +409,8 @@ class Bridge:
                         saw_thinking = True
                         await self._emit(protocol.thinking_delta(chunk))
             elif isinstance(message, AssistantMessage):
-                tool_blocks = 0
                 for block in message.content:
-                    if isinstance(block, ToolUseBlock):
-                        # The handler emits the tool_call frame; count only calls
-                        # addressed to this bridge. A hallucinated name is the
-                        # SDK's error to return, not a pause.
-                        if self._our_tool(block.name):
-                            tool_blocks += 1
-                    elif isinstance(block, TextBlock) and not saw_text:
+                    if isinstance(block, TextBlock) and not saw_text:
                         # Fallback when the CLI emits no partial events.
                         if block.text:
                             await self._emit(protocol.text_delta(block.text))
@@ -344,11 +427,11 @@ class Bridge:
                     )
                     if context is not None:
                         await self._emit(context)
-                if tool_blocks:
-                    expected_calls += tool_blocks
-                    await self._wait_for_handlers(expected_calls)
-                    await self._emit(protocol.tools_pending(tool_blocks))
             elif isinstance(message, ResultMessage):
+                if self._pending or self._unannounced:
+                    raise BridgeError(
+                        "SDK turn ended with unresolved tool handler(s)"
+                    )
                 saw_result = True
                 error_text = None
                 if message.is_error:
@@ -374,6 +457,11 @@ class Bridge:
                     )
                     saw_refusal = True
                 await self._emit(
+                    protocol.diagnostic(
+                        "turn_result", pending_count=len(self._pending)
+                    )
+                )
+                await self._emit(
                     protocol.turn_done(
                         usage=protocol.usage_from_sdk(message.usage),
                         cost_usd=message.total_cost_usd,
@@ -389,21 +477,31 @@ class Bridge:
     async def interrupt(self) -> None:
         if self._client is None:
             return
+        await self._emit(
+            protocol.diagnostic(
+                "interrupt_requested", pending_count=len(self._pending)
+            )
+        )
         if self.text_chat:
             await self.query_sent.wait()
         await self._client.interrupt()
+        await self._emit(
+            protocol.diagnostic(
+                "interrupted", pending_count=len(self._pending)
+            )
+        )
 
     async def close(self) -> None:
         client, self._client = self._client, None
-        self._pending.clear()
-        self._started = 0
-        self._tool_names = set()
+        self._clear_tool_state()
         if client is None:
             return
+        await self._emit(protocol.diagnostic("closing", pending_count=0))
         try:
             await client.disconnect()
         except Exception:
             pass
+        await self._emit(protocol.diagnostic("closed", pending_count=0))
 
     def safe_error(self, exc: BaseException) -> str:
         """Operator-facing exception text with request selectors and keys removed."""
@@ -419,6 +517,11 @@ async def read_requests(queue: asyncio.Queue, bridge: Bridge, emit) -> None:
     while True:
         line = await loop.run_in_executor(None, sys.stdin.readline)
         if not line:
+            await emit(
+                protocol.diagnostic(
+                    "eof", pending_count=len(bridge._pending)
+                )
+            )
             await queue.put({"type": "eof"})
             if bridge.text_chat:
                 # A terminal or parent process can disappear mid-turn. EOF
@@ -458,12 +561,20 @@ async def _interrupt(bridge: Bridge, emit) -> None:
     try:
         await bridge.interrupt()
     except Exception as exc:  # noqa: BLE001 - surfaced over the protocol
+        await emit(
+            protocol.diagnostic(
+                "error",
+                pending_count=len(bridge._pending),
+                fatal=False,
+                error_kind=type(exc).__name__,
+            )
+        )
         await emit(protocol.error(f"interrupt failed: {bridge.safe_error(exc)}"))
 
 
 async def run(stream_out=sys.stdout) -> int:
     emitter = Emitter(stream_out)
-    bridge = Bridge(emitter.emit)
+    bridge = Bridge(emitter.emit, emitter.emit_many)
     queue: asyncio.Queue = asyncio.Queue()
     reader = asyncio.create_task(read_requests(queue, bridge, emitter.emit))
     status = 0
@@ -480,6 +591,14 @@ async def run(stream_out=sys.stdout) -> int:
                         await emitter.emit({"type": "ready", "resumed": resumed})
                 except Exception as exc:  # noqa: BLE001 - fatal: no SDK session
                     await emitter.emit(
+                        protocol.diagnostic(
+                            "error",
+                            pending_count=len(bridge._pending),
+                            fatal=True,
+                            error_kind=type(exc).__name__,
+                        )
+                    )
+                    await emitter.emit(
                         protocol.error(bridge.safe_error(exc), fatal=True)
                     )
                     status = 1
@@ -492,6 +611,14 @@ async def run(stream_out=sys.stdout) -> int:
                 try:
                     await bridge.turn(text)
                 except Exception as exc:  # noqa: BLE001 - surfaced, session survives
+                    await emitter.emit(
+                        protocol.diagnostic(
+                            "error",
+                            pending_count=len(bridge._pending),
+                            fatal=False,
+                            error_kind=type(exc).__name__,
+                        )
+                    )
                     await emitter.emit(
                         protocol.error(bridge.safe_error(exc), fatal=False)
                     )

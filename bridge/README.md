@@ -72,6 +72,7 @@ handler's future, which resumes the SDK turn.
 {"type":"text_delta","text":"..."}
 {"type":"thinking_delta","text":"..."}
 {"type":"context","used":350000,"window":1000000}
+{"type":"diagnostic","event":"tool_batch","tool_names":["shell"],"call_ids":["mythos-..."],"pending_count":1}
 {"type":"tool_call","call_id":"mythos-...","name":"shell","arguments":{}}
 {"type":"tools_pending","count":1}
 {"type":"refusal","category":"cyber"}
@@ -79,12 +80,23 @@ handler's future, which resumes the SDK turn.
 {"type":"error","message":"...","fatal":false}
 ```
 
-A tool-using assistant message emits every `tool_call` frame, then
+Custom-tool callbacks that reach the sidecar are announced in handler-owned
+batches: every `tool_call` frame in one batch is followed by an exact
 `tools_pending(count)`. berserker executes those calls (authorize → run → bound)
 and answers with `tool_result` frames; the same SDK turn then continues and ends
-in another `tools_pending` or a `turn_done`. The sidecar mints the call id
-because the SDK's custom-tool handler receives only the arguments, never the
-Anthropic `tool_use` id.
+in another `tools_pending` or a `turn_done`. Concurrent callbacks coalesce, while
+a callback the SDK serializes behind a slow earlier handler forms a later batch.
+SDK-owned validation failures never enter a handler and therefore need no bridge
+call or pause. The sidecar mints the call id because the SDK's custom-tool handler
+receives only the arguments, never the Anthropic `tool_use` id.
+
+`diagnostic` carries Python-only lifecycle facts into Rust's default-on JSONL
+journal: initialization, turn start/result, exact handler batch formation, result
+delivery, interruption, close, EOF, and sanitized exception class. Its schema has
+no generic message or payload field, so it cannot represent prompts, deltas, tool
+arguments/results, workspace selectors, environment values, or SDK stderr. Rust
+one-way fingerprints call IDs before writing them. These frames are metadata only
+and are never forwarded to the model or displayed as conversation content.
 
 `context` is emitted from each top-level `AssistantMessage.usage`. `used` sums
 the current input, cache-read, cache-creation, and output counters for that one

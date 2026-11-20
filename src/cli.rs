@@ -201,6 +201,21 @@ pub struct Cli {
     #[arg(long = "log", global = true, value_name = "FILE")]
     pub log: Option<PathBuf>,
 
+    /// Write the privacy-safe structured diagnostic journal to FILE instead of the
+    /// automatic per-run path under the platform state directory. Diagnostics are
+    /// enabled by default for every model-facing command.
+    #[arg(
+        long = "debug-log",
+        global = true,
+        value_name = "FILE",
+        conflicts_with = "no_debug_log"
+    )]
+    pub debug_log: Option<PathBuf>,
+
+    /// Disable the default structured diagnostic journal for this process.
+    #[arg(long = "no-debug-log", global = true, conflicts_with = "debug_log")]
+    pub no_debug_log: bool,
+
     /// Override the model's context window in tokens (0 = unknown; disables auto-compaction).
     #[arg(long = "context-window", global = true)]
     pub context_window: Option<u64>,
@@ -465,6 +480,36 @@ mod tests {
         assert!(
             Cli::try_parse_from(["berserker", "--mythos", "--max-project-tool-calls", "64"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn diagnostic_path_override_and_explicit_opt_out_are_mutually_exclusive() {
+        let cli = Cli::try_parse_from([
+            "berserker",
+            "--debug-log",
+            "/tmp/fixture.jsonl",
+            "chat",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.debug_log, Some(PathBuf::from("/tmp/fixture.jsonl")));
+        assert!(!cli.no_debug_log);
+
+        let cli = Cli::try_parse_from(["berserker", "--no-debug-log", "chat", "hi"]).unwrap();
+        assert!(cli.no_debug_log);
+        assert!(cli.debug_log.is_none());
+
+        assert!(
+            Cli::try_parse_from([
+                "berserker",
+                "--debug-log",
+                "/tmp/fixture.jsonl",
+                "--no-debug-log",
+                "chat",
+                "hi",
+            ])
+            .is_err()
         );
     }
 }

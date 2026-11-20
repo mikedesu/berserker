@@ -117,6 +117,25 @@ Use `--no-tui` for the full-tool plain REPL. During a reply, Ctrl-C cancels
 immediately. In the TUI, press Esc twice within two seconds to cancel. Context
 budgeting and compaction are managed by the Rust agent. [Bridge setup](bridge/README.md)
 
+### Diagnostic journal
+
+Every model-facing process automatically writes a versioned JSONL diagnostic journal.
+The startup line and TUI show its exact path, normally under
+`$XDG_STATE_HOME/berserker/debug/` (usually
+`~/.local/state/berserker/debug/`). Use `--debug-log <FILE>` to select a path or
+`--no-debug-log` to opt out. An explicit path that cannot be opened fails before a
+model call; failure of the automatic destination is surfaced but does not abort a
+hunt.
+
+The journal is a causal metadata timeline, not a transcript. It records run/session/
+correlation IDs, phases, tool rounds and batches, provider/bridge lifecycle, usage,
+cost, compaction, stops, and sanitized error categories. It cannot carry prompts,
+reasoning, replies, tool arguments/results, target traffic, workspace selectors,
+environment values, credentials, tokens, or raw SDK stderr. Files are mode `0600`
+inside a mode `0700` automatic directory on Unix, rotate at 8 MiB (four parts per
+run), and automatic journals are retained for 30 days with a 64-file ceiling.
+`--log <FILE>` remains the separate human-readable, redaction-aware transcript.
+
 ## Commands
 
 | Command | What it does |

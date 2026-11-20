@@ -107,6 +107,16 @@ impl LogSink {
         }
     }
 
+    /// Append an operator-visible harness note with the active diagnostic
+    /// correlation tag. The text still passes through the transcript's normal
+    /// redaction channel; the JSONL journal records only the tag and typed event.
+    pub fn log_harness_note(&mut self, text: &str) {
+        let tagged = crate::diagnostics::correlation_tag()
+            .map(|tag| format!("[diag {tag}] {text}"))
+            .unwrap_or_else(|| text.to_string());
+        self.log_note(&tagged);
+    }
+
     /// Flush any pending block and the underlying writer. Call at turn boundaries so
     /// a crash mid-session still leaves a complete transcript up to the last turn.
     pub fn flush_turn(&mut self) {

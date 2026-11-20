@@ -296,6 +296,12 @@ pub trait Provider: Send + Sync {
         tools: &[ToolSpec],
         tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError>;
+
+    /// Coarse provider family for the privacy-safe diagnostic journal. Custom
+    /// and test providers use the HTTP-compatible default unless overridden.
+    fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
+        crate::diagnostics::ProviderKind::OpenAiCompatible
+    }
 }
 
 /// The runtime-selected provider. OpenAI-compatible profiles keep the native
@@ -310,6 +316,7 @@ impl AnyProvider {
     /// Attach this run to a persisted session id (spend-ledger attribution).
     /// A no-op for HTTP profiles.
     pub fn set_session_id(&self, id: &str) {
+        crate::diagnostics::attach_session(id);
         if let AnyProvider::Mythos(provider) = self {
             provider.set_session_id(id);
         }
@@ -338,6 +345,13 @@ impl Provider for AnyProvider {
             AnyProvider::Mythos(provider) => {
                 provider.chat_stream(messages, tools, tool_choice).await
             }
+        }
+    }
+
+    fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
+        match self {
+            AnyProvider::OpenAi(_) => crate::diagnostics::ProviderKind::OpenAiCompatible,
+            AnyProvider::Mythos(_) => crate::diagnostics::ProviderKind::Mythos,
         }
     }
 }

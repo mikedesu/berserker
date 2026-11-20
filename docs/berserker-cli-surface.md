@@ -73,11 +73,19 @@ Verified offline:
 | `--redact-style <STYLE>` | `mask` (default) or `pseudonym` (HOST-1 style labels) |
 | `--redact-words <FILE>` | extra words to redact (`#` comments allowed) |
 | `--log <FILE>` | tee session to a plain-text transcript (append-only) |
+| `--debug-log <FILE>` | override the default privacy-safe JSONL diagnostic-journal path |
+| `--no-debug-log` | explicitly disable the default-on diagnostic journal |
 | `--context-window <TOKENS>` | override context window (0 = unknown, disables auto-compaction) |
 | `--compact-at <TOKENS>` | fold context at N tokens (capped by window ceiling) |
 
 `--redact-style` validates its value: `nope` →
 `Error: unknown --redact-style 'nope' (mask | pseudonym)`.
+
+Every model-facing process creates a unique journal under the platform state
+directory (`$XDG_STATE_HOME/berserker/debug/`, normally
+`~/.local/state/berserker/debug/`) unless one of the two diagnostic flags above is
+used. Utility-only commands do not create a journal. The diagnostic artifact is
+structured metadata only and is independent of the human `--log` transcript.
 
 ## Tools exposed to every model-facing mode
 

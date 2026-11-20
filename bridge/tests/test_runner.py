@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import sys
 import unittest
@@ -18,6 +19,23 @@ def spec(name, parameters=None, description="run it"):
             or {"type": "object", "properties": {}},
         },
     }
+
+
+class EmitterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_emit_many_writes_one_complete_protocol_batch(self):
+        stream = io.StringIO()
+        emitter = runner.Emitter(stream)
+        messages = [
+            runner.protocol.tool_call("c1", "shell", {"command": "true"}),
+            runner.protocol.tools_pending(1),
+        ]
+
+        await emitter.emit_many(messages)
+
+        self.assertEqual(
+            stream.getvalue(),
+            "".join(runner.protocol.encode(message) for message in messages),
+        )
 
 
 class ToolSpecTests(unittest.TestCase):
@@ -51,16 +69,6 @@ class ToolSpecTests(unittest.TestCase):
     def test_rejects_duplicate_names(self):
         with self.assertRaises(runner.BridgeError):
             runner._tool_specs([spec("shell"), spec("shell")])
-
-
-class ToolNameTests(unittest.TestCase):
-    def test_only_this_bridge_and_installed_tools_count(self):
-        bridge = runner.Bridge(lambda _message: None)
-        bridge._tool_names = {"shell"}
-        self.assertTrue(bridge._our_tool("mcp__berserker__shell"))
-        self.assertTrue(bridge._our_tool("shell"))
-        self.assertFalse(bridge._our_tool("mcp__berserker__read_file"))
-        self.assertFalse(bridge._our_tool("mcp__other__shell"))
 
 
 class BudgetTests(unittest.TestCase):
@@ -257,6 +265,334 @@ class TextChatTests(unittest.IsolatedAsyncioTestCase):
         bridge.query_sent.set()
         await interrupt
         client.interrupt.assert_awaited_once()
+
+
+class ToolBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_handlers_emit_one_exact_batch(self):
+        events = []
+        batches = asyncio.Queue()
+
+        async def emit(message):
+            events.append(message)
+            if message["type"] == "tools_pending":
+                batches.put_nowait(message)
+
+        bridge = runner.Bridge(emit)
+        shell = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "echo hi"})
+        )
+        read = asyncio.create_task(
+            bridge._tool_handler("read_file")({"path": "README.md"})
+        )
+
+        boundary = await asyncio.wait_for(batches.get(), timeout=1)
+        self.assertEqual(boundary, {"type": "tools_pending", "count": 2})
+        calls = [event for event in events if event["type"] == "tool_call"]
+        self.assertEqual([event["name"] for event in calls], ["shell", "read_file"])
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["diagnostic", "tool_call", "tool_call", "tools_pending"],
+        )
+        self.assertEqual(events[0]["event"], "tool_batch")
+        self.assertEqual(events[0]["tool_names"], ["shell", "read_file"])
+        self.assertEqual(events[0]["pending_count"], 2)
+
+        await bridge.deliver_tool_result(
+            {
+                "type": "tool_result",
+                "call_id": calls[0]["call_id"],
+                "content": "shell output",
+                "is_error": False,
+            }
+        )
+        await bridge.deliver_tool_result(
+            {
+                "type": "tool_result",
+                "call_id": calls[1]["call_id"],
+                "content": "read output",
+                "is_error": True,
+            }
+        )
+        shell_result, read_result = await asyncio.gather(shell, read)
+        self.assertEqual(shell_result["content"][0]["text"], "shell output")
+        self.assertFalse(shell_result["is_error"])
+        self.assertEqual(read_result["content"][0]["text"], "read output")
+        self.assertTrue(read_result["is_error"])
+        self.assertEqual(bridge._pending, {})
+        self.assertEqual(bridge._unannounced, {})
+
+    async def test_late_serialized_handler_forms_a_new_batch(self):
+        events = []
+        batches = asyncio.Queue()
+
+        async def emit(message):
+            events.append(message)
+            if message["type"] == "tools_pending":
+                batches.put_nowait(message)
+
+        bridge = runner.Bridge(emit)
+        first = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "slow command"})
+        )
+        self.assertEqual(
+            await asyncio.wait_for(batches.get(), timeout=1),
+            {"type": "tools_pending", "count": 1},
+        )
+        first_call = next(event for event in events if event["type"] == "tool_call")
+        await bridge.deliver_tool_result(
+            {
+                "type": "tool_result",
+                "call_id": first_call["call_id"],
+                "content": "slow result",
+                "is_error": False,
+            }
+        )
+        await first
+
+        # This callback represents the SDK dispatching a second model tool use
+        # only after the first slow handler returned. It must not be tied to an
+        # earlier AssistantMessage or a fixed deadline.
+        second = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "second command"})
+        )
+        self.assertEqual(
+            await asyncio.wait_for(batches.get(), timeout=1),
+            {"type": "tools_pending", "count": 1},
+        )
+        second_call = [
+            event for event in events if event["type"] == "tool_call"
+        ][1]
+        await bridge.deliver_tool_result(
+            {
+                "type": "tool_result",
+                "call_id": second_call["call_id"],
+                "content": "second result",
+                "is_error": False,
+            }
+        )
+        await second
+        self.assertEqual(
+            [
+                event["type"]
+                for event in events
+                if not (
+                    event["type"] == "diagnostic"
+                    and event["event"] == "tool_result_received"
+                )
+            ],
+            [
+                "diagnostic",
+                "tool_call",
+                "tools_pending",
+                "diagnostic",
+                "tool_call",
+                "tools_pending",
+            ],
+        )
+        self.assertNotEqual(first_call["call_id"], second_call["call_id"])
+
+    async def test_cancelled_queued_handler_is_never_announced(self):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        bridge = runner.Bridge(emit)
+        await bridge._batch_lock.acquire()
+        task = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "never run"})
+        )
+        await asyncio.sleep(0)
+        self.assertEqual(len(bridge._unannounced), 1)
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        bridge._batch_lock.release()
+        await asyncio.sleep(0)
+
+        self.assertEqual(events, [])
+        self.assertEqual(bridge._pending, {})
+        self.assertEqual(bridge._unannounced, {})
+
+    async def test_close_releases_announced_handler_state(self):
+        events = []
+        batch = asyncio.Event()
+
+        async def emit(message):
+            events.append(message)
+            if message["type"] == "tools_pending":
+                batch.set()
+
+        bridge = runner.Bridge(emit)
+        task = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "still running"})
+        )
+        await asyncio.wait_for(batch.wait(), timeout=1)
+        await bridge.close()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["diagnostic", "tool_call", "tools_pending"],
+        )
+        self.assertEqual(bridge._pending, {})
+        self.assertEqual(bridge._unannounced, {})
+
+    async def test_late_result_for_cancelled_announced_handler_is_consumed(self):
+        events = []
+        batch = asyncio.Event()
+
+        async def emit(message):
+            events.append(message)
+            if message["type"] == "tools_pending":
+                batch.set()
+
+        bridge = runner.Bridge(emit)
+        task = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "already running"})
+        )
+        await asyncio.wait_for(batch.wait(), timeout=1)
+        call_id = next(
+            event["call_id"] for event in events if event["type"] == "tool_call"
+        )
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertIn(call_id, bridge._pending)
+
+        await bridge.deliver_tool_result(
+            {
+                "type": "tool_result",
+                "call_id": call_id,
+                "content": "late output",
+                "is_error": False,
+            }
+        )
+        self.assertEqual(bridge._pending, {})
+        self.assertFalse(any(event["type"] == "error" for event in events))
+
+
+class _AssistantMessage:
+    def __init__(self, content):
+        self.content = content
+        self.parent_tool_use_id = None
+        self.usage = None
+
+
+class _ResultMessage:
+    is_error = False
+    result = None
+    errors = []
+    subtype = "success"
+    terminal_reason = None
+    stop_reason = "end_turn"
+    total_cost_usd = 0.01
+    usage = None
+    session_id = "fixture-session"
+
+
+class _StreamEvent:
+    pass
+
+
+class _TextBlock:
+    pass
+
+
+class _ThinkingBlock:
+    pass
+
+
+class _ToolUseBlock:
+    def __init__(self, name):
+        self.name = name
+
+
+class TurnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sdk_owned_tool_block_without_handler_completes(self):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        async def messages():
+            yield _AssistantMessage([_ToolUseBlock("mcp__berserker__shell")])
+            yield _ResultMessage()
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(side_effect=messages),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+            ToolUseBlock=_ToolUseBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        # Model a configured bridge tool even though the repaired turn parser
+        # deliberately no longer keeps or consults an installed-name set.
+        bridge._tool_names = {"shell"}
+
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            await bridge.turn("invalid SDK-owned call")
+
+        client.query.assert_awaited_once_with("invalid SDK-owned call")
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["diagnostic", "diagnostic", "turn_done"],
+        )
+        self.assertEqual(events[-1]["stop_reason"], "stop")
+
+    async def test_dropped_sdk_stream_releases_handler_state(self):
+        events = []
+        announced = asyncio.Event()
+
+        async def emit(message):
+            events.append(message)
+            if message["type"] == "tools_pending":
+                announced.set()
+
+        async def messages():
+            if False:
+                yield None
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(side_effect=messages),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        handler = asyncio.create_task(
+            bridge._tool_handler("shell")({"command": "unfinished"})
+        )
+        await asyncio.wait_for(announced.wait(), timeout=1)
+
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            with self.assertRaisesRegex(runner.BridgeError, "without a result"):
+                await bridge.turn("dropped stream")
+        with self.assertRaises(asyncio.CancelledError):
+            await handler
+
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["diagnostic", "tool_call", "tools_pending", "diagnostic"],
+        )
+        self.assertEqual(bridge._pending, {})
+        self.assertEqual(bridge._unannounced, {})
 
 
 if __name__ == "__main__":

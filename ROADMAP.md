@@ -2142,6 +2142,8 @@ first; only the calls used in `repl.py` are verified.
         when the `AssistantMessage` carries N tool blocks, wait (bounded) until N handlers have
         emitted, then emit `tools_pending(N)`. Built-ins off, `setting_sources=[]`,
         `strict_mcp_config=True`, every tool in `allowed_tools` so nothing prompts.
+        *(The AssistantMessage-counted barrier is superseded by handler-owned batching in
+        7e-vi-d6.)*
   - [x] Rust: send tool specs in `init`; restart the sidecar if the advertised specs change. On
         `tools_pending`, yield `Finish(ToolCalls)` and end the stream; on the next `chat_stream`, take
         the caller's new `role="tool"` messages, send `tool_result` for each pending id, and continue
@@ -2477,6 +2479,171 @@ first; only the calls used in `repl.py` are verified.
         conversation echoes retain only generated labels; damaged/cleared/submitted markers
         release their payloads. 494 library + 31 binary tests and 30 Python bridge tests passed;
         fmt and clippy `-D warnings` clean; no live model call.)*
+
+  **7e-vi-d6 — handler-owned Mythos tool-call batching — ✅ DONE (2026-11-19).**
+  A real hunt exposed a false bridge-integrity failure after eleven successfully persisted tool
+  exchanges: the SDK announced another tool block while the prior `shell` handler was still running,
+  but serialized that next MCP callback behind the first. The sidecar's fixed ten-second
+  `AssistantMessage` barrier expired before the callback could start, reporting “model requested 12
+  tool call(s) but only 11 reached the bridge.” The prior call completed after roughly 54 seconds;
+  its result and all earlier work were persisted, while the uncommitted next call was interrupted.
+  - [x] Replace model-block counting as the pause authority with handler-owned batching: custom-tool
+        handlers queue the calls that actually reached Berserker, coalesce callbacks that arrive
+        together, then emit their `tool_call` frames followed by one exact
+        `tools_pending(batch_count)` boundary. A callback serialized behind a slow earlier handler
+        must form a later batch rather than timing out or being declared missing.
+  - [x] Remove the invalid invariant that every SDK `ToolUseBlock` must invoke a Rust callback. The
+        SDK validates custom-tool arguments and may return an invalid/unknown/interrupted call to the
+        model internally without invoking the handler. Keep the real integrity rails unchanged:
+        Rust must still require every announced handler call exactly once, verify each batch count and
+        call id, reject missing/duplicate/unknown results, and restart an uncertain sidecar cleanly.
+  - [x] Make batching lifecycle-safe across parallel starts, long-running results, cancellation,
+        dropped provider streams, turn completion, bridge close, and process restart. Never emit a
+        queued call after its handler was cancelled; never leak an unannounced/pending call into the
+        next turn; preserve the existing full-output and tool-timeout behavior.
+  - [x] Add deterministic bridge regressions for concurrently arriving handlers, a late second
+        handler serialized behind a slow first result (the observed hunt failure without a wall-clock
+        sleep), SDK-owned calls that never invoke a handler, exact batch/result ordering, and
+        cancellation/restart cleanup. Run fmt, clippy `-D warnings`, the full Rust suite, all Python
+        bridge tests, and `git diff --check`; make no live model call. The operator will validate the
+        repaired path by resuming the preserved hunt session afterward.
+        *(Built 2026-11-19: custom-tool callbacks now coalesce through a handler-owned queue and an
+        atomic `tool_call` + `tools_pending` protocol write; a callback dispatched after an earlier
+        slow result forms a new batch with no deadline. Assistant `ToolUseBlock`s no longer control
+        bridge pauses. Queued cancellation, announced late results, dropped streams, turn completion,
+        and close/restart clear state without orphaning a batch. 494 library + 31 binary tests and
+        37 Python bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks clean;
+        no live model call.)*
+
+  **7e-vi-d7 — durable tool/error visibility and TUI information architecture (problem + plan,
+  2026-11-20).** A real hunt showed that merely enlarging the activity pane is not enough. It is
+  fixed at six rows (four usable inside its border), but the deeper failure is information loss and
+  discoverability: the live `App.activity` list is scrollable with Tab + PgUp/PgDn, yet successful
+  multiline tool results render only `(N lines)`, failures are flattened and truncated to 120
+  characters, and the optional transcript log also keeps only a result summary / 200-character
+  failure. The full bounded result still reaches the model and is persisted as a session `tool`
+  message after the exchange, but the TUI has no way to inspect that full value. The operator cannot
+  reliably diagnose a live tool error from the interface.
+  - [ ] **Design gate before runtime code:** reconsider the separate conversation/activity model.
+        Compare a single chronological conversation + tool-event timeline (Claude Code/Codex style)
+        against a resizable/equal split with a selected-event detail view. Do not lock in the earlier
+        50/50 proposal until the operator reviews a concrete interaction/layout plan. The winning
+        design must keep model prose readable while making tool progress and failures impossible to
+        miss.
+  - [ ] Guarantee full-fidelity operator inspection for every live tool call, result, denial, and
+        error without flooding the default frame: inline expansion or a detail overlay/pane must show
+        the complete bounded value, identify spill files when output was bounded, and recover stored
+        tool messages after resume where possible. Never make `--log` the only escape hatch. Preserve
+        fail-closed redaction in the default frame, expanded view, logs, and resumed history.
+  - [ ] Make navigation self-evident and preserve the existing input, palette, busy notice, autonomy
+        status, minimum-terminal behavior, scrolling, and ordinary/Mythos TUI paths. If panes remain,
+        allocate height dynamically (50/50 is the baseline) rather than retaining a fixed four-line
+        activity viewport; surface unseen/error state so scrolling is discoverable.
+  - [ ] Add deterministic reducer, geometry, navigation, redaction, full-error/detail, resume, and
+        frame tests at minimum, standard, odd, and tall terminal sizes. Run fmt, clippy
+        `-D warnings`, the full Rust suite, all Python bridge tests, release build, and
+        `git diff --check`; make no live model call.
+
+  **7e-vi-d8 — truthful live Mythos cost/context telemetry (acceptance finding + plan,
+  2026-11-20).** The same hunt exposed two footer signals that look authoritative but are not
+  currently truthful during a long SDK tool turn.
+  - [ ] **Cost:** `total_cost_usd` exists only on the SDK's final `ResultMessage`, so a long chain of
+        intermediate `tool_use` responses leaves the footer at its seeded `$0.000000` and writes no
+        spend-ledger row until the whole SDK query ends, when it jumps to the exact cumulative value.
+        The SDK still enforces `--max-budget-usd` throughout. Design an honest live surface: obtain a
+        provider-supported incremental charge if one exists; otherwise show exact spend plus an
+        explicitly approximate usage-derived in-flight estimate, or label the unresolved increment
+        as pending, then reconcile to the SDK total without double-counting.
+  - [ ] **Context:** Rust's cheap pre-request estimate and the SDK's measured per-response occupancy
+        currently write the same footer field. During tool continuation, a fresh Rust estimate can
+        overwrite the prior authoritative SDK reading and make the percentage jump backward until
+        the next SDK response. Keep provider-reported context authoritative for an active Mythos
+        turn while retaining Rust's private estimate for compaction decisions.
+  - [ ] **Compaction semantics:** the observed low-percentage drop was not compaction. The inspected
+        SDK usage rose monotonically from about 1.4% to 11.2% and recorded no compact boundary. With
+        Mythos's 1,000,000-token window and no explicit `compact_at`, Berserker's effective automatic
+        fold threshold is the 850,000-token safety ceiling (85%); `/compact` remains the manual early
+        trigger, and the SDK may independently compact its own internal session. Surface real
+        compaction distinctly so a context change is never the only clue.
+  - [ ] Pin long tool-chain behavior, exact-at-result reconciliation, sidecar restart accounting,
+        estimate/provider context precedence, and actual compaction events with deterministic tests.
+        Run the full offline quality gates and no live model call; operator acceptance is another
+        capped hunt.
+
+  **7e-vi-d9a — automatic durable diagnostic journal — ✅ DONE (2026-11-20).** Redirecting
+  `BERSERKER_LOG=debug` is only a developer stopgap: the current tracing is sparse, TUI-only
+  `App::note` failures are not mirrored into `--log`, tool failures are truncated there, and the
+  Python/SDK stderr is deliberately discarded because it may contain secrets. Ship the real debug
+  system before the next runtime repair so future acceptance hunts leave enough evidence to diagnose
+  failures without screenshots.
+  - [x] Enable one versioned JSONL diagnostic journal automatically for every model-facing process,
+        independent of the human `--log` transcript. **Debug logging is on by default:** when the
+        operator does not pass a filepath flag, create a uniquely named per-run journal under
+        `$XDG_STATE_HOME/berserker/debug/` (platform state-directory fallback), using its UTC start
+        time plus run id. Assign the run id immediately, attach the persisted session id when one
+        exists, and show the exact path in the TUI/startup and final error. The global
+        `--debug-log <FILE>` option overrides that generated destination; only explicit
+        `--no-debug-log` disables it.
+        Failure to open an explicit path is fatal, while failure of the automatic path is loudly
+        surfaced but must not destroy a hunt.
+  - [x] Record a structured causal timeline rather than raw prose: timestamp + monotonic sequence,
+        correlation/run/session ids, command phase (work/wrap-up/assessment/settlement), iteration and
+        tool-round counters, provider lifecycle state, bridge event type, tool-batch names/counts and
+        opaque call ids, pending count, tool/system fingerprints (never contents), finish/stop reason,
+        usage/cost presence and values, cancellation/restart/compaction transitions, and sanitized
+        error kind + chain. Flush every state boundary/error and use bounded file size plus retention
+        cleanup so a crash preserves the lead-up without unbounded disk growth.
+  - [x] Make the default journal safe to retain and share: never write prompts, reasoning, response
+        text, tool arguments/results, target bodies/URLs/headers, workspace ids, environment values,
+        credentials, tokens, or raw SDK stderr. Add sanitized structured diagnostics to the private
+        bridge protocol for Python-only lifecycle facts; do not simply turn stderr back on. A future
+        payload-bearing trace, if ever needed, must be a separate explicit opt-in and pass through
+        fail-closed redaction.
+  - [x] Mirror every operator-visible harness note/error (including turn, assessment, and loop-driver
+        failures) into the human `--log`, with the diagnostic correlation id, while d7 owns expanded
+        tool-result inspection. Preserve the existing transcript/redaction contract and keep the
+        diagnostic journal useful even when `--log` was not requested.
+  - [x] Test schema/versioning, ordering across Rust + bridge events, correlation, boundary flushing,
+        alternate-screen survival, default/override/opt-out paths, rotation/retention, write/open
+        failures, unconditional secret exclusion, redacted mode, and TUI/`--log` path/error surfacing.
+        Run all offline quality gates and no live model call.
+        *(Built 2026-11-20: every model-facing process now opens a private, default-on metadata-only
+        JSONL journal with typed causal events, run/session/correlation ids, bridge lifecycle and
+        batch ordering, safe fingerprints, bounded rotation/retention, explicit override/opt-out,
+        and loud destination-health reporting. TUI and plain-driver notes reach the separate human
+        log with correlation tags. An offline invalid-profile process smoke verified the exact
+        startup/final-error path, schema rows, and Unix `0700`/`0600` modes. 507 library + 33 binary
+        tests and 38 Python bridge tests passed; release build, fmt, clippy `-D warnings`, and diff
+        checks clean; no live model call.)*
+
+  **7e-vi-d9b — operator-controlled tool-round budget + clean Mythos handoff (acceptance finding +
+  plan, 2026-11-20).** The d3 `--max-project-tool-calls` option controlled only the retired two-tool
+  saved-chat path and was correctly removed by d4, but the operator's original need was left
+  unresolved: the full agent still has an undocumented, hard-coded 25-round limit. A round is one
+  model response containing one or more tool calls, so it is not an individual-call count; it resets
+  for every `Agent::run` (therefore every hunt iteration).
+  - [ ] Add a global, honestly named `--max-tool-rounds <N>` override plus the
+        `[agent] max_tool_rounds` config key: CLI wins over config, the documented default remains
+        25, and `0` means no per-run round cap. Apply it to bare interactive, `chat`, `repl`, `run`,
+        `resume`, and scheduled agent construction. Show the effective value at startup/in the TUI
+        and in diagnostics; document that batched calls consume one round. There must be no second
+        hidden project-call limit on the unified full-tool path.
+  - [ ] Make a clean provider boundary an explicit invariant: assessment, the next iteration, user
+        continuation, and terminal checkpointing must never begin while the provider owns unanswered
+        tool calls. Retain the fail-closed settings-signature guard rather than weakening it.
+  - [ ] At a finite cap, allow no additional tool side effects. If the forced wrap-up requests more
+        tools, return deterministic budget-denied results and boundedly drain to final text, or
+        explicitly interrupt/settle the SDK turn and restart a text-only wrap-up from committed
+        history. Repeated noncompliance must terminate cleanly with accurate spend and a resumable
+        session, never a dangling assistant tool call. With `0`, continue normally until another
+        operator-selected/provider/code-owned budget or cancellation ends the run.
+  - [ ] Regress the observed sequence: a pre-d6 hunt reached 25 rounds, reported `turn hit the
+        tool-step budget`, then the text-only assessment failed with `Mythos provider settings changed
+        while tools were pending`. Simulate another tool request during wrap-up and repeated requests;
+        assert zero post-cap side effects, no settings-change error, no dangling persisted call, clean
+        resume, correct cost reconciliation, and a complete d9a diagnostic trail. Pin CLI/config
+        precedence, `0`, large values, all entry points, batch-count semantics, and boundary displays;
+        run all offline quality gates and no live model call before a capped operator acceptance hunt.
 
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into

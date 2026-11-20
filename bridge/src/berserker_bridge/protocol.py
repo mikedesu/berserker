@@ -18,9 +18,26 @@ EVENT_TYPES = frozenset(
         "context",
         "tool_call",
         "tools_pending",
+        "diagnostic",
         "refusal",
         "turn_done",
         "error",
+    }
+)
+
+DIAGNOSTIC_EVENTS = frozenset(
+    {
+        "initialized",
+        "turn_started",
+        "tool_batch",
+        "tool_result_received",
+        "turn_result",
+        "interrupt_requested",
+        "interrupted",
+        "closing",
+        "closed",
+        "error",
+        "eof",
     }
 )
 
@@ -88,13 +105,48 @@ def tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
 
 
 def tools_pending(count: int) -> dict[str, Any]:
-    """Emitted after all `tool_call` frames for one assistant message.
+    """Emitted after all `tool_call` frames in one handler-owned batch.
 
     The SDK turn is now blocked on berserker's results; the Rust side executes
     the calls and answers with `tool_result` frames, which resumes the turn.
     """
 
     return {"type": "tools_pending", "count": count}
+
+
+def diagnostic(
+    event: str,
+    *,
+    tool_names: list[str] | None = None,
+    call_ids: list[str] | None = None,
+    pending_count: int | None = None,
+    resumed: bool | None = None,
+    fatal: bool | None = None,
+    error_kind: str | None = None,
+) -> dict[str, Any]:
+    """Sanitized Python-only lifecycle metadata for Rust's JSONL journal.
+
+    This shape deliberately has no generic message/payload field. Prompts,
+    deltas, arguments/results, selectors, environment values, and SDK stderr
+    cannot be represented here.
+    """
+
+    if event not in DIAGNOSTIC_EVENTS:
+        raise ProtocolError(f"unknown diagnostic event: {event!r}")
+    message: dict[str, Any] = {"type": "diagnostic", "event": event}
+    if tool_names:
+        message["tool_names"] = list(tool_names)
+    if call_ids:
+        message["call_ids"] = list(call_ids)
+    if pending_count is not None:
+        message["pending_count"] = max(0, int(pending_count))
+    if resumed is not None:
+        message["resumed"] = bool(resumed)
+    if fatal is not None:
+        message["fatal"] = bool(fatal)
+    if error_kind:
+        message["error_kind"] = _safe_label(error_kind)
+    return message
 
 
 def refusal(category: str) -> dict[str, Any]:
@@ -138,6 +190,13 @@ def normalize_stop_reason(raw: str | None) -> str | None:
     if raw is None:
         return None
     return STOP_REASON_MAP.get(raw, raw)
+
+
+def _safe_label(value: str) -> str:
+    """Bound a class/event label without forwarding arbitrary exception text."""
+
+    label = "".join(ch for ch in value if ch.isalnum() or ch in "_-")[:64]
+    return label or "unknown"
 
 
 def usage_from_sdk(raw: dict[str, Any] | None) -> dict[str, int]:

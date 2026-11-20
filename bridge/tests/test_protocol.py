@@ -41,6 +41,12 @@ class EncodeTests(unittest.TestCase):
             protocol.context(350_000, 1_000_000),
             protocol.tool_call("c1", "shell", {"cmd": "id"}),
             protocol.tools_pending(1),
+            protocol.diagnostic(
+                "tool_batch",
+                tool_names=["shell"],
+                call_ids=["c1"],
+                pending_count=1,
+            ),
             protocol.refusal("cyber"),
             protocol.turn_done(),
             protocol.error("boom", fatal=True),
@@ -48,6 +54,18 @@ class EncodeTests(unittest.TestCase):
         for event in events:
             self.assertIn(event["type"], protocol.EVENT_TYPES)
             self.assertEqual(json.loads(protocol.encode(event)), event)
+
+    def test_diagnostic_shape_cannot_carry_payload_text(self):
+        event = protocol.diagnostic(
+            "error", pending_count=2, fatal=False, error_kind="BridgeError: secret"
+        )
+        self.assertEqual(event["error_kind"], "BridgeErrorsecret")
+        self.assertNotIn("message", event)
+        self.assertNotIn("prompt", event)
+        self.assertNotIn("arguments", event)
+        self.assertNotIn("result", event)
+        with self.assertRaises(protocol.ProtocolError):
+            protocol.diagnostic("arbitrary_payload_event")
 
 
 class TurnDoneTests(unittest.TestCase):
