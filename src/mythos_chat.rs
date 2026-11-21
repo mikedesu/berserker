@@ -206,6 +206,9 @@ impl MythosChat {
                     StreamEvent::Context { used, window } => {
                         sink.on_context(used, None, window);
                     }
+                    StreamEvent::ResponseUsage(response_usage) => {
+                        sink.on_response_usage(&response_usage);
+                    }
                     StreamEvent::Refusal { category } => {
                         sink.on_refusal(&category);
                         refusal = Some(category);

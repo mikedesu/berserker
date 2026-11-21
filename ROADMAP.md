@@ -2728,6 +2728,58 @@ first; only the calls used in `repl.py` are verified.
         and Mythos recovery in the same turn. 530 library + 35 binary + 38 Python bridge tests passed;
         release build, fmt, clippy `-D warnings`, and diff checks clean; no live model call.)*
 
+  **7e-vi-d9c-i - command-substitution redirect policy repair - ✅ DONE (2026-11-21).** A real hunt
+  was stopped after 14 tool calls by `refused catastrophic write: protected device node under /dev`.
+  The persisted call was harmless: `sz=$(stat ... 2>/dev/null)`. The best-effort shell-write parser
+  kept the command-substitution closer and classified the target as the literal `/dev/null)`, which
+  is not one of the allowed pseudo-devices. The privacy-safe journal correctly recorded only a
+  policy-blocked shell result; the raw command was recovered from the persisted session transcript.
+  The redirect extractor now removes unescaped trailing command/subshell closers for both attached
+  and spaced redirects, while an escaped `\)` stays part of the filename. Regression coverage proves
+  `/dev/null)` is allowed and `/dev/sda)` remains denied. Commit `ef7098a` is installed in
+  `~/.local/bin/berserker`; 531 library + 35 binary tests, fmt, clippy `-D warnings`, and diff checks
+  passed.
+
+  **7e-vi-d9d - live in-flight Mythos cost estimate - ✅ DONE (2026-11-21).** The
+  d8 context repair passed its live acceptance test: the footer's context numerator and percentage
+  now move with each top-level Mythos response. The adjacent dollar value does not move at the same
+  cadence. Journal run `00000000-0000-0000-0000-000000000001` recorded repeated authoritative
+  `context` events as the active work context grew from 9,483 to 58,336 tokens, but every intermediate
+  tool boundary had `usage_present=false` and `cost_present=false`. This matches the bridge code:
+  `AssistantMessage.usage` currently produces only a context event, while aggregate usage and exact
+  `total_cost_usd` are forwarded only from the final `ResultMessage`. The TUI's live-cost regression
+  used a synthetic `UiEvent::Usage`, so it did not cover the real Mythos event path. The shipped
+  `$exact +pending` fallback is honest but does not satisfy the operator's requirement for a dollar
+  value that advances during a long tool chain.
+  - [x] Add a privacy-safe sidecar event for each top-level `AssistantMessage` usage reading and emit
+        it beside the existing context event. Preserve uncached input, output, cache reads, total cache
+        creation, and the 5-minute/1-hour cache-write split. Do not add prompts, message text, tool
+        payloads, selectors, or raw SDK data to the protocol or diagnostic journal.
+  - [x] Give live response usage its own typed Rust event and accounting path. Accumulate it across
+        Mythos tool pauses for display, but keep it separate from the final aggregate `Usage` event so
+        agent totals, visible turn metadata, spend rows, cancellation handoff, and diagnostics never
+        double-count. Reset it at exact settlement, provider restart, cancellation, or failure.
+  - [x] Price the in-flight Mythos 5.2 reading with an explicitly approximate list-rate calculation
+        and render a moving `~$...` total based on last settled exact spend plus the current pending
+        estimate. The locally installed Claude Agent SDK 0.2.185 CLI prices Mythos/Fable 5.2 at
+        $16/M uncached input, $80/M output, $20/M 5-minute cache writes, $32/M 1-hour cache writes,
+        and $0.40/M cache reads. Exact SDK `total_cost_usd` remains authoritative and replaces the
+        estimate at `ResultMessage`; unknown or managed pricing must remain visibly approximate and
+        fall back to `+pending` when it cannot be priced.
+  - [x] Preserve request-scope truth: internal assessment and compaction traffic remains charged and
+        diagnosed but cannot overwrite the active work-context gauge or be attributed to the visible
+        work turn's token line. Pin the behavior across tool continuations, exact reconciliation,
+        provider restart, cancellation/settlement, and narrow footer clipping.
+  - [x] Add Python protocol/runner tests using real `AssistantMessage` usage shapes, Rust bridge tests
+        for cumulative live usage without final double-counting, and TUI tests proving the numeric
+        estimate advances on the same response that advances context before exact settlement. Update
+        d8's README/CLI-surface wording and run all offline quality gates. Live acceptance remains an
+        operator-run capped hunt; implementation itself performs no paid smoke call.
+  The implemented `response_usage` path is numeric-only and separately typed end to end. The footer
+  accumulates its list-rate estimate across tool pauses, resets it on settlement/failure/cancellation,
+  and atomically returns to the SDK's exact cumulative total. 538 library + 35 binary + 41 Python
+  bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks are clean.
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

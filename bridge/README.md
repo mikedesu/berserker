@@ -108,6 +108,13 @@ model response; it deliberately does not use the turn-level result usage, which
 can aggregate repeated tool-continuation requests. The update drives the TUI
 gauge only. Mythos compaction remains owned by the Claude Agent SDK.
 
+`response_usage` is emitted beside `context` from the same top-level response. It
+contains numeric-only uncached input, output, cache-read, total cache-creation,
+and five-minute/one-hour cache-write counters. Rust accumulates these provisional
+counters only for the footer's in-flight `~$…` estimate; they never enter final
+token accounting, transcript metadata, or spend-ledger rows. `turn_done` usage and
+`total_cost_usd` remain authoritative and reconcile the display at settlement.
+
 `stop_reason` is normalized to the OpenAI vocabulary berserker already parses:
 `stop`, `length`, `tool_calls`, `content_filter`, `interrupted`, or the raw SDK
 value. `error` on `turn_done` is the SDK's error text when `is_error` is set;

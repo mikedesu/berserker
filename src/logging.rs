@@ -278,6 +278,11 @@ impl EventSink for TeeSink<'_> {
         self.display.on_context(used, threshold, window);
         self.log.on_context(used, threshold, window);
     }
+    fn on_response_usage(&mut self, usage: &crate::provider::ResponseUsage) {
+        // Provisional usage is display state only; the transcript records the
+        // authoritative turn total at its normal boundary.
+        self.display.on_response_usage(usage);
+    }
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.display.on_compaction(folded, summary_tokens);
         self.log.on_compaction(folded, summary_tokens);

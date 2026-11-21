@@ -23,8 +23,8 @@ use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::context::{self, Budget};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
-    FinishReason, FunctionCall, Message, Provider, ProviderHandoff, StreamEvent, ToolCall,
-    ToolChoice, ToolSpec, Usage,
+    FinishReason, FunctionCall, Message, Provider, ProviderHandoff, ResponseUsage, StreamEvent,
+    ToolCall, ToolChoice, ToolSpec, Usage,
 };
 use crate::session::{NullRecorder, Recorder};
 use crate::tools::output::{OutputLimits, bound_output};
@@ -72,6 +72,10 @@ pub trait EventSink {
     /// within this turn). Emitted per step so a live display (e.g. the TUI footer's
     /// cost estimate) can update mid-turn instead of only when the turn finishes.
     fn on_usage(&mut self, _usage: &Usage) {}
+    /// One response's provisional counters inside a still-running provider
+    /// turn. Displays may accumulate these for an approximate pending cost, but
+    /// authoritative token accounting must ignore them.
+    fn on_response_usage(&mut self, _usage: &ResponseUsage) {}
     /// Provider-reported cumulative spend for this run. Unlike [`Self::on_cost_warning`],
     /// this fires on every cost-bearing provider turn so a live display can show the
     /// authoritative value even below a warning threshold.
@@ -123,6 +127,7 @@ impl TurnBuilder {
             // into the assistant turn.
             StreamEvent::Cost { .. }
             | StreamEvent::Context { .. }
+            | StreamEvent::ResponseUsage(_)
             | StreamEvent::Refusal { .. } => {}
             StreamEvent::ToolCallDelta {
                 index,
@@ -511,6 +516,7 @@ impl<P: Provider> Agent<P> {
         covers: usize,
         digest: Option<&Message>,
         system: &Message,
+        sink: Option<&mut dyn EventSink>,
     ) -> FoldAttempt {
         // Keep less verbatim when the threshold is small, so the fold actually
         // drops `used` below it (the 800k default leaves `keep` untouched).
@@ -533,7 +539,7 @@ impl<P: Provider> Agent<P> {
         };
         ctx.extend_from_slice(&messages[covers..b]);
         ctx.push(Message::user(instruction.to_string()));
-        let summary = self.summarize(&ctx).await;
+        let summary = self.summarize(&ctx, sink).await;
         let folded = summary.text.map(|text| (text, b, b.saturating_sub(covers)));
         FoldAttempt {
             folded,
@@ -547,7 +553,11 @@ impl<P: Provider> Agent<P> {
     /// One text-only, non-tool provider call, collecting content plus paid usage
     /// and spend. `text` is `None` on error or empty output, while any accounting
     /// already reported remains available; a failed compaction never aborts the run.
-    async fn summarize(&self, ctx: &[Message]) -> SummaryOutcome {
+    async fn summarize(
+        &self,
+        ctx: &[Message],
+        mut sink: Option<&mut dyn EventSink>,
+    ) -> SummaryOutcome {
         let provider_kind = self.provider.diagnostic_kind();
         let system = ctx
             .first()
@@ -591,6 +601,15 @@ impl<P: Provider> Agent<P> {
                         crate::diagnostics::EventKind::Usage,
                         crate::diagnostics::Fields::new().with_usage(Some(&new_usage)),
                     );
+                }
+                Ok(StreamEvent::ResponseUsage(response_usage)) => {
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Usage,
+                        crate::diagnostics::Fields::new().with_response_usage(&response_usage),
+                    );
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.on_response_usage(&response_usage);
+                    }
                 }
                 Ok(StreamEvent::Cost {
                     spent_usd,
@@ -645,6 +664,25 @@ impl<P: Provider> Agent<P> {
     /// nothing safe to fold yet (or the summary call failed — a no-op that never
     /// aborts anything).
     pub async fn compact_now(&self, messages: &[Message]) -> FoldReport {
+        self.compact_now_inner(messages, None).await
+    }
+
+    /// [`Self::compact_now`] with provisional response usage forwarded only for
+    /// a live pending-cost display. Final compaction usage remains in the
+    /// returned report and never enters the visible work turn's token line.
+    pub async fn compact_now_with_sink(
+        &self,
+        messages: &[Message],
+        sink: &mut dyn EventSink,
+    ) -> FoldReport {
+        self.compact_now_inner(messages, Some(sink)).await
+    }
+
+    async fn compact_now_inner(
+        &self,
+        messages: &[Message],
+        sink: Option<&mut dyn EventSink>,
+    ) -> FoldReport {
         // Mirror run's system build (editable body + non-removable tails, plus the
         // prompted tool preamble) so the summary shares the run's framing.
         let specs = self.tools.specs();
@@ -668,7 +706,7 @@ impl<P: Provider> Agent<P> {
         let before = estimate_now(messages, covers, digest_tokens, None, 0, system_tokens);
 
         let attempt = self
-            .try_fold(messages, covers, digest.as_ref(), &system_message)
+            .try_fold(messages, covers, digest.as_ref(), &system_message, sink)
             .await;
         match attempt.folded {
             Some((text, b, n)) => {
@@ -824,7 +862,13 @@ impl<P: Provider> Agent<P> {
                 let requested = self.signals.requested.swap(false, Ordering::Relaxed);
                 if due || requested {
                     let attempt = self
-                        .try_fold(messages, covers, digest.as_ref(), &system_message)
+                        .try_fold(
+                            messages,
+                            covers,
+                            digest.as_ref(),
+                            &system_message,
+                            Some(&mut *sink),
+                        )
                         .await;
                     if usage_present(&attempt.usage) {
                         usage = add_usage(usage, attempt.usage);
@@ -984,6 +1028,13 @@ impl<P: Provider> Agent<P> {
                         // It supersedes the pre-request estimate for display,
                         // but never drives Rust compaction (the SDK owns that).
                         sink.on_context(*used, None, *window);
+                    }
+                    StreamEvent::ResponseUsage(response_usage) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::Usage,
+                            crate::diagnostics::Fields::new().with_response_usage(response_usage),
+                        );
+                        sink.on_response_usage(response_usage);
                     }
                     StreamEvent::Refusal { category } => {
                         refusal = Some(category.clone());
@@ -1396,6 +1447,15 @@ impl<P: Provider> Agent<P> {
                         crate::diagnostics::Fields::new().with_context(used, window),
                     );
                 }
+                StreamEvent::ResponseUsage(response_usage) => {
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Usage,
+                        crate::diagnostics::Fields::new().with_response_usage(&response_usage),
+                    );
+                    if let Some(sink) = sink.as_deref_mut() {
+                        sink.on_response_usage(&response_usage);
+                    }
+                }
                 StreamEvent::Refusal { category } => refusal = Some(category),
                 StreamEvent::Finish(reason) => finish = reason,
                 _ => {}
@@ -1765,7 +1825,7 @@ mod tests {
     use crate::authorize::{AllowAll, Approver, Authorizer, Decision, Invocation};
     use crate::provider::{
         BridgeConfig, EventStream, FinishReason, Message, MythosBridge, Provider, ProviderError,
-        StreamEvent, ToolChoice, ToolSpec,
+        ResponseUsage, StreamEvent, ToolChoice, ToolSpec,
     };
     use crate::session::{Recorder, SqliteRecorder, Store};
     use crate::tools::shell::ShellTool;
@@ -1786,6 +1846,7 @@ mod tests {
         warnings: Vec<u32>,
         contexts: Vec<(u64, Option<u64>, u64)>,
         usages: Vec<crate::provider::Usage>,
+        response_usages: Vec<ResponseUsage>,
     }
     impl EventSink for CostSink {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
@@ -1799,6 +1860,9 @@ mod tests {
         }
         fn on_usage(&mut self, usage: &crate::provider::Usage) {
             self.usages.push(*usage);
+        }
+        fn on_response_usage(&mut self, usage: &ResponseUsage) {
+            self.response_usages.push(*usage);
         }
     }
 
@@ -2071,6 +2135,67 @@ mod tests {
         assert_eq!(sink.costs, [(0.25, Some(10.0))]);
         assert!(sink.warnings.is_empty());
         assert_eq!(sink.contexts, [(350_000, None, 1_000_000)]);
+    }
+
+    #[tokio::test]
+    async fn response_usage_crosses_tool_pauses_without_double_counting_final_usage() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "ok".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            vec![
+                StreamEvent::ResponseUsage(ResponseUsage {
+                    uncached_input_tokens: 100,
+                    output_tokens: 10,
+                    ..Default::default()
+                }),
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("shell".into()),
+                    arguments: "{}".into(),
+                },
+                StreamEvent::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                StreamEvent::ResponseUsage(ResponseUsage {
+                    cache_read_input_tokens: 1_000,
+                    output_tokens: 20,
+                    ..Default::default()
+                }),
+                StreamEvent::Content("done".into()),
+                StreamEvent::Usage(crate::provider::Usage {
+                    prompt_tokens: 1_100,
+                    completion_tokens: 30,
+                    total_tokens: 1_130,
+                    prompt_cache_hit_tokens: 1_000,
+                    prompt_cache_miss_tokens: 100,
+                }),
+                StreamEvent::Cost {
+                    spent_usd: 0.5,
+                    cap_usd: Some(10.0),
+                    warning_percent: None,
+                },
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("use a tool")];
+        let mut sink = CostSink::default();
+
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
+
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.response_usages.len(), 2);
+        assert_eq!(sink.response_usages[0].uncached_input_tokens, 100);
+        assert_eq!(sink.response_usages[1].cache_read_input_tokens, 1_000);
+        assert_eq!(outcome.usage.total_tokens, 1_130);
+        assert_eq!(sink.usages.len(), 1);
+        assert_eq!(sink.usages[0].total_tokens, 1_130);
     }
 
     #[tokio::test]
@@ -2348,6 +2473,11 @@ mod tests {
     async fn text_completion_preserves_cost_and_usage() {
         let provider = FakeProvider::new(vec![vec![
             StreamEvent::Content("assessment".into()),
+            StreamEvent::ResponseUsage(ResponseUsage {
+                uncached_input_tokens: 7,
+                output_tokens: 5,
+                ..Default::default()
+            }),
             StreamEvent::Usage(crate::provider::Usage {
                 prompt_tokens: 7,
                 completion_tokens: 5,
@@ -2386,6 +2516,11 @@ mod tests {
         assert!(
             sink.contexts.is_empty(),
             "internal assessment context must not replace the visible work gauge"
+        );
+        assert_eq!(sink.response_usages.len(), 1);
+        assert!(
+            sink.usages.is_empty(),
+            "internal assessment usage must not replace visible turn metadata"
         );
     }
 

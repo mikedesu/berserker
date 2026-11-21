@@ -1,13 +1,15 @@
-//! Cost estimation from DeepSeek's published rate card (USD per 1M tokens).
+//! Cost estimation from provider rate cards (USD per 1M tokens).
 //!
 //! Models the two things that dominate DeepSeek spend: cache-hit vs cache-miss
 //! input tokens (DeepSeek reports the split in `usage`), and the off-peak
-//! discount window (16:30–00:30 UTC, ~half price). Still an estimate — verify
-//! real spend on the provider dashboard. Unknown models return `None`.
+//! discount window (16:30–00:30 UTC, ~half price). Mythos uses per-response
+//! Anthropic cache buckets only while an SDK result is pending; the SDK's final
+//! reported total remains authoritative. All values here are estimates. Unknown
+//! models return `None`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::provider::Usage;
+use crate::provider::{ResponseUsage, Usage};
 
 /// Per-1M-token USD rates for one pricing tier.
 #[derive(Clone, Copy)]
@@ -65,6 +67,36 @@ pub fn estimate_usd(model: &str, u: &Usage) -> Option<f64> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     estimate_usd_at(model, u, now)
+}
+
+/// Estimate one in-flight Mythos/Fable 5.2 response at the list rates bundled
+/// with the locally supported Claude Agent SDK CLI.
+///
+/// Cache creation without an explicit TTL split is priced as the standard
+/// five-minute write. A contradictory split is rejected instead of fabricating
+/// a number; the footer then retains its honest `+pending` fallback.
+pub fn estimate_response_usd(model: &str, u: &ResponseUsage) -> Option<f64> {
+    if !matches!(model, "claude-mythos-5-2" | "claude-fable-5-2") {
+        return None;
+    }
+    let classified_creation = u
+        .cache_creation_5m_input_tokens
+        .checked_add(u.cache_creation_1h_input_tokens)?;
+    let unclassified_creation = u
+        .cache_creation_input_tokens
+        .checked_sub(classified_creation)?;
+    let five_minute_creation = u
+        .cache_creation_5m_input_tokens
+        .checked_add(unclassified_creation)?;
+
+    const MILLION: f64 = 1_000_000.0;
+    Some(
+        (u.uncached_input_tokens as f64 / MILLION) * 16.0
+            + (u.output_tokens as f64 / MILLION) * 80.0
+            + (u.cache_read_input_tokens as f64 / MILLION) * 0.40
+            + (five_minute_creation as f64 / MILLION) * 20.0
+            + (u.cache_creation_1h_input_tokens as f64 / MILLION) * 32.0,
+    )
 }
 
 /// Pure core (time injected) so pricing is unit-testable.
@@ -147,5 +179,42 @@ mod tests {
     #[test]
     fn unknown_model_is_none() {
         assert!(estimate_usd_at("some-other-model", &Usage::default(), NOON_UTC).is_none());
+    }
+
+    #[test]
+    fn mythos_response_uses_each_cache_tier() {
+        let usage = ResponseUsage {
+            uncached_input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            cache_creation_input_tokens: 2_000_000,
+            cache_creation_5m_input_tokens: 1_000_000,
+            cache_creation_1h_input_tokens: 1_000_000,
+        };
+        let cost = estimate_response_usd("claude-mythos-5-2", &usage).unwrap();
+        assert!((cost - 148.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mythos_unclassified_cache_creation_uses_five_minute_rate() {
+        let usage = ResponseUsage {
+            cache_creation_input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_response_usd("claude-mythos-5-2", &usage),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn mythos_response_rejects_unknown_model_or_impossible_split() {
+        let impossible = ResponseUsage {
+            cache_creation_input_tokens: 1,
+            cache_creation_1h_input_tokens: 2,
+            ..Default::default()
+        };
+        assert!(estimate_response_usd("claude-mythos-5-2", &impossible).is_none());
+        assert!(estimate_response_usd("managed-mythos", &ResponseUsage::default()).is_none());
     }
 }

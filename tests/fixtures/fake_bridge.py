@@ -43,6 +43,7 @@ def turn_done(
     error: str | None = None,
     error_kind: str | None = None,
 ) -> None:
+    response_usage(uncached_input=7, output=5)
     if CONTEXT_WINDOW > 0:
         emit("context", used=12, window=CONTEXT_WINDOW)
     emit(
@@ -59,6 +60,28 @@ def turn_done(
         session_id=TEXT_SESSION,
         error=error,
         error_kind=error_kind,
+    )
+
+
+def response_usage(
+    *,
+    uncached_input: int,
+    output: int,
+    cache_read: int = 0,
+    cache_creation: int = 0,
+    cache_creation_5m: int = 0,
+    cache_creation_1h: int = 0,
+) -> None:
+    emit(
+        "response_usage",
+        usage={
+            "uncached_input_tokens": uncached_input,
+            "output_tokens": output,
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_creation,
+            "cache_creation_5m_input_tokens": cache_creation_5m,
+            "cache_creation_1h_input_tokens": cache_creation_1h,
+        },
     )
 
 
@@ -414,6 +437,13 @@ def main() -> int:
                 return 1
             MODE = "await-tool"
             RESULTS = {}
+            response_usage(
+                uncached_input=11,
+                output=2,
+                cache_read=100,
+                cache_creation=20,
+                cache_creation_5m=20,
+            )
             tool_call("c1", "shell", {"command": "echo hi"})
             emit("tools_pending", count=1)
         elif text.startswith("d9b cap wrap"):

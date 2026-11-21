@@ -120,15 +120,17 @@ unknown call emits a metadata-only `tool_result` row before the exact
 `tool_results_settled` batch barrier. Rows contain an opaque call ID, sanitized tool
 name, outcome/error category, elapsed/timeout milliseconds, and optional numeric
 exit/signal status—never arguments, commands, paths, stdout/stderr, or result text.
+Mythos `response_usage` rows likewise contain numeric token/cache buckets only.
 
 The TUI footer renders active work occupancy as `ctx used/window (percent)` and
-places cost beside it. Mythos shows settled SDK spend plus `+pending` during an
-in-flight query, then replaces it with the exact cumulative result. The unified
-timeline's per-exchange metadata combines individual tool-call count with cumulative
-API input/output traffic; cache reads and cache creation are included in input, and
-`--no-tools` leaves token traffic visible. Internal assessment/compaction calls remain
-in accounting and diagnostics but do not overwrite the work gauge or visible-turn
-metadata.
+places cost beside it. During an in-flight Mythos query, top-level SDK responses
+advance an approximate list-rate total (`~$…`) across tool pauses; the exact
+cumulative SDK result replaces it at settlement. Unknown/managed pricing retains
+the last exact total with `+pending`. The unified timeline's per-exchange metadata
+combines individual tool-call count with cumulative API input/output traffic; cache
+reads and cache creation are included in input, and `--no-tools` leaves token traffic
+visible. Internal assessment/compaction calls remain in accounting and diagnostics
+but do not overwrite the work gauge or visible-turn metadata.
 
 ## Other runtime behaviors
 

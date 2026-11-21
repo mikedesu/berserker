@@ -131,10 +131,11 @@ retains its existing tool records.
 The footer shows the active work context as `ctx used/window (percent)` before
 cost. Internal assessment and compaction requests are still charged and diagnosed,
 but cannot replace that work-context gauge or the visible turn's token line. Mythos
-spend is exact when the SDK settles a result; while a query is still in flight the
-footer shows the last exact total with `+pending` instead of presenting stale spend
-as a live number. A completed local fold immediately updates the gauge and leaves a
-`compacted …` marker in the timeline.
+spend is exact when the SDK settles a result. While a query is in flight, each SDK
+response advances a list-rate estimate such as `~$1.234567`; the exact cumulative
+SDK total replaces it at settlement. If the selected model/rate cannot be priced,
+the footer keeps the last exact total with `+pending`. A completed local fold
+immediately updates the gauge and leaves a `compacted …` marker in the timeline.
 
 `berserker --mythos` opens an automatically saved full-tool agent session. Find its
 ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.
@@ -157,7 +158,8 @@ run/session/correlation IDs, phases, tool rounds and batches, provider/bridge
 lifecycle, and one result row per tool call: opaque call ID, sanitized tool name,
 outcome/error kind, elapsed/timeout milliseconds, and safe process exit/signal
 status. It also records usage, cost, compaction, stops, and sanitized error
-categories. It cannot carry prompts, reasoning, replies, tool arguments/results,
+categories; live Mythos usage rows contain only numeric pricing-bucket counters.
+It cannot carry prompts, reasoning, replies, tool arguments/results,
 target traffic, workspace selectors, environment values, credentials, tokens, or
 raw SDK stderr. Files are mode `0600` inside a mode `0700` automatic directory on
 Unix, rotate at 8 MiB (four parts per run), and automatic journals are retained for

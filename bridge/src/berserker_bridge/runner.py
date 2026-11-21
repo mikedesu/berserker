@@ -427,6 +427,9 @@ class Bridge:
                     )
                     if context is not None:
                         await self._emit(context)
+                    response_usage = protocol.response_usage_from_sdk(message.usage)
+                    if response_usage is not None:
+                        await self._emit(response_usage)
             elif isinstance(message, ResultMessage):
                 if self._pending or self._unannounced:
                     raise BridgeError(

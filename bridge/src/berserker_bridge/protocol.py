@@ -16,6 +16,7 @@ EVENT_TYPES = frozenset(
         "text_delta",
         "thinking_delta",
         "context",
+        "response_usage",
         "tool_call",
         "tools_pending",
         "diagnostic",
@@ -93,6 +94,45 @@ def context(used: int, window: int) -> dict[str, Any]:
     """Latest top-level model context occupancy for display/accounting."""
 
     return {"type": "context", "used": used, "window": window}
+
+
+def response_usage_from_sdk(raw: Any) -> dict[str, Any] | None:
+    """Build a privacy-safe usage event for one top-level model response.
+
+    The final SDK result can aggregate several API responses around tool pauses.
+    This event deliberately preserves the individual response's pricing buckets
+    so Rust can show an approximate in-flight cost without treating it as final
+    token accounting.
+    """
+
+    if not isinstance(raw, dict):
+        return None
+    cache_creation = raw.get("cache_creation")
+    if not isinstance(cache_creation, dict):
+        cache_creation = {}
+    usage = {
+        "uncached_input_tokens": _int(raw.get("input_tokens")),
+        "output_tokens": _int(raw.get("output_tokens")),
+        "cache_read_input_tokens": _int(raw.get("cache_read_input_tokens")),
+        "cache_creation_input_tokens": _int(
+            raw.get("cache_creation_input_tokens")
+        ),
+        "cache_creation_5m_input_tokens": _int(
+            cache_creation.get(
+                "ephemeral_5m_input_tokens",
+                raw.get("cache_creation_5m_input_tokens"),
+            )
+        ),
+        "cache_creation_1h_input_tokens": _int(
+            cache_creation.get(
+                "ephemeral_1h_input_tokens",
+                raw.get("cache_creation_1h_input_tokens"),
+            )
+        ),
+    }
+    if not any(usage.values()):
+        return None
+    return {"type": "response_usage", "usage": usage}
 
 
 def tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:

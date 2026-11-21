@@ -202,6 +202,39 @@ pub struct Usage {
     pub prompt_cache_miss_tokens: u64,
 }
 
+/// Token counters for one provider response while a larger SDK-owned turn is
+/// still in flight.
+///
+/// Mythos can produce several of these responses around tool pauses before its
+/// final [`Usage`] and exact cost arrive. These counters are display-only: they
+/// must never be folded into authoritative turn totals or spend-ledger rows.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct ResponseUsage {
+    #[serde(default)]
+    pub uncached_input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_5m_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_1h_input_tokens: u64,
+}
+
+impl ResponseUsage {
+    pub fn is_empty(&self) -> bool {
+        self.uncached_input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_input_tokens == 0
+            && self.cache_creation_input_tokens == 0
+            && self.cache_creation_5m_input_tokens == 0
+            && self.cache_creation_1h_input_tokens == 0
+    }
+}
+
 /// Provider state recovered while forcing a clean boundary after a capped or
 /// cancelled turn.
 ///
@@ -276,6 +309,10 @@ pub enum StreamEvent {
     /// report this for an individual model response; native HTTP providers use
     /// the agent's existing pre-request estimate instead.
     Context { used: u64, window: u64 },
+    /// Usage for one response inside an SDK-owned turn. Unlike [`Self::Usage`],
+    /// this may arrive repeatedly around tool pauses and exists only to drive a
+    /// live, approximate pending-cost display.
+    ResponseUsage(ResponseUsage),
     /// The provider refused the request. `category` is the API's
     /// `stop_details.category` when available, else `"unspecified"`. Surfaced,
     /// never rerouted; the agent runs no tools for this turn.

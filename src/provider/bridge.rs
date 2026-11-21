@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{
-    EventStream, FinishReason, Message, Provider, ProviderError, ProviderHandoff, StreamEvent,
-    ToolChoice, ToolSpec, Usage,
+    EventStream, FinishReason, Message, Provider, ProviderError, ProviderHandoff, ResponseUsage,
+    StreamEvent, ToolChoice, ToolSpec, Usage,
 };
 use crate::session::{ChatCheckpoint, SpendLedger};
 
@@ -669,6 +669,9 @@ enum BridgeEvent {
         used: u64,
         window: u64,
     },
+    ResponseUsage {
+        usage: ResponseUsage,
+    },
     ToolCall {
         call_id: String,
         name: String,
@@ -1039,6 +1042,18 @@ impl MythosBridge {
                         // typed boundary so no fabricated percentage escapes.
                         if used > 0 && window > 0 {
                             yield StreamEvent::Context { used, window };
+                        }
+                    }
+                    Ok(BridgeEvent::ResponseUsage { usage }) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::EventKind::BridgeEvent,
+                            crate::diagnostics::Fields::bridge(
+                                crate::diagnostics::BridgeEventKind::ResponseUsage,
+                            )
+                            .with_response_usage(&usage),
+                        );
+                        if !usage.is_empty() {
+                            yield StreamEvent::ResponseUsage(usage);
                         }
                     }
                     Ok(BridgeEvent::ToolCall { call_id, name, arguments }) => {
@@ -1656,6 +1671,14 @@ mod tests {
         );
         assert!(events.iter().any(|e| matches!(
             e,
+            StreamEvent::ResponseUsage(ResponseUsage {
+                uncached_input_tokens: 7,
+                output_tokens: 5,
+                ..
+            })
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
             StreamEvent::Context {
                 used: 12,
                 window: 1_000_000
@@ -1727,6 +1750,15 @@ mod tests {
 
         let events = collect_with(&provider, &[Message::user("use-tool")], &tools).await;
         assert_eq!(call_ids(&events), vec!["c1".to_string()]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ResponseUsage(ResponseUsage {
+                uncached_input_tokens: 11,
+                cache_read_input_tokens: 100,
+                cache_creation_5m_input_tokens: 20,
+                ..
+            })
+        )));
         assert!(
             matches!(
                 events.last(),
@@ -1747,6 +1779,14 @@ mod tests {
         ];
         let events = collect_with(&provider, &messages, &tools).await;
         assert_eq!(contents(&events), "got:DENIED: shell is out of scope");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ResponseUsage(ResponseUsage {
+                uncached_input_tokens: 7,
+                output_tokens: 5,
+                ..
+            })
+        )));
         assert!(
             events
                 .iter()

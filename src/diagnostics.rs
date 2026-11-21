@@ -101,6 +101,7 @@ pub enum BridgeEventKind {
     TextDelta,
     ThinkingDelta,
     Context,
+    ResponseUsage,
     ToolBatch,
     ToolCall,
     ToolsPending,
@@ -319,6 +320,12 @@ pub struct Fields {
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_miss_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_5m_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_1h_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cost_present: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_usd: Option<f64>,
@@ -469,6 +476,27 @@ impl Fields {
             self.cache_hit_tokens = Some(usage.prompt_cache_hit_tokens);
             self.cache_miss_tokens = Some(usage.prompt_cache_miss_tokens);
         }
+        self
+    }
+
+    pub fn with_response_usage(mut self, usage: &crate::provider::ResponseUsage) -> Self {
+        let prompt = usage
+            .uncached_input_tokens
+            .saturating_add(usage.cache_read_input_tokens)
+            .saturating_add(usage.cache_creation_input_tokens);
+        self.usage_present = Some(true);
+        self.prompt_tokens = Some(prompt);
+        self.completion_tokens = Some(usage.output_tokens);
+        self.total_tokens = Some(prompt.saturating_add(usage.output_tokens));
+        self.cache_hit_tokens = Some(usage.cache_read_input_tokens);
+        self.cache_miss_tokens = Some(
+            usage
+                .uncached_input_tokens
+                .saturating_add(usage.cache_creation_input_tokens),
+        );
+        self.cache_creation_tokens = Some(usage.cache_creation_input_tokens);
+        self.cache_creation_5m_tokens = Some(usage.cache_creation_5m_input_tokens);
+        self.cache_creation_1h_tokens = Some(usage.cache_creation_1h_input_tokens);
         self
     }
 
@@ -1349,6 +1377,31 @@ mod tests {
         assert_eq!(value["elapsed_ms"], 280_003);
         assert_eq!(value["timeout_ms"], 280_000);
         assert_eq!(value["signal"], 9);
+    }
+
+    #[test]
+    fn response_usage_journal_fields_are_numeric_and_privacy_safe() {
+        let fields = Fields::bridge(BridgeEventKind::ResponseUsage).with_response_usage(
+            &crate::provider::ResponseUsage {
+                uncached_input_tokens: 10,
+                output_tokens: 7,
+                cache_read_input_tokens: 100,
+                cache_creation_input_tokens: 50,
+                cache_creation_5m_input_tokens: 30,
+                cache_creation_1h_input_tokens: 20,
+            },
+        );
+        let value = serde_json::to_value(&fields).unwrap();
+        assert_eq!(value["bridge_event"], "response_usage");
+        assert_eq!(value["prompt_tokens"], 160);
+        assert_eq!(value["completion_tokens"], 7);
+        assert_eq!(value["cache_creation_tokens"], 50);
+        assert_eq!(value["cache_creation_5m_tokens"], 30);
+        assert_eq!(value["cache_creation_1h_tokens"], 20);
+        let encoded = serde_json::to_string(&fields).unwrap();
+        for forbidden in ["prompt_text", "message", "arguments", "result_text"] {
+            assert!(!encoded.contains(forbidden), "{encoded}");
+        }
     }
 
     #[test]

@@ -55,7 +55,7 @@ use crate::autonomy::{
 };
 use crate::logging::LogSink;
 use crate::mythos_chat::{MythosChat, ProjectAccess};
-use crate::provider::{Message, Provider, Usage};
+use crate::provider::{Message, Provider, ResponseUsage, Usage};
 use crate::redact::RedactionChannel;
 use crate::schedule::{self, ScheduleArgs};
 use crate::session::{Recorder, Store};
@@ -112,6 +112,9 @@ pub enum UiEvent {
     },
     /// The current turn's running token usage (for the live footer cost).
     Usage(Usage),
+    /// One SDK response's provisional pricing counters. These accumulate only
+    /// into the in-flight cost estimate, never the authoritative token line.
+    ResponseUsage(ResponseUsage),
     /// Provider-reported cumulative run spend. This is authoritative (Mythos),
     /// unlike the static token-rate estimate used for supported HTTP models.
     ProviderCost {
@@ -218,6 +221,9 @@ impl EventSink for TuiSink {
     }
     fn on_usage(&mut self, usage: &Usage) {
         self.send(UiEvent::Usage(*usage));
+    }
+    fn on_response_usage(&mut self, usage: &ResponseUsage) {
+        self.send(UiEvent::ResponseUsage(*usage));
     }
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.send(UiEvent::Compaction {
@@ -400,17 +406,22 @@ pub struct App {
     /// Cumulative token usage across the session's turns, for the footer's running
     /// cost estimate. Summed as each turn completes (see the run loop).
     usage: Usage,
-    /// The model id, used only to price `usage` (`pricing::estimate_usd`). Empty in
-    /// `App::default`/tests (⇒ no cost shown); set by [`run`] from the config.
+    /// The model id, used to price HTTP `usage` and provisional SDK responses.
+    /// Empty in `App::default`/tests (⇒ no estimated cost); set by [`run`] from
+    /// the config.
     model: String,
     /// Authoritative provider-reported cumulative run spend. `Some(0.0)` seeds a
     /// cost-reporting provider before its first completed turn; every later event
     /// replaces it rather than being added (the SDK value is already cumulative).
     provider_cost_usd: Option<f64>,
-    /// A cost-reporting provider call is in flight. The SDK cannot expose its exact
-    /// increment until the final result, so the footer labels that increment pending
-    /// instead of presenting the last settled total as live.
+    /// A cost-reporting provider call is in flight. Before response counters
+    /// arrive—or when their rate is unknown—the footer labels the exact increment
+    /// pending; otherwise it renders the moving approximate total.
     provider_cost_pending: bool,
+    /// Sum of individual SDK responses since the last exact cost settlement.
+    /// Kept separate from `turn_usage` so provisional counters cannot enter
+    /// token metadata or authoritative session accounting.
+    pending_response_usage: ResponseUsage,
     /// Optional session-log tee (`--log`). Every applied event is mirrored here
     /// (redacted inside the sink); typed turns + per-turn token totals are logged
     /// explicitly. `None` ⇒ no logging.
@@ -498,6 +509,7 @@ impl Default for App {
             model: String::new(),
             provider_cost_usd: None,
             provider_cost_pending: false,
+            pending_response_usage: ResponseUsage::default(),
             log: None,
             auto: false,
             hunt: false,
@@ -525,11 +537,13 @@ impl App {
     }
 
     fn begin_provider_cost_pending(&mut self) {
+        self.pending_response_usage = ResponseUsage::default();
         self.provider_cost_pending = self.provider_cost_usd.is_some();
     }
 
     fn end_provider_cost_pending(&mut self) {
         self.provider_cost_pending = false;
+        self.pending_response_usage = ResponseUsage::default();
     }
 
     /// Advance the Running spinner one frame (driven by a timer while a turn runs).
@@ -609,7 +623,9 @@ impl App {
                 UiEvent::CostWarning { .. }
                 | UiEvent::Refusal { .. }
                 | UiEvent::ProviderCost { .. } => {}
-                UiEvent::Usage(_) => {} // token totals are logged at the turn boundary
+                // Token totals are logged at the authoritative turn boundary;
+                // provisional usage is display-only.
+                UiEvent::Usage(_) | UiEvent::ResponseUsage(_) => {}
             }
         }
         match ev {
@@ -686,7 +702,15 @@ impl App {
                 self.turn_usage = u;
                 self.record_turn_usage(u);
             }
-            UiEvent::ProviderCost { spent_usd } => self.provider_cost_usd = Some(spent_usd),
+            UiEvent::ResponseUsage(u) => {
+                add_response_usage(&mut self.pending_response_usage, &u);
+                self.provider_cost_pending = self.provider_cost_usd.is_some();
+            }
+            UiEvent::ProviderCost { spent_usd } => {
+                self.provider_cost_usd = Some(spent_usd);
+                self.provider_cost_pending = false;
+                self.pending_response_usage = ResponseUsage::default();
+            }
         }
         self.refresh_diagnostic_status();
     }
@@ -1682,14 +1706,19 @@ fn footer_line(app: &App) -> Line<'static> {
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
     }
     // Prefer real cumulative provider spend (Mythos) over a static token-rate
-    // estimate. A cost-reporting session is seeded at $0 so its first long turn
-    // never looks costless; each SDK event replaces that value because it is already
-    // cumulative across tool, assessment, and settlement calls. For HTTP models,
-    // price completed turns (`usage`) plus the current turn's running usage
-    // (`turn_usage`) using the existing rate card. No target data — safe to leave
-    // unmasked, like context usage.
+    // estimate. While the next exact SDK result is pending, add the separately
+    // accumulated per-response list-rate estimate and mark the combined number
+    // approximate. For HTTP models, price completed turns (`usage`) plus the
+    // current turn's running usage (`turn_usage`) using the existing rate card.
+    // No target data — safe to leave unmasked, like context usage.
     let cost = if let Some(cost) = app.provider_cost_usd {
-        Some((cost, false, app.provider_cost_pending))
+        if !app.pending_response_usage.is_empty() {
+            crate::pricing::estimate_response_usd(&app.model, &app.pending_response_usage)
+                .map(|pending| (cost + pending, true, false))
+                .or(Some((cost, false, app.provider_cost_pending)))
+        } else {
+            Some((cost, false, app.provider_cost_pending))
+        }
     } else {
         let mut priced = app.usage;
         add_usage(&mut priced, &app.turn_usage);
@@ -1698,7 +1727,7 @@ fn footer_line(app: &App) -> Line<'static> {
     if let Some((cost, estimated, pending)) = cost {
         // Cost gets its own highlight (yellow/gold) so it stands out from the dim
         // footer chrome. `~` distinguishes a rate-card estimate from SDK spend;
-        // `+pending` says the exact SDK increment is unresolved until ResultMessage.
+        // `+pending` is retained only when no honest numeric estimate is available.
         spans.push(Span::styled(
             format!(
                 "· {}${cost:.6}{} ",
@@ -2139,6 +2168,25 @@ fn add_usage(acc: &mut Usage, u: &Usage) {
     acc.total_tokens += u.total_tokens;
     acc.prompt_cache_hit_tokens += u.prompt_cache_hit_tokens;
     acc.prompt_cache_miss_tokens += u.prompt_cache_miss_tokens;
+}
+
+fn add_response_usage(acc: &mut ResponseUsage, u: &ResponseUsage) {
+    acc.uncached_input_tokens = acc
+        .uncached_input_tokens
+        .saturating_add(u.uncached_input_tokens);
+    acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
+    acc.cache_read_input_tokens = acc
+        .cache_read_input_tokens
+        .saturating_add(u.cache_read_input_tokens);
+    acc.cache_creation_input_tokens = acc
+        .cache_creation_input_tokens
+        .saturating_add(u.cache_creation_input_tokens);
+    acc.cache_creation_5m_input_tokens = acc
+        .cache_creation_5m_input_tokens
+        .saturating_add(u.cache_creation_5m_input_tokens);
+    acc.cache_creation_1h_input_tokens = acc
+        .cache_creation_1h_input_tokens
+        .saturating_add(u.cache_creation_1h_input_tokens);
 }
 
 /// Record a typed operator submission for Up/Down recall: add it to the in-memory ring
@@ -3016,7 +3064,8 @@ pub async fn run<P: Provider>(
                                     app.busy_note = Some("compacting…".to_string());
                                     guard.draw(&app)?;
                                     let folded = compact_or_interrupt(
-                                        agent, messages, &mut input, &mut app, &mut guard,
+                                        agent, messages, &mut sink, &mut rx, &mut input, &mut app,
+                                        &mut guard,
                                     )
                                     .await?;
                                     app.busy_note = None;
@@ -3653,12 +3702,14 @@ async fn assess_or_interrupt<P: Provider>(
 async fn compact_or_interrupt<P: Provider>(
     agent: &Agent<P>,
     messages: &[Message],
+    sink: &mut TuiSink,
+    rx: &mut UnboundedReceiver<UiEvent>,
     input: &mut EventStream,
     app: &mut App,
     guard: &mut TerminalGuard,
 ) -> Result<Option<FoldReport>> {
     app.begin_provider_cost_pending();
-    let fut = agent.compact_now(messages);
+    let fut = agent.compact_now_with_sink(messages, sink);
     tokio::pin!(fut);
     // Animate the "compacting" spinner on a timer so it moves even though the fold emits
     // no events (one summary call); mirrors `run_turn`. First tick fires immediately.
@@ -3670,9 +3721,21 @@ async fn compact_or_interrupt<P: Provider>(
                 guard.draw(app)?;
             }
             report = &mut fut => {
+                while let Ok(event) = rx.try_recv() {
+                    app.apply(event);
+                }
                 app.end_provider_cost_pending();
                 return Ok(Some(report));
             },
+            maybe = rx.recv() => {
+                if let Some(event) = maybe {
+                    app.apply(event);
+                    while let Ok(event) = rx.try_recv() {
+                        app.apply(event);
+                    }
+                    guard.draw(app)?;
+                }
+            }
             maybe = input.next() => match maybe {
                 Some(Ok(Event::Key(key)))
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -4719,6 +4782,74 @@ mod tests {
         let entries = activity_entries(&app);
         assert_eq!(entries.len(), 1);
         assert!(entries[0].1.contains("50% of cap"));
+    }
+
+    #[test]
+    fn mythos_cost_advances_with_each_response_then_reconciles_exactly() {
+        let mut app = App::new();
+        app.model = "claude-mythos-5-2".to_string();
+        app.provider_cost_usd = Some(1.0);
+        app.begin_provider_cost_pending();
+        assert!(footer_str(&app).contains("$1.000000 +pending"));
+
+        // The same SDK response updates context and provisional pricing. Live
+        // usage must not enter the authoritative turn token metadata.
+        app.apply(UiEvent::Context {
+            used: 350_000,
+            threshold: None,
+            window: 1_000_000,
+        });
+        app.apply(UiEvent::ResponseUsage(ResponseUsage {
+            uncached_input_tokens: 1_000_000,
+            ..Default::default()
+        }));
+        let first = footer_str(&app);
+        assert!(first.contains("ctx 350k/1m (35.0%)"), "{first}");
+        assert!(first.contains("~$17.000000"), "{first}");
+        assert!(!first.contains("+pending"), "{first}");
+        assert_eq!(app.turn_usage.total_tokens, 0);
+
+        // A later response after a tool pause accumulates rather than replacing
+        // the first response or touching final token accounting.
+        app.apply(UiEvent::ResponseUsage(ResponseUsage {
+            output_tokens: 1_000_000,
+            ..Default::default()
+        }));
+        let second = footer_str(&app);
+        assert!(second.contains("~$97.000000"), "{second}");
+        assert_eq!(app.usage.total_tokens, 0);
+        assert_eq!(app.turn_usage.total_tokens, 0);
+
+        // ResultMessage's SDK total is authoritative and replaces the estimate.
+        app.apply(UiEvent::ProviderCost { spent_usd: 94.25 });
+        let settled = footer_str(&app);
+        assert!(settled.contains("$94.250000"), "{settled}");
+        assert!(!settled.contains('~'), "{settled}");
+        assert!(!settled.contains("+pending"), "{settled}");
+        assert!(app.pending_response_usage.is_empty());
+    }
+
+    #[test]
+    fn unpriceable_or_failed_provider_call_keeps_an_honest_fallback() {
+        let mut app = App::new();
+        app.model = "managed-mythos".to_string();
+        app.provider_cost_usd = Some(2.0);
+        app.begin_provider_cost_pending();
+        app.apply(UiEvent::ResponseUsage(ResponseUsage {
+            output_tokens: 100,
+            ..Default::default()
+        }));
+        let pending = footer_str(&app);
+        assert!(pending.contains("$2.000000 +pending"), "{pending}");
+        assert!(!pending.contains("~$"), "{pending}");
+
+        // Failure/cancellation drops the unresolved estimate instead of letting
+        // stale counters leak into the next request.
+        app.end_provider_cost_pending();
+        let failed = footer_str(&app);
+        assert!(failed.contains("$2.000000"), "{failed}");
+        assert!(!failed.contains("+pending"), "{failed}");
+        assert!(app.pending_response_usage.is_empty());
     }
 
     #[test]

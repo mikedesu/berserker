@@ -39,6 +39,9 @@ class EncodeTests(unittest.TestCase):
             protocol.text_delta("x"),
             protocol.thinking_delta("y"),
             protocol.context(350_000, 1_000_000),
+            protocol.response_usage_from_sdk(
+                {"input_tokens": 3, "output_tokens": 2}
+            ),
             protocol.tool_call("c1", "shell", {"cmd": "id"}),
             protocol.tools_pending(1),
             protocol.diagnostic(
@@ -120,6 +123,38 @@ class UsageTests(unittest.TestCase):
         )
         self.assertEqual(usage["prompt_tokens"], 0)
         self.assertEqual(usage["completion_tokens"], 0)
+
+    def test_response_usage_preserves_pricing_buckets(self):
+        event = protocol.response_usage_from_sdk(
+            {
+                "input_tokens": 10,
+                "output_tokens": 7,
+                "cache_read_input_tokens": 100,
+                "cache_creation_input_tokens": 50,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 30,
+                    "ephemeral_1h_input_tokens": 20,
+                },
+            }
+        )
+        self.assertEqual(
+            event,
+            {
+                "type": "response_usage",
+                "usage": {
+                    "uncached_input_tokens": 10,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 50,
+                    "cache_creation_5m_input_tokens": 30,
+                    "cache_creation_1h_input_tokens": 20,
+                },
+            },
+        )
+
+    def test_response_usage_ignores_empty_or_malformed_readings(self):
+        for raw in (None, [], "usage", {}, {"input_tokens": True}):
+            self.assertIsNone(protocol.response_usage_from_sdk(raw))
 
     def test_context_uses_latest_response_including_cache_and_output(self):
         event = protocol.context_from_sdk(

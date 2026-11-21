@@ -476,10 +476,10 @@ class ToolBatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _AssistantMessage:
-    def __init__(self, content):
+    def __init__(self, content, usage=None, parent_tool_use_id=None):
         self.content = content
-        self.parent_tool_use_id = None
-        self.usage = None
+        self.parent_tool_use_id = parent_tool_use_id
+        self.usage = usage
 
 
 class _ResultMessage:
@@ -512,6 +512,58 @@ class _ToolUseBlock:
 
 
 class TurnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_top_level_assistant_emits_context_and_response_usage(self):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        usage = {
+            "input_tokens": 10,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 50,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 30,
+                "ephemeral_1h_input_tokens": 20,
+            },
+        }
+
+        async def messages():
+            yield _AssistantMessage([], usage=usage)
+            yield _ResultMessage()
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(side_effect=messages),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        bridge.context_window = 1_000_000
+
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            await bridge.turn("measure this response")
+
+        self.assertEqual(
+            [event["type"] for event in events],
+            [
+                "diagnostic",
+                "context",
+                "response_usage",
+                "diagnostic",
+                "turn_done",
+            ],
+        )
+        self.assertEqual(events[1]["used"], 167)
+        self.assertEqual(events[2]["usage"]["cache_creation_1h_input_tokens"], 20)
+
     async def test_sdk_owned_tool_block_without_handler_completes(self):
         events = []
 
