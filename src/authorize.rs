@@ -506,7 +506,10 @@ fn collect_segment_write_targets(segment: &str, targets: &mut Vec<String>) {
             // Spaced redirect: the next token is the file (unless it is an fd dup).
             if let Some(next) = raw.get(i + 1) {
                 if !next.starts_with('&') {
-                    targets.push((*next).to_string());
+                    let target = strip_unescaped_command_closers(next);
+                    if !target.is_empty() {
+                        targets.push(target.to_string());
+                    }
                 }
                 i += 2;
                 continue;
@@ -586,11 +589,36 @@ fn attached_redirect_target(tok: &str) -> Option<String> {
     let rest = rest.strip_prefix('>')?;
     let rest = rest.strip_prefix('>').unwrap_or(rest);
     let rest = rest.strip_prefix('|').unwrap_or(rest);
+    // Whitespace tokenization leaves a command-substitution closer attached to
+    // its final redirect word: `$(stat file 2>/dev/null)` arrives here as
+    // `/dev/null)`. The `)` is shell syntax, not part of the filesystem path.
+    // Remove only unescaped trailing closers; `\)` remains a literal path byte.
+    let rest = strip_unescaped_command_closers(rest);
     if rest.is_empty() || rest.starts_with('&') {
         None
     } else {
         Some(rest.to_string())
     }
+}
+
+/// Remove unescaped `)` tokens that close a shell subshell or `$(...)` after a
+/// redirect word. With no intervening whitespace, the coarse tokenizer above
+/// otherwise mistakes the closer for part of the path (`/dev/null)`). An escaped
+/// closer (`\)`) is a literal filename character and must remain.
+fn strip_unescaped_command_closers(mut token: &str) -> &str {
+    while let Some(prefix) = token.strip_suffix(')') {
+        let backslashes = prefix
+            .as_bytes()
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            break;
+        }
+        token = prefix;
+    }
+    token
 }
 
 #[cfg(test)]
@@ -858,6 +886,43 @@ mod tests {
         assert!(t("curl https://example.com").is_empty());
         assert!(t("foo 2>&1").is_empty());
         assert!(t("ls -la").is_empty());
+    }
+
+    #[test]
+    fn command_substitution_redirect_closer_is_not_part_of_the_path() {
+        let t = shell_write_targets;
+
+        assert_eq!(
+            t(r#"sz=$(stat -c %s "$HERE/$tag.body" 2>/dev/null)"#),
+            vec!["/dev/null".to_string()]
+        );
+        assert_eq!(
+            t(r#"sz=$(stat -c %s "$HERE/$tag.body" 2> /dev/null)"#),
+            vec!["/dev/null".to_string()]
+        );
+        assert_eq!(t("sz=$(cat file 2>/dev/sda)"), vec!["/dev/sda".to_string()]);
+        assert_eq!(
+            t(r"printf x 2>/dev/null\)"),
+            vec![r"/dev/null\)".to_string()]
+        );
+
+        let p = EngagementPolicy::new(PathBuf::from("/work/proj"));
+        let harmless = p.authorize(&Invocation {
+            tool: "shell",
+            args: &json!({
+                "command": r#"cat > q.sh <<'EOF'
+sz=$(stat -c %s "$HERE/$tag.body" 2>/dev/null)
+EOF
+bash q.sh"#
+            }),
+        });
+        assert_eq!(harmless.effect, Effect::Allow);
+
+        let real_device = p.authorize(&Invocation {
+            tool: "shell",
+            args: &json!({"command": "sz=$(cat file 2>/dev/sda)"}),
+        });
+        assert_eq!(real_device.effect, Effect::Deny);
     }
 
     #[test]
