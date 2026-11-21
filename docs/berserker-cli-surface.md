@@ -114,6 +114,15 @@ promoted to the full-tool transcript path on first resume.
 `[agent] max_tool_rounds`; CLI wins. A finite cap denies every later call without
 dispatch and leaves no pending provider tool id before the next assessment or turn.
 
+The TUI footer renders active work occupancy as `ctx used/window (percent)` and
+places cost beside it. Mythos shows settled SDK spend plus `+pending` during an
+in-flight query, then replaces it with the exact cumulative result. The unified
+timeline's per-exchange metadata combines individual tool-call count with cumulative
+API input/output traffic; cache reads and cache creation are included in input, and
+`--no-tools` leaves token traffic visible. Internal assessment/compaction calls remain
+in accounting and diagnostics but do not overwrite the work gauge or visible-turn
+metadata.
+
 ## Other runtime behaviors
 
 - REPL slash commands: `/exit`, `/quit` (quit), `/reset` (clear history).

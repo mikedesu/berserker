@@ -97,6 +97,14 @@ pub enum UiEvent {
         name: String,
         reason: String,
     },
+    /// Cheap Rust pre-request estimate. It is a fallback only: once a provider
+    /// measurement arrives in this visible exchange, later estimates are ignored.
+    ContextEstimate {
+        used: u64,
+        threshold: Option<u64>,
+        window: u64,
+    },
+    /// Provider-measured occupancy for the active visible exchange.
     Context {
         used: u64,
         threshold: Option<u64>,
@@ -167,6 +175,13 @@ impl EventSink for TuiSink {
             reason: reason.to_string(),
         });
     }
+    fn on_context_estimate(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+        self.send(UiEvent::ContextEstimate {
+            used,
+            threshold,
+            window,
+        });
+    }
     fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
         self.send(UiEvent::Context {
             used,
@@ -219,6 +234,14 @@ impl EventSink for TuiSink {
 // App state (the editing/scroll/reducer logic is pure and unit-tested)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TurnMetadata {
+    tool_calls: usize,
+    /// Completed API traffic for this operator-visible assistant exchange.
+    /// Input includes cache creation + cache reads when the provider reports them.
+    tokens: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConvKind {
     /// The startup ASCII banner, seeded once at the top (rendered verbatim).
@@ -228,8 +251,8 @@ enum ConvKind {
     Note,
     User,
     Thinking,
-    /// One compact, live-updated count for all tool calls in an assistant turn.
-    ToolSummary(usize),
+    /// One stable, live-updated metadata line between thinking and answer.
+    TurnMetadata(TurnMetadata),
     /// A concise harness/provider event embedded in the chronological timeline.
     Activity(Role),
     Answer,
@@ -346,6 +369,9 @@ impl Approver for TuiProjectApprover {
 pub struct App {
     conversation: Vec<ConvBlock>,
     context: Option<(u64, Option<u64>, u64)>,
+    /// A provider measurement has won context precedence in the current visible
+    /// assistant exchange. Reset at a new exchange or a real local fold.
+    provider_context_for_turn: bool,
     mode: Mode,
     conv_scroll: u16,
     input: TextArea<'static>,
@@ -353,7 +379,7 @@ pub struct App {
     /// Keeping them stable collapses many model/tool cycles into thinking → tool
     /// count → answer without losing the turn's chronological position.
     turn_thinking: Option<usize>,
-    turn_tools: Option<usize>,
+    turn_metadata: Option<usize>,
     turn_answer: Option<usize>,
     /// Render answer blocks as formatted markdown (off ⇒ raw text; `--no-markdown`).
     markdown: bool,
@@ -381,6 +407,10 @@ pub struct App {
     /// cost-reporting provider before its first completed turn; every later event
     /// replaces it rather than being added (the SDK value is already cumulative).
     provider_cost_usd: Option<f64>,
+    /// A cost-reporting provider call is in flight. The SDK cannot expose its exact
+    /// increment until the final result, so the footer labels that increment pending
+    /// instead of presenting the last settled total as live.
+    provider_cost_pending: bool,
     /// Optional session-log tee (`--log`). Every applied event is mirrored here
     /// (redacted inside the sink); typed turns + per-turn token totals are logged
     /// explicitly. `None` ⇒ no logging.
@@ -452,11 +482,12 @@ impl Default for App {
         App {
             conversation: Vec::new(),
             context: None,
+            provider_context_for_turn: false,
             mode: Mode::Running, // the initial task runs first
             conv_scroll: 0,
             input: fresh_input(),
             turn_thinking: None,
-            turn_tools: None,
+            turn_metadata: None,
             turn_answer: None,
             markdown: true,
             show_thinking: true,
@@ -466,6 +497,7 @@ impl Default for App {
             usage: Usage::default(),
             model: String::new(),
             provider_cost_usd: None,
+            provider_cost_pending: false,
             log: None,
             auto: false,
             hunt: false,
@@ -490,6 +522,14 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn begin_provider_cost_pending(&mut self) {
+        self.provider_cost_pending = self.provider_cost_usd.is_some();
+    }
+
+    fn end_provider_cost_pending(&mut self) {
+        self.provider_cost_pending = false;
     }
 
     /// Advance the Running spinner one frame (driven by a timer while a turn runs).
@@ -551,7 +591,12 @@ impl App {
                 UiEvent::ToolCall { name, args } => l.on_tool_call(name, args),
                 UiEvent::ToolResult { name, result, ok } => l.on_tool_result(name, result, *ok),
                 UiEvent::Blocked { name, reason } => l.on_blocked(name, reason),
-                UiEvent::Context {
+                UiEvent::ContextEstimate {
+                    used,
+                    threshold,
+                    window,
+                }
+                | UiEvent::Context {
                     used,
                     threshold,
                     window,
@@ -585,21 +630,36 @@ impl App {
             UiEvent::Blocked { name, reason } => {
                 self.act(Role::Blocked, format!("{name} blocked  {reason}"))
             }
+            UiEvent::ContextEstimate {
+                used,
+                threshold,
+                window,
+            } => {
+                if !self.provider_context_for_turn {
+                    self.context = Some((used, threshold, window));
+                }
+            }
             UiEvent::Context {
                 used,
                 threshold,
                 window,
-            } => self.context = Some((used, threshold, window)),
+            } => {
+                self.context = Some((used, threshold, window));
+                self.provider_context_for_turn = true;
+            }
             UiEvent::Compaction {
                 folded,
                 summary_tokens,
-            } => self.act(
-                Role::Dim,
-                format!(
-                    "compacted {folded} msg(s) → ~{} tok",
-                    fmt_tokens(summary_tokens)
-                ),
-            ),
+            } => {
+                self.provider_context_for_turn = false;
+                self.act(
+                    Role::Dim,
+                    format!(
+                        "compacted {folded} msg(s) → ~{} tok",
+                        fmt_tokens(summary_tokens)
+                    ),
+                );
+            }
             UiEvent::Trim { dropped } => self.act(
                 Role::Error,
                 format!("trimmed {dropped} oldest msg(s) to fit"),
@@ -616,9 +676,13 @@ impl App {
                 Role::Blocked,
                 format!("model refusal (category: {category})"),
             ),
-            // The turn's running usage — drives the live footer cost (added on top of
-            // `usage`, the total of completed turns).
-            UiEvent::Usage(u) => self.turn_usage = u,
+            // The turn's running usage drives both the live footer estimate and the
+            // stable metadata line. Updating in place keeps it before an answer even
+            // when final usage arrives after streamed content.
+            UiEvent::Usage(u) => {
+                self.turn_usage = u;
+                self.record_turn_usage(u);
+            }
             UiEvent::ProviderCost { spent_usd } => self.provider_cost_usd = Some(spent_usd),
         }
         self.refresh_diagnostic_status();
@@ -628,8 +692,9 @@ impl App {
     /// the turn runs, so repeated model ↔ tool cycles render as one compact group.
     fn begin_assistant_turn(&mut self) {
         self.turn_thinking = None;
-        self.turn_tools = None;
+        self.turn_metadata = None;
         self.turn_answer = None;
+        self.provider_context_for_turn = false;
         self.conv_scroll = 0;
     }
 
@@ -644,7 +709,7 @@ impl App {
         // Providers normally emit reasoning before tools, but keep the grouped
         // layout deterministic even if events arrive in a different order.
         let index = self
-            .turn_tools
+            .turn_metadata
             .into_iter()
             .chain(self.turn_answer)
             .min()
@@ -657,7 +722,7 @@ impl App {
     fn insert_turn_block(&mut self, index: usize, kind: ConvKind, text: String) {
         for slot in [
             &mut self.turn_thinking,
-            &mut self.turn_tools,
+            &mut self.turn_metadata,
             &mut self.turn_answer,
         ] {
             if let Some(existing) = slot.as_mut()
@@ -693,19 +758,59 @@ impl App {
     }
 
     fn record_tool_call(&mut self) {
-        if let Some(index) = self.turn_tools
+        if let Some(index) = self.turn_metadata
             && let Some(block) = self.conversation.get_mut(index)
-            && let ConvKind::ToolSummary(count) = &mut block.kind
+            && let ConvKind::TurnMetadata(metadata) = &mut block.kind
         {
-            *count = count.saturating_add(1);
+            metadata.tool_calls = metadata.tool_calls.saturating_add(1);
             return;
         }
         let index = self
             .turn_answer
             .unwrap_or(self.conversation.len())
             .min(self.conversation.len());
-        self.insert_turn_block(index, ConvKind::ToolSummary(1), String::new());
-        self.turn_tools = Some(index);
+        self.insert_turn_block(
+            index,
+            ConvKind::TurnMetadata(TurnMetadata {
+                tool_calls: 1,
+                tokens: None,
+            }),
+            String::new(),
+        );
+        self.turn_metadata = Some(index);
+    }
+
+    fn record_turn_usage(&mut self, usage: Usage) {
+        let input = usage.prompt_tokens;
+        let output = usage.completion_tokens;
+        let has_usage = input > 0
+            || output > 0
+            || usage.total_tokens > 0
+            || usage.prompt_cache_hit_tokens > 0
+            || usage.prompt_cache_miss_tokens > 0;
+        if !has_usage {
+            return;
+        }
+        if let Some(index) = self.turn_metadata
+            && let Some(block) = self.conversation.get_mut(index)
+            && let ConvKind::TurnMetadata(metadata) = &mut block.kind
+        {
+            metadata.tokens = Some((input, output));
+            return;
+        }
+        let index = self
+            .turn_answer
+            .unwrap_or(self.conversation.len())
+            .min(self.conversation.len());
+        self.insert_turn_block(
+            index,
+            ConvKind::TurnMetadata(TurnMetadata {
+                tool_calls: 0,
+                tokens: Some((input, output)),
+            }),
+            String::new(),
+        );
+        self.turn_metadata = Some(index);
     }
 
     fn append_conv(&mut self, kind: ConvKind, text: &str) {
@@ -834,16 +939,6 @@ impl App {
         self.act(Role::Error, line);
     }
 
-    fn note_tokens(&mut self, u: &Usage) {
-        self.act(
-            Role::Usage,
-            format!(
-                "tokens prompt={} completion={} total={}",
-                u.prompt_tokens, u.completion_tokens, u.total_tokens
-            ),
-        );
-    }
-
     /// Log an operator turn to the session transcript (wholesale-masked in the sink
     /// when redacting), if logging.
     fn log_user_turn(&mut self, text: &str) {
@@ -941,6 +1036,7 @@ impl App {
         self.conversation.clear();
         self.begin_assistant_turn();
         self.context = None;
+        self.provider_context_for_turn = false;
         self.clear_input();
         self.push_note_conv("— context cleared —");
     }
@@ -1458,15 +1554,41 @@ fn conversation_text(app: &App) -> Text<'static> {
                     }
                 }
             }
-            ConvKind::ToolSummary(count) => {
-                let noun = if count == 1 { "tool" } else { "tools" };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", Role::ToolCall.glyph()),
+            ConvKind::TurnMetadata(metadata) => {
+                let glyph_role = if metadata.tool_calls > 0 {
+                    Role::ToolCall
+                } else {
+                    Role::Usage
+                };
+                let mut spans = vec![Span::styled(
+                    format!("{} ", glyph_role.glyph()),
+                    role_style(glyph_role),
+                )];
+                if metadata.tool_calls > 0 {
+                    let noun = if metadata.tool_calls == 1 {
+                        "tool"
+                    } else {
+                        "tools"
+                    };
+                    spans.push(Span::styled(
+                        format!("{} {noun} called", metadata.tool_calls),
                         role_style(Role::ToolCall),
-                    ),
-                    Span::styled(format!("{count} {noun} called"), role_style(Role::ToolCall)),
-                ]));
+                    ));
+                }
+                if let Some((input, output)) = metadata.tokens {
+                    if metadata.tool_calls > 0 {
+                        spans.push(Span::styled(" · ", dim));
+                    }
+                    spans.push(Span::styled(
+                        format!(
+                            "{} input · {} output",
+                            fmt_tokens(input),
+                            fmt_tokens(output)
+                        ),
+                        role_style(Role::Usage),
+                    ));
+                }
+                lines.push(Line::from(spans));
             }
             ConvKind::Activity(role) => {
                 // Operational notices share the chronology but remain visually
@@ -1545,12 +1667,12 @@ fn footer_line(app: &App) -> Line<'static> {
     let mut spans = Vec::new();
     if let Some((used, _, window)) = app.context {
         let ctx = if window > 0 {
-            let pct = used
-                .saturating_mul(100)
-                .checked_div(window)
-                .unwrap_or(0)
-                .min(100);
-            format!(" ctx {pct}% ")
+            let pct = used as f64 * 100.0 / window as f64;
+            format!(
+                " ctx {}/{} ({pct:.1}%) ",
+                fmt_tokens(used),
+                fmt_tokens(window)
+            )
         } else {
             format!(" ctx {} tok ", fmt_tokens(used))
         };
@@ -1564,17 +1686,22 @@ fn footer_line(app: &App) -> Line<'static> {
     // (`turn_usage`) using the existing rate card. No target data — safe to leave
     // unmasked, like context usage.
     let cost = if let Some(cost) = app.provider_cost_usd {
-        Some((cost, false))
+        Some((cost, false, app.provider_cost_pending))
     } else {
         let mut priced = app.usage;
         add_usage(&mut priced, &app.turn_usage);
-        crate::pricing::estimate_usd(&app.model, &priced).map(|cost| (cost, true))
+        crate::pricing::estimate_usd(&app.model, &priced).map(|cost| (cost, true, false))
     };
-    if let Some((cost, estimated)) = cost {
+    if let Some((cost, estimated, pending)) = cost {
         // Cost gets its own highlight (yellow/gold) so it stands out from the dim
-        // footer chrome. `~` distinguishes a rate-card estimate from SDK spend.
+        // footer chrome. `~` distinguishes a rate-card estimate from SDK spend;
+        // `+pending` says the exact SDK increment is unresolved until ResultMessage.
         spans.push(Span::styled(
-            format!("· {}${cost:.6} ", if estimated { "~" } else { "" }),
+            format!(
+                "· {}${cost:.6}{} ",
+                if estimated { "~" } else { "" },
+                if pending { " +pending" } else { "" }
+            ),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -2314,7 +2441,6 @@ pub async fn run<P: Provider>(
                     summary.last_stop = Some(o.stop);
                     summary.cost_usd = o.cost_usd;
                     summary.refusal = o.refusal.clone();
-                    app.note_tokens(&o.usage);
                     if o.stop == StopReason::MaxSteps {
                         app.note(Role::Error, "turn hit the tool-round budget");
                     }
@@ -2892,7 +3018,24 @@ pub async fn run<P: Provider>(
                                     .await?;
                                     app.busy_note = None;
                                     match folded {
-                                        Some(r) => report_compaction_tui(&r, &mut app),
+                                        Some(r) => {
+                                            add_usage(&mut summary.usage, &r.usage);
+                                            add_usage(&mut app.usage, &r.usage);
+                                            if let Some(cost) = r.cost_usd {
+                                                summary.cost_usd = Some(cost);
+                                                app.provider_cost_usd = Some(cost);
+                                                if let (Some(cap), Some(percent)) =
+                                                    (r.cost_cap_usd, r.cost_warning_percent)
+                                                {
+                                                    app.apply(UiEvent::CostWarning {
+                                                        percent,
+                                                        spent_usd: cost,
+                                                        cap_usd: cap,
+                                                    });
+                                                }
+                                            }
+                                            report_compaction_tui(&r, &mut app);
+                                        }
                                         None => {
                                             app.note(Role::Dim, "compaction canceled".to_string())
                                         }
@@ -3092,7 +3235,6 @@ pub async fn run_mythos_chat(
             match end {
                 TurnEnd::Done(outcome) => {
                     add_usage(&mut app.usage, &outcome.usage);
-                    app.note_tokens(&outcome.usage);
                     app.log_turn_end(Some(&outcome.usage));
                     if outcome.stop == StopReason::CostCap {
                         app.note(Role::Usage, "cost cap reached");
@@ -3242,6 +3384,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
     mut approvals: Option<&mut mpsc::Receiver<ProjectApproval>>,
 ) -> Result<TurnEnd> {
     app.begin_assistant_turn();
+    app.begin_provider_cost_pending();
     tokio::pin!(fut);
 
     // Advance the Running spinner on a timer so it animates even when no agent event
@@ -3263,6 +3406,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
                         TurnEnd::Failed
                     }
                 };
+                app.end_provider_cost_pending();
                 guard.draw(app)?;
                 return Ok(end);
             }
@@ -3292,7 +3436,10 @@ async fn wait_for_turn<E: std::fmt::Display>(
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                     {
                         match app.running_action(key, Instant::now()) {
-                            Action::Cancel => return Ok(TurnEnd::Cancelled),
+                            Action::Cancel => {
+                                app.end_provider_cost_pending();
+                                return Ok(TurnEnd::Cancelled);
+                            }
                             Action::ScrollUp(n) => app.scroll(n as i32),
                             Action::ScrollDown(n) => app.scroll(-(n as i32)),
                             _ if key.kind == KeyEventKind::Press && key.modifiers.is_empty()
@@ -3307,7 +3454,10 @@ async fn wait_for_turn<E: std::fmt::Display>(
                         guard.draw(app)?;
                     }
                     Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
-                    Some(Err(_)) | None => return Ok(TurnEnd::Cancelled),
+                    Some(Err(_)) | None => {
+                        app.end_provider_cost_pending();
+                        return Ok(TurnEnd::Cancelled);
+                    }
                     _ => {}
                 }
             }
@@ -3394,7 +3544,7 @@ async fn settle_cancelled_agent<P: Provider>(
             if handoff.usage.total_tokens > 0 {
                 add_usage(&mut summary.usage, &handoff.usage);
                 add_usage(&mut app.usage, &handoff.usage);
-                app.note_tokens(&handoff.usage);
+                app.apply(UiEvent::Usage(handoff.usage));
             }
             if let Some(cost) = handoff.cost_usd {
                 summary.cost_usd = Some(cost);
@@ -3438,6 +3588,8 @@ async fn assess_or_interrupt<P: Provider>(
     app: &mut App,
     guard: &mut TerminalGuard,
 ) -> Result<Option<Result<TextOutcome, AgentError>>> {
+    app.begin_provider_cost_pending();
+    guard.draw(app)?;
     let fut = agent.complete_text_with_sink(messages, sink);
     tokio::pin!(fut);
     loop {
@@ -3446,6 +3598,7 @@ async fn assess_or_interrupt<P: Provider>(
                 while let Ok(event) = rx.try_recv() {
                     app.apply(event);
                 }
+                app.end_provider_cost_pending();
                 guard.draw(app)?;
                 return Ok(Some(res));
             }
@@ -3464,8 +3617,14 @@ async fn assess_or_interrupt<P: Provider>(
                 {
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match key.code {
-                        KeyCode::Char('c') if ctrl => return Ok(None),
-                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if ctrl => {
+                            app.end_provider_cost_pending();
+                            return Ok(None);
+                        }
+                        KeyCode::Esc => {
+                            app.end_provider_cost_pending();
+                            return Ok(None);
+                        }
                         KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
                         KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
@@ -3474,7 +3633,10 @@ async fn assess_or_interrupt<P: Provider>(
                     }
                 }
                 Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
-                Some(Err(_)) | None => return Ok(None),
+                Some(Err(_)) | None => {
+                    app.end_provider_cost_pending();
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -3492,6 +3654,7 @@ async fn compact_or_interrupt<P: Provider>(
     app: &mut App,
     guard: &mut TerminalGuard,
 ) -> Result<Option<FoldReport>> {
+    app.begin_provider_cost_pending();
     let fut = agent.compact_now(messages);
     tokio::pin!(fut);
     // Animate the "compacting" spinner on a timer so it moves even though the fold emits
@@ -3503,15 +3666,24 @@ async fn compact_or_interrupt<P: Provider>(
                 app.tick_spinner();
                 guard.draw(app)?;
             }
-            report = &mut fut => return Ok(Some(report)),
+            report = &mut fut => {
+                app.end_provider_cost_pending();
+                return Ok(Some(report));
+            },
             maybe = input.next() => match maybe {
                 Some(Ok(Event::Key(key)))
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match key.code {
-                        KeyCode::Char('c') if ctrl => return Ok(None),
-                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if ctrl => {
+                            app.end_provider_cost_pending();
+                            return Ok(None);
+                        }
+                        KeyCode::Esc => {
+                            app.end_provider_cost_pending();
+                            return Ok(None);
+                        }
                         KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
                         KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
@@ -3520,7 +3692,10 @@ async fn compact_or_interrupt<P: Provider>(
                     }
                 }
                 Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
-                Some(Err(_)) | None => return Ok(None),
+                Some(Err(_)) | None => {
+                    app.end_provider_cost_pending();
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -3533,11 +3708,15 @@ fn report_compaction_tui(report: &FoldReport, app: &mut App) {
     if report.folded == 0 {
         app.note(Role::Dim, "nothing to compact yet".to_string());
     } else {
+        let (_, threshold, window) = app.context.unwrap_or((0, None, 0));
+        app.context = Some((report.after, threshold, window));
+        app.provider_context_for_turn = false;
         app.note(
             Role::Prompt,
             format!(
-                "[compacted] {} msg(s) · ~{} → ~{} tok",
-                report.folded, report.before, report.after
+                "compacted {} msg(s) → ~{} tok",
+                report.folded,
+                fmt_tokens(report.after)
             ),
         );
     }
@@ -3616,10 +3795,30 @@ fn fmt_tokens(n: u64) -> String {
     if n < 1_000 {
         n.to_string()
     } else if n < 1_000_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
+        format_compact_number(n as f64 / 1_000.0, "k")
     } else {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
+        format_compact_number(n as f64 / 1_000_000.0, "m")
     }
+}
+
+fn format_compact_number(value: f64, suffix: &str) -> String {
+    let precision = if value < 10.0 {
+        2
+    } else if value < 100.0 {
+        1
+    } else {
+        0
+    };
+    let mut number = format!("{value:.precision$}");
+    if number.contains('.') {
+        while number.ends_with('0') {
+            number.pop();
+        }
+        if number.ends_with('.') {
+            number.pop();
+        }
+    }
+    format!("{number}{suffix}")
 }
 
 /// A countdown clock for the inter-iteration sleep: `m:ss`, or `h:mm:ss` past an
@@ -3726,7 +3925,13 @@ mod tests {
         assert_eq!(app.conversation.len(), 3);
         assert_eq!(app.conversation[0].kind, ConvKind::Thinking);
         assert_eq!(app.conversation[0].text, "first second");
-        assert_eq!(app.conversation[1].kind, ConvKind::ToolSummary(2));
+        assert_eq!(
+            app.conversation[1].kind,
+            ConvKind::TurnMetadata(TurnMetadata {
+                tool_calls: 2,
+                tokens: None,
+            })
+        );
         assert_eq!(app.conversation[2].kind, ConvKind::Answer);
         assert_eq!(app.conversation[2].text, "done");
         assert_eq!(app.context, Some((10, Some(800), 1000)));
@@ -3746,7 +3951,7 @@ mod tests {
         assert_eq!(
             app.conversation
                 .iter()
-                .filter(|block| matches!(block.kind, ConvKind::ToolSummary(_)))
+                .filter(|block| matches!(block.kind, ConvKind::TurnMetadata(_)))
                 .count(),
             1
         );
@@ -3758,7 +3963,10 @@ mod tests {
         });
         assert_eq!(
             app.conversation.last().unwrap().kind,
-            ConvKind::ToolSummary(1)
+            ConvKind::TurnMetadata(TurnMetadata {
+                tool_calls: 1,
+                tokens: None,
+            })
         );
     }
 
@@ -3774,8 +3982,46 @@ mod tests {
 
         assert_eq!(app.conversation.len(), 3);
         assert_eq!(app.conversation[0].kind, ConvKind::Thinking);
-        assert_eq!(app.conversation[1].kind, ConvKind::ToolSummary(1));
+        assert_eq!(
+            app.conversation[1].kind,
+            ConvKind::TurnMetadata(TurnMetadata {
+                tool_calls: 1,
+                tokens: None,
+            })
+        );
         assert_eq!(app.conversation[2].kind, ConvKind::Answer);
+    }
+
+    #[test]
+    fn final_usage_joins_tool_metadata_before_an_already_streamed_answer() {
+        let mut app = App::new();
+        app.apply(UiEvent::Content("answer".into()));
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "true".into(),
+        });
+        app.apply(UiEvent::Usage(Usage {
+            prompt_tokens: 1_170_000,
+            completion_tokens: 20_100,
+            total_tokens: 1_190_100,
+            prompt_cache_hit_tokens: 1_000_000,
+            prompt_cache_miss_tokens: 170_000,
+        }));
+
+        assert_eq!(app.conversation.len(), 2);
+        assert_eq!(
+            app.conversation[0].kind,
+            ConvKind::TurnMetadata(TurnMetadata {
+                tool_calls: 1,
+                tokens: Some((1_170_000, 20_100)),
+            })
+        );
+        assert_eq!(app.conversation[1].kind, ConvKind::Answer);
+        let shown = flatten(&conversation_text(&app));
+        assert!(
+            shown.contains("1 tool called · 1.17m input · 20.1k output"),
+            "wrong metadata: {shown}"
+        );
     }
 
     #[test]
@@ -3802,6 +4048,29 @@ mod tests {
         assert!(
             shown.contains("approval required"),
             "safety block hidden: {shown}"
+        );
+    }
+
+    #[test]
+    fn no_tools_still_shows_token_traffic() {
+        let mut app = App::new();
+        app.show_tools = false;
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "true".into(),
+        });
+        app.apply(UiEvent::Usage(Usage {
+            prompt_tokens: 52_600,
+            completion_tokens: 900,
+            total_tokens: 53_500,
+            ..Default::default()
+        }));
+
+        let shown = flatten(&conversation_text(&app));
+        assert!(!shown.contains("tool called"), "tool count shown: {shown}");
+        assert!(
+            shown.contains("52.6k input · 900 output"),
+            "token traffic hidden: {shown}"
         );
     }
 
@@ -4392,7 +4661,15 @@ mod tests {
             "estimate won precedence: {initial}"
         );
 
+        app.begin_provider_cost_pending();
+        let pending = footer_str(&app);
+        assert!(
+            pending.contains("$0.000000 +pending"),
+            "unresolved SDK increment looks settled: {pending}"
+        );
+
         app.apply(UiEvent::ProviderCost { spent_usd: 1.25 });
+        app.end_provider_cost_pending();
         let updated = footer_str(&app);
         assert!(updated.contains("· $1.250000"), "cost stale: {updated}");
         assert!(
@@ -4422,7 +4699,7 @@ mod tests {
 
         // The agent may publish a pre-request estimate first; the later SDK
         // response is authoritative for the current model request.
-        app.apply(UiEvent::Context {
+        app.apply(UiEvent::ContextEstimate {
             used: 200_000,
             threshold: None,
             window: 1_000_000,
@@ -4432,10 +4709,17 @@ mod tests {
             threshold: None,
             window: 1_000_000,
         });
+        app.apply(UiEvent::ContextEstimate {
+            used: 100_000,
+            threshold: None,
+            window: 1_000_000,
+        });
         assert_eq!(app.context, Some((350_000, None, 1_000_000)));
 
         let footer = footer_str(&app);
-        let context_at = footer.find("ctx 35%").expect("context percentage");
+        let context_at = footer
+            .find("ctx 350k/1m (35.0%)")
+            .expect("context calculation");
         let cost_at = footer.find("$1.250000").expect("provider cost");
         let hint_at = footer.find("Enter send").expect("keyboard hint");
         assert!(
@@ -4446,8 +4730,36 @@ mod tests {
         // Forty columns is the supported minimum. Metrics render first, so the
         // long control hint may clip but the adjacent percentage + cost survive.
         let screen = frame_string(&app, MIN_WIDTH, MIN_HEIGHT);
-        assert!(screen.contains("ctx 35%"), "context clipped: {screen}");
+        assert!(
+            screen.contains("ctx 350k/1m (35.0%)"),
+            "context clipped: {screen}"
+        );
         assert!(screen.contains("$1.250000"), "cost clipped: {screen}");
+
+        // A new visible assistant exchange may fall back to its fresh estimate.
+        app.begin_assistant_turn();
+        app.apply(UiEvent::ContextEstimate {
+            used: 125_000,
+            threshold: None,
+            window: 1_000_000,
+        });
+        assert_eq!(app.context, Some((125_000, None, 1_000_000)));
+    }
+
+    #[test]
+    fn unknown_context_window_keeps_the_token_only_fallback() {
+        let mut app = App::new();
+        app.apply(UiEvent::ContextEstimate {
+            used: 52_600,
+            threshold: None,
+            window: 0,
+        });
+        let footer = footer_str(&app);
+        assert!(
+            footer.contains("ctx 52.6k tok"),
+            "missing fallback: {footer}"
+        );
+        assert!(!footer.contains('%'), "fabricated percentage: {footer}");
     }
 
     // -- Slice 4d: whole-TUI redaction + the badge --------------------------
@@ -4649,6 +4961,41 @@ mod tests {
         app.busy_note = Some("compacting…".to_string());
         let s = frame_string(&app, 80, 24);
         assert!(s.contains("compacting"), "no compacting notice shown: {s}");
+    }
+
+    #[test]
+    fn completed_manual_fold_updates_context_and_leaves_a_timeline_marker() {
+        let mut app = App::new();
+        app.apply(UiEvent::Context {
+            used: 800_000,
+            threshold: None,
+            window: 1_000_000,
+        });
+        report_compaction_tui(
+            &FoldReport {
+                folded: 42,
+                before: 800_000,
+                after: 37_000,
+                usage: Usage::default(),
+                cost_usd: None,
+                cost_cap_usd: None,
+                cost_warning_percent: None,
+            },
+            &mut app,
+        );
+
+        assert_eq!(app.context, Some((37_000, None, 1_000_000)));
+        assert!(!app.provider_context_for_turn);
+        assert!(
+            footer_str(&app).contains("ctx 37k/1m (3.7%)"),
+            "post-fold gauge was not updated: {}",
+            footer_str(&app)
+        );
+        let shown = flatten(&conversation_text(&app));
+        assert!(
+            shown.contains("compacted 42 msg(s) → ~37k tok"),
+            "fold marker missing: {shown}"
+        );
     }
 
     #[test]

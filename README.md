@@ -120,9 +120,21 @@ Ctrl-C or `/quit`. The Mythos TUI exposes the same full command palette and tool
 registry as every other provider, including for a bare `berserker --mythos` launch.
 Conversation, thinking, tool progress, failures, and harness notices share one
 scrollable timeline. Routine calls collapse to one per-turn count such as
-`20 tools called`; successful names, arguments, and result previews stay out of the
+`20 tools called`; the same stable line adds completed API traffic, for example
+`20 tools called · 1.17m input · 20.1k output`. Input includes cache creation and
+cache reads, so cumulative traffic across a tool-heavy exchange can exceed the
+model's context window. `--no-tools` hides only the call count and failures, not
+token traffic. Successful names, arguments, and result previews stay out of the
 frame. The bounded full exchange remains in model/session history, while `--log`
 retains its existing tool records.
+
+The footer shows the active work context as `ctx used/window (percent)` before
+cost. Internal assessment and compaction requests are still charged and diagnosed,
+but cannot replace that work-context gauge or the visible turn's token line. Mythos
+spend is exact when the SDK settles a result; while a query is still in flight the
+footer shows the last exact total with `+pending` instead of presenting stale spend
+as a live number. A completed local fold immediately updates the gauge and leaves a
+`compacted …` marker in the timeline.
 
 `berserker --mythos` opens an automatically saved full-tool agent session. Find its
 ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.

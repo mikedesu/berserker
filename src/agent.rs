@@ -59,9 +59,13 @@ pub trait EventSink {
     fn on_tool_call(&mut self, _name: &str, _args: &str) {}
     fn on_tool_result(&mut self, _name: &str, _result: &str, _ok: bool) {}
     fn on_blocked(&mut self, _name: &str, _reason: &str) {}
-    /// Estimated context use before an attempt: `used` tokens against `ceiling`
-    /// (the compaction threshold, `None` if the window is unknown) within
-    /// `window`. Emitted only when a context window is configured.
+    /// Cheap pre-request context estimate. Displays may use this as a fallback,
+    /// but must not let it overwrite a provider-measured reading from the same
+    /// visible exchange. The default preserves the pre-D8 sink contract.
+    fn on_context_estimate(&mut self, used: u64, ceiling: Option<u64>, window: u64) {
+        self.on_context(used, ceiling, window);
+    }
+    /// Provider-measured context occupancy for the active visible exchange.
     fn on_context(&mut self, _used: u64, _ceiling: Option<u64>, _window: u64) {}
     /// The turn's **running** token usage after a step reported it (cumulative
     /// within this turn). Emitted per step so a live display (e.g. the TUI footer's
@@ -319,6 +323,31 @@ pub struct FoldReport {
     pub folded: usize,
     pub before: u64,
     pub after: u64,
+    /// Paid traffic consumed by the internal summary request. It belongs in
+    /// session accounting, but never in the visible assistant turn's metadata.
+    pub usage: Usage,
+    /// Provider-reported cumulative spend after the summary request, when known.
+    pub cost_usd: Option<f64>,
+    pub cost_cap_usd: Option<f64>,
+    pub cost_warning_percent: Option<u32>,
+}
+
+#[derive(Default)]
+struct SummaryOutcome {
+    text: Option<String>,
+    usage: Usage,
+    cost_usd: Option<f64>,
+    cost_cap_usd: Option<f64>,
+    cost_warning_percent: Option<u32>,
+}
+
+#[derive(Default)]
+struct FoldAttempt {
+    folded: Option<(String, usize, usize)>,
+    usage: Usage,
+    cost_usd: Option<f64>,
+    cost_cap_usd: Option<f64>,
+    cost_warning_percent: Option<u32>,
 }
 
 impl<P: Provider> Agent<P> {
@@ -464,14 +493,16 @@ impl<P: Provider> Agent<P> {
         covers: usize,
         digest: Option<&Message>,
         system: &Message,
-    ) -> Option<(String, usize, usize)> {
+    ) -> FoldAttempt {
         // Keep less verbatim when the threshold is small, so the fold actually
         // drops `used` below it (the 800k default leaves `keep` untouched).
         let keep = match self.budget.threshold() {
             Some(t) => self.keep.min(t / 2),
             None => self.keep,
         };
-        let b = context::fold_split(messages, covers, keep)?;
+        let Some(b) = context::fold_split(messages, covers, keep) else {
+            return FoldAttempt::default();
+        };
         let mut ctx = Vec::with_capacity(b - covers + 3);
         ctx.push(system.clone());
         // With a prior checkpoint present, consolidate it (don't append) so the
@@ -484,16 +515,21 @@ impl<P: Provider> Agent<P> {
         };
         ctx.extend_from_slice(&messages[covers..b]);
         ctx.push(Message::user(instruction.to_string()));
-        let text = self.summarize(&ctx).await?.trim().to_string();
-        if text.is_empty() {
-            return None;
+        let summary = self.summarize(&ctx).await;
+        let folded = summary.text.map(|text| (text, b, b.saturating_sub(covers)));
+        FoldAttempt {
+            folded,
+            usage: summary.usage,
+            cost_usd: summary.cost_usd,
+            cost_cap_usd: summary.cost_cap_usd,
+            cost_warning_percent: summary.cost_warning_percent,
         }
-        Some((text, b, b - covers))
     }
 
-    /// One text-only, non-tool provider call, collecting the content. `None` on
-    /// error or empty output — a failed compaction must not abort the run.
-    async fn summarize(&self, ctx: &[Message]) -> Option<String> {
+    /// One text-only, non-tool provider call, collecting content plus paid usage
+    /// and spend. `text` is `None` on error or empty output, while any accounting
+    /// already reported remains available; a failed compaction never aborts the run.
+    async fn summarize(&self, ctx: &[Message]) -> SummaryOutcome {
         let provider_kind = self.provider.diagnostic_kind();
         let system = ctx
             .first()
@@ -513,7 +549,7 @@ impl<P: Provider> Agent<P> {
             Err(e) => {
                 crate::diagnostics::emit_provider_error(provider_kind, &e);
                 tracing::warn!(error = %e, "compaction summary request failed");
-                return None;
+                return SummaryOutcome::default();
             }
         };
         crate::diagnostics::emit(
@@ -524,19 +560,33 @@ impl<P: Provider> Agent<P> {
             ),
         );
         let mut out = String::new();
+        let mut usage = Usage::default();
+        let mut cost_usd = None;
+        let mut cost_cap_usd = None;
+        let mut cost_warning_percent = None;
         while let Some(ev) = stream.next().await {
             match ev {
                 Ok(StreamEvent::Content(c)) => out.push_str(&c),
-                Ok(StreamEvent::Usage(usage)) => crate::diagnostics::emit(
-                    crate::diagnostics::EventKind::Usage,
-                    crate::diagnostics::Fields::new().with_usage(Some(&usage)),
-                ),
+                Ok(StreamEvent::Usage(new_usage)) => {
+                    usage = new_usage;
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Usage,
+                        crate::diagnostics::Fields::new().with_usage(Some(&new_usage)),
+                    );
+                }
                 Ok(StreamEvent::Cost {
-                    spent_usd, cap_usd, ..
-                }) => crate::diagnostics::emit(
-                    crate::diagnostics::EventKind::Usage,
-                    crate::diagnostics::Fields::new().with_cost(Some(spent_usd), cap_usd),
-                ),
+                    spent_usd,
+                    cap_usd,
+                    warning_percent,
+                }) => {
+                    cost_usd = Some(spent_usd);
+                    cost_cap_usd = cap_usd;
+                    cost_warning_percent = warning_percent;
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Usage,
+                        crate::diagnostics::Fields::new().with_cost(Some(spent_usd), cap_usd),
+                    );
+                }
                 Ok(StreamEvent::Context { used, window }) => crate::diagnostics::emit(
                     crate::diagnostics::EventKind::Context,
                     crate::diagnostics::Fields::new().with_context(used, window),
@@ -549,11 +599,24 @@ impl<P: Provider> Agent<P> {
                 Err(e) => {
                     crate::diagnostics::emit_provider_error(provider_kind, &e);
                     tracing::warn!(error = %e, "compaction summary stream error");
-                    return None;
+                    return SummaryOutcome {
+                        text: None,
+                        usage,
+                        cost_usd,
+                        cost_cap_usd,
+                        cost_warning_percent,
+                    };
                 }
             }
         }
-        (!out.trim().is_empty()).then_some(out)
+        let text = out.trim().to_string();
+        SummaryOutcome {
+            text: (!text.is_empty()).then_some(text),
+            usage,
+            cost_usd,
+            cost_cap_usd,
+            cost_warning_percent,
+        }
     }
 
     /// Force a compaction **now**, regardless of the budget threshold — the manual
@@ -586,10 +649,10 @@ impl<P: Provider> Agent<P> {
         let digest_tokens = digest.as_ref().map(context::estimate_message).unwrap_or(0);
         let before = estimate_now(messages, covers, digest_tokens, None, 0, system_tokens);
 
-        match self
+        let attempt = self
             .try_fold(messages, covers, digest.as_ref(), &system_message)
-            .await
-        {
+            .await;
+        match attempt.folded {
             Some((text, b, n)) => {
                 self.recorder
                     .on_digest((b - 1) as i64, &text, context::estimate(&text) as i64);
@@ -605,12 +668,20 @@ impl<P: Provider> Agent<P> {
                     folded: n,
                     before,
                     after,
+                    usage: attempt.usage,
+                    cost_usd: attempt.cost_usd,
+                    cost_cap_usd: attempt.cost_cap_usd,
+                    cost_warning_percent: attempt.cost_warning_percent,
                 }
             }
             None => FoldReport {
                 folded: 0,
                 before,
                 after: before,
+                usage: attempt.usage,
+                cost_usd: attempt.cost_usd,
+                cost_cap_usd: attempt.cost_cap_usd,
+                cost_warning_percent: attempt.cost_warning_percent,
             },
         }
     }
@@ -659,7 +730,11 @@ impl<P: Provider> Agent<P> {
         );
 
         let mut steps = 0usize;
+        // Total paid traffic returned to the caller includes internal compaction
+        // summaries. `visible_usage` excludes those calls and alone feeds the
+        // operator-visible assistant exchange metadata.
         let mut usage = Usage::default();
+        let mut visible_usage = Usage::default();
         let mut cost_usd: Option<f64> = None;
         let mut refusal: Option<String> = None;
         let mut wrap_up_started = false;
@@ -724,16 +799,28 @@ impl<P: Provider> Agent<P> {
             );
             self.signals.last_used.store(used, Ordering::Relaxed);
             if self.budget.is_active() {
-                sink.on_context(used, self.budget.threshold(), self.budget.window);
+                sink.on_context_estimate(used, self.budget.threshold(), self.budget.window);
             }
             if !wrap_up {
                 let due = self.budget.is_active() && self.budget.is_due(used);
                 let requested = self.signals.requested.swap(false, Ordering::Relaxed);
                 if due || requested {
-                    let folded = self
+                    let attempt = self
                         .try_fold(messages, covers, digest.as_ref(), &system_message)
                         .await;
-                    if let Some((text, b, n)) = folded {
+                    if usage_present(&attempt.usage) {
+                        usage = add_usage(usage, attempt.usage);
+                    }
+                    if let Some(spent) = attempt.cost_usd {
+                        cost_usd = Some(spent);
+                        sink.on_cost(spent, attempt.cost_cap_usd);
+                        if let (Some(cap), Some(percent)) =
+                            (attempt.cost_cap_usd, attempt.cost_warning_percent)
+                        {
+                            sink.on_cost_warning(spent, cap, percent);
+                        }
+                    }
+                    if let Some((text, b, n)) = attempt.folded {
                         self.recorder.on_digest(
                             (b - 1) as i64,
                             &text,
@@ -763,7 +850,11 @@ impl<P: Provider> Agent<P> {
                         );
                         self.signals.last_used.store(used, Ordering::Relaxed);
                         if self.budget.is_active() {
-                            sink.on_context(used, self.budget.threshold(), self.budget.window);
+                            sink.on_context_estimate(
+                                used,
+                                self.budget.threshold(),
+                                self.budget.window,
+                            );
                         }
                     }
                 }
@@ -894,10 +985,11 @@ impl<P: Provider> Agent<P> {
             );
             if let Some(u) = turn.usage {
                 usage = add_usage(usage, u);
+                visible_usage = add_usage(visible_usage, u);
                 // Surface the turn's running total so a live display can price it
-                // mid-turn (the TUI footer cost); the end-of-turn RunOutcome.usage is
-                // still the authority the caller folds into the session total.
-                sink.on_usage(&usage);
+                // mid-turn and place it beside tool traffic. Internal compaction
+                // usage remains in `usage` but is deliberately not attributed here.
+                sink.on_usage(&visible_usage);
             }
             if turn.finish == FinishReason::Length {
                 tracing::warn!("model output truncated (finish=length)");
@@ -1000,7 +1092,8 @@ impl<P: Provider> Agent<P> {
                 );
                 if usage_present(&handoff.usage) {
                     usage = add_usage(usage, handoff.usage);
-                    sink.on_usage(&usage);
+                    visible_usage = add_usage(visible_usage, handoff.usage);
+                    sink.on_usage(&visible_usage);
                 }
                 if let Some(spent) = handoff.cost_usd {
                     cost_usd = Some(spent);
@@ -1279,9 +1372,6 @@ impl<P: Provider> Agent<P> {
                         crate::diagnostics::EventKind::Context,
                         crate::diagnostics::Fields::new().with_context(used, window),
                     );
-                    if let Some(sink) = sink.as_deref_mut() {
-                        sink.on_context(used, None, window);
-                    }
                 }
                 StreamEvent::Refusal { category } => refusal = Some(category),
                 StreamEvent::Finish(reason) => finish = reason,
@@ -1545,6 +1635,7 @@ mod tests {
         costs: Vec<(f64, Option<f64>)>,
         warnings: Vec<u32>,
         contexts: Vec<(u64, Option<u64>, u64)>,
+        usages: Vec<crate::provider::Usage>,
     }
     impl EventSink for CostSink {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
@@ -1555,6 +1646,9 @@ mod tests {
         }
         fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
             self.contexts.push((used, threshold, window));
+        }
+        fn on_usage(&mut self, usage: &crate::provider::Usage) {
+            self.usages.push(*usage);
         }
     }
 
@@ -1881,7 +1975,10 @@ mod tests {
         assert_eq!(outcome.refusal, None);
         assert_eq!(sink.costs, [(1.25, Some(10.0))]);
         assert!(sink.warnings.is_empty());
-        assert_eq!(sink.contexts, [(420_000, None, 1_000_000)]);
+        assert!(
+            sink.contexts.is_empty(),
+            "internal assessment context must not replace the visible work gauge"
+        );
     }
 
     #[tokio::test]
@@ -2708,10 +2805,32 @@ mod tests {
             vec![
                 vec![
                     StreamEvent::Content("## Objective\n- do the thing".into()),
+                    StreamEvent::Usage(crate::provider::Usage {
+                        prompt_tokens: 100,
+                        completion_tokens: 10,
+                        total_tokens: 110,
+                        ..Default::default()
+                    }),
+                    StreamEvent::Cost {
+                        spent_usd: 0.20,
+                        cap_usd: Some(1.0),
+                        warning_percent: Some(50),
+                    },
                     StreamEvent::Finish(FinishReason::Stop),
                 ],
                 vec![
                     StreamEvent::Content("final answer".into()),
+                    StreamEvent::Usage(crate::provider::Usage {
+                        prompt_tokens: 50,
+                        completion_tokens: 5,
+                        total_tokens: 55,
+                        ..Default::default()
+                    }),
+                    StreamEvent::Cost {
+                        spent_usd: 0.30,
+                        cap_usd: None,
+                        warning_percent: None,
+                    },
                     StreamEvent::Finish(FinishReason::Stop),
                 ],
             ],
@@ -2735,8 +2854,21 @@ mod tests {
             Message::assistant("assistant reply one with some content"),
             Message::user("second user message, the latest exchange"),
         ];
-        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        let mut sink = CostSink::default();
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
         assert_eq!(outcome.final_text, "final answer");
+        assert_eq!(outcome.usage.total_tokens, 165);
+        assert_eq!(outcome.cost_usd, Some(0.30));
+        assert_eq!(sink.costs, [(0.20, Some(1.0)), (0.30, None)]);
+        assert_eq!(sink.warnings, [50]);
+        assert_eq!(
+            sink.usages
+                .iter()
+                .map(|usage| usage.total_tokens)
+                .collect::<Vec<_>>(),
+            [55],
+            "internal compaction traffic must not be attributed to the visible answer"
+        );
 
         // A digest was persisted covering through raw seq 1 (the assistant reply).
         let d = digests.lock().unwrap();
@@ -2787,6 +2919,17 @@ mod tests {
             vec![
                 vec![
                     StreamEvent::Content("## Objective\n- folded prefix".into()),
+                    StreamEvent::Usage(crate::provider::Usage {
+                        prompt_tokens: 70,
+                        completion_tokens: 7,
+                        total_tokens: 77,
+                        ..Default::default()
+                    }),
+                    StreamEvent::Cost {
+                        spent_usd: 0.25,
+                        cap_usd: None,
+                        warning_percent: None,
+                    },
                     StreamEvent::Finish(FinishReason::Stop),
                 ],
                 vec![
@@ -2823,6 +2966,10 @@ mod tests {
         let report = agent.compact_now(&messages).await;
         assert!(report.folded > 0, "should fold the settled prefix");
         assert!(report.after < report.before, "folding frees context");
+        assert_eq!(report.usage.total_tokens, 77);
+        assert_eq!(report.cost_usd, Some(0.25));
+        assert_eq!(report.cost_cap_usd, None);
+        assert_eq!(report.cost_warning_percent, None);
         assert_eq!(digests.lock().unwrap().len(), 1, "digest persisted");
 
         // A normal run (auto-fold off) must now START from the folded state: its request

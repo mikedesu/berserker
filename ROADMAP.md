@@ -2544,8 +2544,8 @@ first; only the calls used in `repl.py` are verified.
         controls the compact tool surface. 520 library + 35 binary tests and 38 Python bridge tests
         passed; release build, fmt, clippy `-D warnings`, and diff checks clean; no live model call.)*
 
-  **7e-vi-d8 — truthful live Mythos cost/context/token telemetry (acceptance findings + revised
-  plan, 2026-11-20).** The durable d9a journal resolved the context mystery that predated it. In the
+  **7e-vi-d8 — truthful live Mythos cost/context/token telemetry — ✅ DONE
+  (2026-11-20).** The durable d9a journal resolved the context mystery that predated it. In the
   captured hunt, the main work context genuinely grew from 37,066 to 82,745 tokens; a later
   tool-free compaction-summary request used 42,547 tokens, then Berserker folded 42 messages and the
   next work request used 37,066. An earlier cycle similarly reached 208,066 tokens, summarized a
@@ -2553,28 +2553,28 @@ first; only the calls used in `repl.py` are verified.
   but a lone integer percentage is semantically misleading: it does not identify the request scope,
   expose its numerator, or distinguish cumulative API traffic from current context occupancy. The
   old four-line activity pane also made the accompanying compaction notice easy to miss.
-  - [ ] **Cost:** `total_cost_usd` exists only on the SDK's final `ResultMessage`, so a long chain of
+  - [x] **Cost:** `total_cost_usd` exists only on the SDK's final `ResultMessage`, so a long chain of
         intermediate `tool_use` responses leaves the footer at its seeded `$0.000000` and writes no
         spend-ledger row until the whole SDK query ends, when it jumps to the exact cumulative value.
         The SDK still enforces `--max-budget-usd` throughout. Design an honest live surface: obtain a
         provider-supported incremental charge if one exists; otherwise show exact spend plus an
         explicitly approximate usage-derived in-flight estimate, or label the unresolved increment
         as pending, then reconcile to the SDK total without double-counting.
-  - [ ] **One truthful context gauge:** define the footer as the active operator-visible agent
+  - [x] **One truthful context gauge:** define the footer as the active operator-visible agent
         context, not whichever model request most recently emitted usage. Normal work/saved-chat
         provider readings may update it; internal assessment and compaction-summary requests must
         retain their usage in accounting/diagnostics without replacing it. Keep Rust's cheap
         pre-request estimate as a fallback/private compaction input, never a lower-priority overwrite
         of an authoritative Mythos reading in the same active exchange. Thread request provenance (or
         isolate internal sinks) rather than guessing from a falling number.
-  - [ ] **Show the calculation:** render a compact numerator, denominator, and one-decimal percentage
+  - [x] **Show the calculation:** render a compact numerator, denominator, and one-decimal percentage
         before cost, for example `ctx 52.6k/1m (5.3%) · $0.123456`. Keep metrics first under narrow
         clipping and preserve the token-only fallback when the window is unknown. A completed real
         fold must immediately move the gauge to its reported post-fold estimate and leave a visible
         unified-timeline line such as `compacted 42 msg(s) → ~3.5k tok`; an intentional decrease must
         never be an unexplained percentage flip. SDK-owned compaction may be labeled only when the
         provider supplies evidence—do not infer it from a decrease alone.
-  - [ ] **Per-turn API traffic beside tool traffic:** replace the current after-answer
+  - [x] **Per-turn API traffic beside tool traffic:** replace the current after-answer
         `tokens prompt=... completion=... total=...` note with one stable metadata block between
         thinking and the answer. When both signals exist it should read like
         `20 tools called · 1.17m input · 20.1k output`; with no tools, show only the token pair.
@@ -2585,11 +2585,21 @@ first; only the calls used in `repl.py` are verified.
         totals and diagnostics but is not misattributed to the visible answer. Usage arriving after
         streamed content must still insert before the answer without reordering thinking. `--no-tools`
         hides only the tool count, not token telemetry.
-  - [ ] Pin long tool-chain behavior, exact-at-result cost reconciliation, sidecar restart
+  - [x] Pin long tool-chain behavior, exact-at-result cost reconciliation, sidecar restart
         accounting, estimate/provider/request-scope precedence, real fold updates, compact footer
         formatting, stable thinking/tools/tokens/answer ordering, cache-inclusive token totals,
         no-tools behavior, and internal-call isolation with deterministic tests. Run the full offline
         quality gates and no live model call; operator acceptance is another capped hunt.
+        *(Built 2026-11-20: the footer now renders compact `used/window (percent)` occupancy with
+        provider readings authoritative within each visible exchange. Internal assessment context
+        cannot replace it, while real local folds update it immediately and leave a timeline marker.
+        The unified turn-metadata block combines individual tool count with cache-inclusive API
+        input/output traffic; internal assessment/compaction traffic remains in session accounting
+        without being attributed to the visible answer. Because the SDK exposes no incremental
+        charge before `ResultMessage`, Mythos shows settled exact spend plus `+pending` in flight and
+        reconciles to the cumulative SDK total at settlement. 524 library + 35 binary tests and 38
+        Python bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks clean;
+        no live model call.)*
 
   **7e-vi-d9a — automatic durable diagnostic journal — ✅ DONE (2026-11-20).** Redirecting
   `BERSERKER_LOG=debug` is only a developer stopgap: the current tracing is sparse, TUI-only
