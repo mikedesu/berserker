@@ -8,6 +8,7 @@ tests can assert the Rust side's history and tool handling:
 - "use-two-tools"       -> two tool_calls + tools_pending, then echoes both
 - "d4 write <path>"     -> write_file then edit_file, or reports read-only
 - "d9b cap wrap"        -> one allowed tool, then one forbidden wrap-up tool
+- "d9c timeout"         -> shell timeout must arrive as an SDK error, then recover
 - "inspect project"     -> list the root, read src/main.rs, then echo the excerpt
 - "read fixture <path>" -> one scoped read, echoing the result or error
 - "inspect past project file limit" -> request enough reads to trigger wrap-up
@@ -212,6 +213,18 @@ def main() -> int:
                 MODE = "d9b-wrap-tool"
                 tool_call("d9b-denied", "shell", {"command": "echo must-not-run"})
                 emit("tools_pending", count=1)
+            elif MODE == "d9c-timeout" and call_id == "d9c-timeout":
+                content = str(request.get("content", ""))
+                if (
+                    not request.get("is_error")
+                    or "timed out after" not in content
+                    or "d9c-partial" not in content
+                ):
+                    emit("error", message="d9c timeout was not a tool error", fatal=True)
+                    return 1
+                MODE = "idle"
+                emit("text_delta", text="recovered after shell timeout")
+                turn_done()
             elif MODE in {"autonomy-progress", "autonomy-park"}:
                 expected = "progress" if MODE == "autonomy-progress" else "park"
                 if call_id != expected:
@@ -409,6 +422,17 @@ def main() -> int:
                 return 1
             MODE = "d9b-allowed"
             tool_call("d9b-allowed", "shell", {"command": "echo allowed"})
+            emit("tools_pending", count=1)
+        elif text.startswith("d9c timeout"):
+            if "shell" not in TOOLS:
+                emit("error", message="no shell tool installed", fatal=True)
+                return 1
+            MODE = "d9c-timeout"
+            tool_call(
+                "d9c-timeout",
+                "shell",
+                {"command": "printf d9c-partial; sleep 2"},
+            )
             emit("tools_pending", count=1)
         elif text.startswith("use-two-tools"):
             if "shell" not in TOOLS or "read_file" not in TOOLS:

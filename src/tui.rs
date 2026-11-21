@@ -621,9 +621,12 @@ impl App {
                 // Routine successful output is already available to the model, session,
                 // and optional transcript log. Only failures need a live timeline line.
                 if !ok && self.show_tools {
+                    // Timeout results may carry useful partial output for the model and
+                    // transcript. Keep the live timeline to the typed summary line.
+                    let summary = result.lines().next().unwrap_or(result.trim()).trim();
                     self.act(
                         Role::Error,
-                        format!("{name} failed  {}", one_line(result.trim(), 160)),
+                        format!("{name} failed  {}", one_line(summary, 160)),
                     );
                 }
             }
@@ -4049,6 +4052,33 @@ mod tests {
             shown.contains("approval required"),
             "safety block hidden: {shown}"
         );
+    }
+
+    #[test]
+    fn shell_timeout_line_shows_limit_and_elapsed_without_partial_payload() {
+        let mut app = App::new();
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: r#"{"command":"private"}"#.into(),
+        });
+        app.apply(UiEvent::ToolResult {
+            name: "shell".into(),
+            result: "[tool error] timed out after 280.003s (limit 280s)\n\
+                     [partial output before timeout]\nPRIVATE_PARTIAL_OUTPUT"
+                .into(),
+            ok: false,
+        });
+
+        let failure = app
+            .conversation
+            .iter()
+            .find(|block| block.kind == ConvKind::Activity(Role::Error))
+            .expect("timeout activity line");
+        assert_eq!(
+            failure.text,
+            "shell failed  [tool error] timed out after 280.003s (limit 280s)"
+        );
+        assert!(!failure.text.contains("PRIVATE_PARTIAL_OUTPUT"));
     }
 
     #[test]

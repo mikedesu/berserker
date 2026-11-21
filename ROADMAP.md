@@ -2686,35 +2686,47 @@ first; only the calls used in `repl.py` are verified.
         35 binary + 38 Python bridge tests passed; release build, fmt, clippy `-D warnings`, help, and
         diff checks clean; no live model call.)*
 
-  **7e-vi-d9c — shell-timeout diagnostics + process-tree cleanup (acceptance finding + plan,
-  2026-11-20).** A live hunt's shell call requested a 280-second limit and settled as a timeout after
+  **7e-vi-d9c — shell-timeout diagnostics + process-tree cleanup — ✅ DONE
+  (2026-11-20).** A live hunt's shell call requested a 280-second limit and settled as a timeout after
   280.003 seconds. Its redirected result artifacts were updated about 1.7 seconds later, the next
   call found no surviving worker, and Mythos recovered the saved output and completed normally. This
   was neither a bridge failure nor lost session state: the external command finished or terminated
   just beyond an overly tight model-selected deadline. It nevertheless exposed two harness gaps.
-  - [ ] Emit one privacy-safe per-call diagnostic result before the existing batch-settled boundary:
+  - [x] Emit one privacy-safe per-call diagnostic result before the existing batch-settled boundary:
         opaque call id, tool name, `ok`/`error`/`blocked`, sanitized error kind (`timeout`, bad args,
         execution, policy, unknown tool), elapsed milliseconds, and configured timeout when relevant.
         Shell success may include exit/signal status. Never record commands, arguments, stdout/stderr,
         paths, hosts, or result text. Keep `tool_results_settled` as the exact batch barrier. The live
         incident currently appears only as `tool_batch` followed 280 seconds later by
         `tool_results_settled`, so diagnosis required joining the private persisted transcript.
-  - [ ] Run each shell invocation in its own process group. On timeout, terminate the whole group,
+  - [x] Run each shell invocation in its own process group. On timeout, terminate the whole group,
         allow one short bounded grace period, force-kill any survivors, and reap the direct child
         before returning. `kill_on_drop(true)` on the parent shell alone is insufficient evidence
         that grandchildren are gone; no descendant may continue mutating artifacts after Berserker
         reports the timeout.
-  - [ ] Preserve bounded partial stdout/stderr for the model-facing timeout result while keeping all
+  - [x] Preserve bounded partial stdout/stderr for the model-facing timeout result while keeping all
         payloads out of the default diagnostic journal. Make the concise operator line report the
         limit and elapsed time; retain full-fidelity session/log behavior under the existing output
         bounds and redaction chokepoints. A timeout remains a recoverable tool error, not a failed
         agent turn.
-  - [ ] Add deterministic tests for exact timeout metadata, concurrent batches with mixed outcomes,
+  - [x] Add deterministic tests for exact timeout metadata, concurrent batches with mixed outcomes,
         no diagnostic payload leakage, partial-output preservation, and a shell that forks a
         long-lived grandchild. Assert the descendant is gone, no post-timeout file write occurs, the
         child is reaped, the error reaches Mythos, and the next tool round continues. Run all offline
         quality gates and no live model call; the next long-command acceptance can ride the planned
         capped hunt.
+        *(Built 2026-11-20: diagnostic schema v2 adds one flushed, payload-free `tool_result` row per
+        call with an opaque id, sanitized name, typed outcome/error, elapsed/timeout milliseconds,
+        and optional numeric exit/signal status before the exact batch barrier. Shell invocations now
+        run in isolated process groups; timeout sends TERM, waits a 150ms grace, KILLs survivors,
+        reaps the direct child, and has a cancellation-safe last-resort group guard. Bounded partial
+        output reaches the model/session while the TUI keeps only the elapsed/limit summary and the
+        journal receives none of it. Failed canonical tool messages now carry an internal error bit:
+        Mythos maps it to SDK `is_error=true`, while the OpenAI wire serializer omits it. Deterministic
+        regressions cover the original 280.003s/280s shape, mixed concurrent results, secret
+        exclusion, partial output, a TERM-ignoring grandchild with no late write, direct-child reap,
+        and Mythos recovery in the same turn. 530 library + 35 binary + 38 Python bridge tests passed;
+        release build, fmt, clippy `-D warnings`, and diff checks clean; no live model call.)*
 
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into

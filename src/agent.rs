@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 
@@ -27,7 +28,7 @@ use crate::provider::{
 };
 use crate::session::{NullRecorder, Recorder};
 use crate::tools::output::{OutputLimits, bound_output};
-use crate::tools::{ToolCtx, ToolRegistry};
+use crate::tools::{ToolCtx, ToolError, ToolOutput, ToolRegistry};
 
 /// Default number of tool-bearing model responses allowed per [`Agent::run`].
 /// A response containing a batch of calls consumes one round. `0` disables the
@@ -248,9 +249,26 @@ pub enum AgentError {
 
 /// The resolution of a single tool call within a step.
 enum CallOutcome {
-    Ok(String),
-    Error(String),
+    Ok(ToolOutput),
+    ToolError(ToolError),
+    InvalidArguments(String),
+    UnknownTool(String),
+    Internal(String),
     Denied(String),
+}
+
+struct CallResolution {
+    outcome: CallOutcome,
+    elapsed: Duration,
+}
+
+impl CallResolution {
+    fn denied(reason: String) -> Self {
+        Self {
+            outcome: CallOutcome::Denied(reason),
+            elapsed: Duration::ZERO,
+        }
+    }
 }
 
 /// Whether a call cleared the chokepoint.
@@ -1072,6 +1090,10 @@ impl<P: Provider> Agent<P> {
                     );
                     sink.on_tool_call(&call.function.name, &call.function.arguments);
                     sink.on_blocked(&call.function.name, "tool-round budget reached");
+                    self.emit_tool_result(
+                        &call,
+                        &CallResolution::denied("tool-round budget reached".into()),
+                    );
                     sink.on_tool_result(&call.function.name, TOOL_ROUND_BUDGET_DENIAL, false);
                     messages.push(turn.to_message());
                     messages.push(Message::user(format!(
@@ -1252,9 +1274,10 @@ impl<P: Provider> Agent<P> {
                         );
                         let outcome = match self.decide(&call, sink).await {
                             Authz::Run => self.execute_one(&call).await,
-                            Authz::Blocked(reason) => CallOutcome::Denied(reason),
+                            Authz::Blocked(reason) => CallResolution::denied(reason),
                         };
-                        let (text, ok) = self.format_result(outcome, &std::env::temp_dir());
+                        self.emit_tool_result(&call, &outcome);
+                        let (text, ok) = self.format_result(outcome.outcome, &std::env::temp_dir());
                         sink.on_tool_result(&call.function.name, &text, ok);
                         // No native tool-result role here; feed it back as user text.
                         self.push_recorded(
@@ -1405,14 +1428,18 @@ impl<P: Provider> Agent<P> {
     /// Authorize each call, execute the allowed ones concurrently, then append
     /// their results as `tool` messages in call order (native tool protocol).
     async fn run_tool_calls(&self, calls: &[ToolCall], sink: &mut dyn EventSink) -> Vec<Message> {
-        let mut resolved: Vec<Option<CallOutcome>> = Vec::new();
+        let mut resolved: Vec<Option<CallResolution>> = Vec::new();
         resolved.resize_with(calls.len(), || None);
         let mut to_run: Vec<usize> = Vec::new();
 
         for (i, call) in calls.iter().enumerate() {
             match self.decide(call, sink).await {
                 Authz::Run => to_run.push(i),
-                Authz::Blocked(reason) => resolved[i] = Some(CallOutcome::Denied(reason)),
+                Authz::Blocked(reason) => {
+                    let outcome = CallResolution::denied(reason);
+                    self.emit_tool_result(call, &outcome);
+                    resolved[i] = Some(outcome);
+                }
             }
         }
 
@@ -1420,7 +1447,11 @@ impl<P: Provider> Agent<P> {
             .iter()
             .map(|&i| {
                 let call = &calls[i];
-                async move { (i, self.execute_one(call).await) }
+                async move {
+                    let outcome = self.execute_one(call).await;
+                    self.emit_tool_result(call, &outcome);
+                    (i, outcome)
+                }
             })
             .collect::<Vec<_>>();
         for (i, outcome) in futures_util::future::join_all(futures).await {
@@ -1430,12 +1461,24 @@ impl<P: Provider> Agent<P> {
         let spill_dir = std::env::temp_dir();
         let mut messages = Vec::with_capacity(calls.len());
         for (i, call) in calls.iter().enumerate() {
-            let outcome = resolved[i]
-                .take()
-                .unwrap_or_else(|| CallOutcome::Error("internal: tool call unresolved".into()));
-            let (text, ok) = self.format_result(outcome, &spill_dir);
+            let outcome = match resolved[i].take() {
+                Some(outcome) => outcome,
+                None => {
+                    let outcome = CallResolution {
+                        outcome: CallOutcome::Internal("internal: tool call unresolved".into()),
+                        elapsed: Duration::ZERO,
+                    };
+                    self.emit_tool_result(call, &outcome);
+                    outcome
+                }
+            };
+            let (text, ok) = self.format_result(outcome.outcome, &spill_dir);
             sink.on_tool_result(&call.function.name, &text, ok);
-            messages.push(Message::tool(call.id.as_str(), text));
+            messages.push(if ok {
+                Message::tool(call.id.as_str(), text)
+            } else {
+                Message::tool_error(call.id.as_str(), text)
+            });
         }
         messages
     }
@@ -1448,8 +1491,12 @@ impl<P: Provider> Agent<P> {
             .map(|call| {
                 sink.on_tool_call(&call.function.name, &call.function.arguments);
                 sink.on_blocked(&call.function.name, "tool-round budget reached");
+                self.emit_tool_result(
+                    call,
+                    &CallResolution::denied("tool-round budget reached".into()),
+                );
                 sink.on_tool_result(&call.function.name, TOOL_ROUND_BUDGET_DENIAL, false);
-                Message::tool(call.id.as_str(), TOOL_ROUND_BUDGET_DENIAL)
+                Message::tool_error(call.id.as_str(), TOOL_ROUND_BUDGET_DENIAL)
             })
             .collect()
     }
@@ -1495,28 +1542,130 @@ impl<P: Provider> Agent<P> {
     }
 
     /// Dispatch one authorized call to its tool. Appends no messages.
-    async fn execute_one(&self, call: &ToolCall) -> CallOutcome {
+    async fn execute_one(&self, call: &ToolCall) -> CallResolution {
+        let started = Instant::now();
         let Some(tool) = self.tools.get(&call.function.name) else {
-            return CallOutcome::Error(format!("unknown tool '{}'", call.function.name));
+            return CallResolution {
+                outcome: CallOutcome::UnknownTool(format!("unknown tool '{}'", call.function.name)),
+                elapsed: started.elapsed(),
+            };
         };
-        match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
-            Err(e) => CallOutcome::Error(format!("arguments were not valid JSON: {e}")),
-            Ok(args) => match tool.execute(args, &self.ctx).await {
+        let outcome = match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+            Err(e) => CallOutcome::InvalidArguments(format!("arguments were not valid JSON: {e}")),
+            Ok(args) => match tool.execute_detailed(args, &self.ctx).await {
                 Ok(out) => CallOutcome::Ok(out),
-                Err(e) => CallOutcome::Error(e.to_string()),
+                Err(e) => CallOutcome::ToolError(e),
             },
+        };
+        CallResolution {
+            outcome,
+            elapsed: started.elapsed(),
         }
     }
 
+    fn emit_tool_result(&self, call: &ToolCall, resolution: &CallResolution) {
+        use crate::diagnostics::{Fields, ToolErrorKind, ToolOutcomeKind};
+
+        let diagnostic_name = if self.tools.get(&call.function.name).is_some() {
+            call.function.name.clone()
+        } else {
+            format!(
+                "unknown-{}",
+                crate::diagnostics::opaque_id(&call.function.name).trim_start_matches("sha256:")
+            )
+        };
+        let (outcome, error, elapsed, timeout, exit_code, signal) = match &resolution.outcome {
+            CallOutcome::Ok(output) => (
+                ToolOutcomeKind::Ok,
+                None,
+                resolution.elapsed,
+                output.meta.timeout,
+                output.meta.exit_code,
+                output.meta.signal,
+            ),
+            CallOutcome::ToolError(ToolError::Timeout { limit, elapsed, .. }) => (
+                ToolOutcomeKind::Error,
+                Some(ToolErrorKind::Timeout),
+                *elapsed,
+                Some(*limit),
+                None,
+                None,
+            ),
+            CallOutcome::ToolError(ToolError::BadArgs(_)) | CallOutcome::InvalidArguments(_) => (
+                ToolOutcomeKind::Error,
+                Some(ToolErrorKind::BadArgs),
+                resolution.elapsed,
+                None,
+                None,
+                None,
+            ),
+            CallOutcome::ToolError(ToolError::Exec(_)) | CallOutcome::Internal(_) => (
+                ToolOutcomeKind::Error,
+                Some(ToolErrorKind::Execution),
+                resolution.elapsed,
+                None,
+                None,
+                None,
+            ),
+            CallOutcome::UnknownTool(_) => (
+                ToolOutcomeKind::Error,
+                Some(ToolErrorKind::UnknownTool),
+                resolution.elapsed,
+                None,
+                None,
+                None,
+            ),
+            CallOutcome::Denied(_) => (
+                ToolOutcomeKind::Blocked,
+                Some(ToolErrorKind::Policy),
+                resolution.elapsed,
+                None,
+                None,
+                None,
+            ),
+        };
+        let mut fields = Fields::tool_result(&diagnostic_name, &call.id, outcome)
+            .with_elapsed(elapsed)
+            .with_timeout(timeout)
+            .with_process_status(exit_code, signal);
+        if let Some(error) = error {
+            fields = fields.with_tool_error(error);
+        }
+        crate::diagnostics::emit(crate::diagnostics::EventKind::ToolResult, fields);
+    }
+
     /// Render a resolved call into the text shown to the model (sanitized +
-    /// bounded on success) and a success flag.
+    /// bounded) and a success flag.
     fn format_result(&self, outcome: CallOutcome, spill_dir: &Path) -> (String, bool) {
         match outcome {
             CallOutcome::Ok(out) => (
-                bound_output(&sanitize_tool_output(&out), &self.output_limits, spill_dir),
+                bound_output(
+                    &sanitize_tool_output(&out.text),
+                    &self.output_limits,
+                    spill_dir,
+                ),
                 true,
             ),
-            CallOutcome::Error(e) => (format!("[tool error] {e}"), false),
+            CallOutcome::ToolError(ToolError::Timeout {
+                limit,
+                elapsed,
+                partial_output,
+            }) => {
+                let mut text =
+                    format!("[tool error] timed out after {elapsed:?} (limit {limit:?})");
+                if !partial_output.is_empty() {
+                    text.push_str("\n[partial output before timeout]\n");
+                    text.push_str(&partial_output);
+                }
+                (
+                    bound_output(&sanitize_tool_output(&text), &self.output_limits, spill_dir),
+                    false,
+                )
+            }
+            CallOutcome::ToolError(e) => (format!("[tool error] {e}"), false),
+            CallOutcome::InvalidArguments(e)
+            | CallOutcome::UnknownTool(e)
+            | CallOutcome::Internal(e) => (format!("[tool error] {e}"), false),
             CallOutcome::Denied(reason) => (
                 format!(
                     "[blocked by policy] {reason}. Do not retry this; choose a different action."
@@ -1619,7 +1768,8 @@ mod tests {
         StreamEvent, ToolChoice, ToolSpec,
     };
     use crate::session::{Recorder, SqliteRecorder, Store};
-    use crate::tools::{Tool, ToolCtx, ToolError, ToolRegistry};
+    use crate::tools::shell::ShellTool;
+    use crate::tools::{Tool, ToolCtx, ToolError, ToolOutput, ToolOutputMeta, ToolRegistry};
     use async_trait::async_trait;
     use std::collections::VecDeque;
     use std::sync::Arc;
@@ -1711,6 +1861,72 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum DiagnosticBehavior {
+        Ok,
+        BadArgs,
+        Timeout,
+    }
+
+    struct DiagnosticTool {
+        name: &'static str,
+        behavior: DiagnosticBehavior,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for DiagnosticTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "returns a deterministic diagnostic outcome"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolCtx,
+        ) -> Result<String, ToolError> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            match self.behavior {
+                DiagnosticBehavior::Ok => Ok("ok".into()),
+                DiagnosticBehavior::BadArgs => {
+                    Err(ToolError::BadArgs("PRIVATE_BAD_ARGS_PAYLOAD".into()))
+                }
+                DiagnosticBehavior::Timeout => Err(ToolError::Timeout {
+                    limit: Duration::from_secs(280),
+                    elapsed: Duration::from_millis(280_003),
+                    partial_output: "PRIVATE_PARTIAL_OUTPUT".into(),
+                }),
+            }
+        }
+
+        async fn execute_detailed(
+            &self,
+            args: serde_json::Value,
+            ctx: &ToolCtx,
+        ) -> Result<ToolOutput, ToolError> {
+            self.execute(args, ctx).await.map(|text| ToolOutput {
+                text,
+                meta: ToolOutputMeta {
+                    timeout: Some(Duration::from_secs(5)),
+                    exit_code: Some(7),
+                    signal: None,
+                },
+            })
+        }
+    }
+
     fn test_ctx() -> ToolCtx {
         ToolCtx {
             workdir: std::env::temp_dir(),
@@ -1747,6 +1963,21 @@ mod tests {
             },
             StreamEvent::Finish(FinishReason::ToolCalls),
         ]
+    }
+
+    fn tool_batch_events(calls: &[(&str, &str)]) -> Vec<StreamEvent> {
+        let mut events = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name))| StreamEvent::ToolCallDelta {
+                index: u32::try_from(index).unwrap(),
+                id: Some((*id).into()),
+                name: Some((*name).into()),
+                arguments: "{}".into(),
+            })
+            .collect::<Vec<_>>();
+        events.push(StreamEvent::Finish(FinishReason::ToolCalls));
+        events
     }
 
     fn assert_no_dangling_native_calls(messages: &[Message]) {
@@ -1869,6 +2100,183 @@ mod tests {
         assert_eq!(messages[2].role, "tool");
         assert_eq!(messages[2].content.as_deref(), Some("files: a b"));
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_emits_payload_free_per_call_diagnostics_and_continues() {
+        struct BlockNamed;
+        impl Authorizer for BlockNamed {
+            fn authorize(&self, call: &Invocation) -> Decision {
+                if call.tool == "blocked" {
+                    Decision::deny("PRIVATE_POLICY_REASON")
+                } else {
+                    Decision::allow()
+                }
+            }
+        }
+
+        crate::diagnostics::begin_test_capture();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        for (name, behavior) in [
+            ("ok", DiagnosticBehavior::Ok),
+            ("bad", DiagnosticBehavior::BadArgs),
+            ("timeout", DiagnosticBehavior::Timeout),
+            ("blocked", DiagnosticBehavior::Ok),
+        ] {
+            registry.register(Arc::new(DiagnosticTool {
+                name,
+                behavior,
+                active: active.clone(),
+                max_active: max_active.clone(),
+            }));
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider::with_seen(
+            vec![
+                tool_batch_events(&[
+                    ("call-ok", "ok"),
+                    ("call-bad", "bad"),
+                    ("call-timeout", "timeout"),
+                    ("call-unknown", "not_registered"),
+                    ("call-blocked", "blocked"),
+                ]),
+                vec![
+                    StreamEvent::Content("continued after mixed results".into()),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+            ],
+            seen.clone(),
+        );
+        let agent = Agent::new(provider, registry, Box::new(BlockNamed), test_ctx());
+        let mut messages = vec![Message::user("run mixed batch")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.final_text, "continued after mixed results");
+        assert!(
+            max_active.load(Ordering::SeqCst) >= 3,
+            "allowed calls did not overlap"
+        );
+
+        let sent = seen.lock().unwrap();
+        let timeout_result = sent
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("call-timeout"))
+            .and_then(|message| message.content.as_deref())
+            .expect("timeout result reached the next provider turn");
+        assert!(timeout_result.contains("280.003s (limit 280s)"));
+        assert!(timeout_result.contains("PRIVATE_PARTIAL_OUTPUT"));
+        drop(sent);
+
+        let events = crate::diagnostics::take_test_events();
+        let settled = events
+            .iter()
+            .position(|(kind, _)| *kind == crate::diagnostics::EventKind::ToolResultsSettled)
+            .expect("batch settlement event");
+        let results = events
+            .iter()
+            .enumerate()
+            .filter(|(_, (kind, _))| *kind == crate::diagnostics::EventKind::ToolResult)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 5, "events: {events:?}");
+        assert!(results.iter().all(|(index, _)| *index < settled));
+
+        let result_for = |id: &str| {
+            let opaque = crate::diagnostics::opaque_id(id);
+            results
+                .iter()
+                .find_map(|(_, (_, fields))| (fields["call_id"] == opaque).then_some(fields))
+                .unwrap_or_else(|| panic!("missing result for {id}: {events:?}"))
+        };
+        let ok = result_for("call-ok");
+        assert_eq!(ok["tool_outcome"], "ok");
+        assert_eq!(ok["timeout_ms"], 5_000);
+        assert_eq!(ok["exit_code"], 7);
+        assert!(ok.get("tool_error_kind").is_none());
+
+        let bad = result_for("call-bad");
+        assert_eq!(bad["tool_outcome"], "error");
+        assert_eq!(bad["tool_error_kind"], "bad_args");
+
+        let timeout = result_for("call-timeout");
+        assert_eq!(timeout["tool_outcome"], "error");
+        assert_eq!(timeout["tool_error_kind"], "timeout");
+        assert_eq!(timeout["elapsed_ms"], 280_003);
+        assert_eq!(timeout["timeout_ms"], 280_000);
+
+        let unknown = result_for("call-unknown");
+        assert_eq!(unknown["tool_error_kind"], "unknown_tool");
+        assert!(
+            unknown["tool_name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("unknown-"))
+        );
+
+        let blocked = result_for("call-blocked");
+        assert_eq!(blocked["tool_outcome"], "blocked");
+        assert_eq!(blocked["tool_error_kind"], "policy");
+
+        let journal_shape = serde_json::to_string(&events).unwrap();
+        for forbidden in [
+            "PRIVATE_BAD_ARGS_PAYLOAD",
+            "PRIVATE_PARTIAL_OUTPUT",
+            "PRIVATE_POLICY_REASON",
+            "call-timeout",
+        ] {
+            assert!(!journal_shape.contains(forbidden), "{journal_shape}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mythos_receives_a_shell_timeout_as_an_error_and_continues() {
+        crate::diagnostics::begin_test_capture();
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fake_bridge.py");
+        let mut bridge = BridgeConfig::new("fixture-model");
+        bridge.workspace_id = Some("wrkspc_test".into());
+        bridge.command = Some(vec!["python3".into(), fixture.display().to_string()]);
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ShellTool::new(None)));
+        let agent = Agent::new(
+            MythosBridge::new(bridge),
+            registry,
+            Box::new(AllowAll),
+            ToolCtx {
+                workdir: std::env::temp_dir(),
+                shell: "sh".into(),
+                default_timeout: Duration::from_millis(40),
+            },
+        );
+        let mut messages = vec![Message::user("d9c timeout")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.final_text, "recovered after shell timeout");
+        assert_eq!(outcome.steps, 1);
+        let result = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("d9c-timeout"))
+            .expect("persisted timeout result");
+        assert!(result.tool_result_error);
+        assert!(
+            result
+                .content
+                .as_deref()
+                .is_some_and(|text| text.contains("d9c-partial"))
+        );
+
+        let events = crate::diagnostics::take_test_events();
+        let timeout = events
+            .iter()
+            .position(|(kind, fields)| {
+                *kind == crate::diagnostics::EventKind::ToolResult
+                    && fields["tool_error_kind"] == "timeout"
+            })
+            .expect("timeout diagnostic");
+        let settled = events
+            .iter()
+            .position(|(kind, _)| *kind == crate::diagnostics::EventKind::ToolResultsSettled)
+            .expect("settled diagnostic");
+        assert!(timeout < settled, "events: {events:?}");
     }
 
     #[tokio::test]

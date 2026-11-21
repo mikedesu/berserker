@@ -35,7 +35,7 @@ crossterm = { version = "0.28", features = ["event-stream"] }
 tui-textarea = "0.7"
 pulldown-cmark = { version = "0.12", default-features = false }
 landlock = "0.4.7"
-rustix = { version = "0.38", features = ["fs"] }
+rustix = { version = "0.38", features = ["fs", "process"] }
 
 # Tuned release profile for the long-running autonomous binary (Phase 6c):
 # full LTO + a single codegen unit for a faster, smaller `berserker`, symbols

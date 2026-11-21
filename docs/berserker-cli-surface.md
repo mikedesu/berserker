@@ -94,7 +94,8 @@ Bare interactive sessions, `chat`, `repl`, `run`, `loop`, `hunt`, `resume`, and
 scheduled jobs all use `Agent` plus the standard registry built in `build_agent`
 (`src/main.rs`):
 
-- `shell` — always
+- `shell` — always; isolated process group, whole-group timeout cleanup, bounded
+  partial output returned to the model
 - `read_file` — always
 - `grep` — always
 - `http_fetch` — always (paced, scope-checked, attaches `X-Bug-Bounty`)
@@ -113,6 +114,12 @@ promoted to the full-tool transcript path on first resume.
 `loop`, `hunt`, `resume`, and jobs fired by `schedule run`. Its config equivalent is
 `[agent] max_tool_rounds`; CLI wins. A finite cap denies every later call without
 dispatch and leaves no pending provider tool id before the next assessment or turn.
+
+The default diagnostic journal uses schema v2. Every dispatched, rejected, or
+unknown call emits a metadata-only `tool_result` row before the exact
+`tool_results_settled` batch barrier. Rows contain an opaque call ID, sanitized tool
+name, outcome/error category, elapsed/timeout milliseconds, and optional numeric
+exit/signal status—never arguments, commands, paths, stdout/stderr, or result text.
 
 The TUI footer renders active work occupancy as `ctx used/window (percent)` and
 places cost beside it. Mythos shows settled SDK spend plus `+pending` during an

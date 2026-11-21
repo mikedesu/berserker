@@ -152,14 +152,24 @@ The startup line and TUI show its exact path, normally under
 model call; failure of the automatic destination is surfaced but does not abort a
 hunt.
 
-The journal is a causal metadata timeline, not a transcript. It records run/session/
-correlation IDs, phases, tool rounds and batches, provider/bridge lifecycle, usage,
-cost, compaction, stops, and sanitized error categories. It cannot carry prompts,
-reasoning, replies, tool arguments/results, target traffic, workspace selectors,
-environment values, credentials, tokens, or raw SDK stderr. Files are mode `0600`
-inside a mode `0700` automatic directory on Unix, rotate at 8 MiB (four parts per
-run), and automatic journals are retained for 30 days with a 64-file ceiling.
-`--log <FILE>` remains the separate human-readable, redaction-aware transcript.
+The journal is a causal metadata timeline, not a transcript. Schema v2 records
+run/session/correlation IDs, phases, tool rounds and batches, provider/bridge
+lifecycle, and one result row per tool call: opaque call ID, sanitized tool name,
+outcome/error kind, elapsed/timeout milliseconds, and safe process exit/signal
+status. It also records usage, cost, compaction, stops, and sanitized error
+categories. It cannot carry prompts, reasoning, replies, tool arguments/results,
+target traffic, workspace selectors, environment values, credentials, tokens, or
+raw SDK stderr. Files are mode `0600` inside a mode `0700` automatic directory on
+Unix, rotate at 8 MiB (four parts per run), and automatic journals are retained for
+30 days with a 64-file ceiling. `--log <FILE>` remains the separate human-readable,
+redaction-aware transcript.
+
+Each `shell` invocation runs in its own process group. At its wall-clock limit,
+Berserker sends TERM to the group, allows a short grace period, force-kills any
+survivors, and reaps the direct shell before reporting the timeout. Bounded partial
+stdout/stderr is returned to the model as a recoverable tool error; it is never
+copied into the diagnostic journal. The live timeline shows only the elapsed/limit
+summary.
 
 ## Commands
 

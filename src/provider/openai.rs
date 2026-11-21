@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_stream::try_stream;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use super::{
     EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
@@ -167,6 +167,7 @@ impl Provider for OpenAiCompatible {
 #[derive(Serialize)]
 struct RequestBody<'a> {
     model: &'a str,
+    #[serde(serialize_with = "serialize_messages")]
     messages: &'a [Message],
     stream: bool,
     stream_options: StreamOptions,
@@ -174,6 +175,41 @@ struct RequestBody<'a> {
     tools: Option<&'a [ToolSpec]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct OpenAiMessage<'a> {
+    role: &'a str,
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<&'a [super::ToolCall]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+}
+
+impl<'a> From<&'a Message> for OpenAiMessage<'a> {
+    fn from(message: &'a Message) -> Self {
+        Self {
+            role: &message.role,
+            content: message.content.as_deref(),
+            tool_calls: message.tool_calls.as_deref(),
+            tool_call_id: message.tool_call_id.as_deref(),
+            reasoning_content: message.reasoning_content.as_deref(),
+        }
+    }
+}
+
+fn serialize_messages<S>(messages: &&[Message], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    messages
+        .iter()
+        .map(OpenAiMessage::from)
+        .collect::<Vec<_>>()
+        .serialize(serializer)
 }
 
 #[derive(Serialize)]
@@ -256,6 +292,25 @@ mod tests {
         assert_eq!(v["stream_options"]["include_usage"], true);
         assert_eq!(v["messages"][0]["role"], "user");
         assert_eq!(v["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn request_body_omits_the_internal_tool_error_flag() {
+        let msgs = vec![Message::tool_error("c1", "[tool error] timeout")];
+        let body = RequestBody {
+            model: "deepseek-chat",
+            messages: &msgs,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            tools: None,
+            tool_choice: None,
+        };
+        let v = serde_json::to_value(&body).unwrap();
+        assert_eq!(v["messages"][0]["role"], "tool");
+        assert_eq!(v["messages"][0]["tool_call_id"], "c1");
+        assert!(v["messages"][0].get("tool_result_error").is_none());
     }
 
     #[test]

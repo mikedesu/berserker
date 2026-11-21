@@ -21,7 +21,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 /// JSONL schema version. Readers must reject versions they do not understand.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 /// One file part is capped at eight MiB.
 pub const DEFAULT_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// A run may use the base file plus three rotated parts (32 MiB total).
@@ -178,6 +178,24 @@ pub enum ErrorStage {
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum ToolOutcomeKind {
+    Ok,
+    Error,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolErrorKind {
+    Timeout,
+    BadArgs,
+    Execution,
+    Policy,
+    UnknownTool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum EventKind {
     ProcessStarted,
     ProcessFinished,
@@ -188,6 +206,7 @@ pub enum EventKind {
     ProviderLifecycle,
     BridgeEvent,
     ToolBatch,
+    ToolResult,
     ToolResultsSettled,
     Usage,
     Context,
@@ -211,6 +230,7 @@ impl EventKind {
                 | Self::PhaseChanged
                 | Self::ProviderLifecycle
                 | Self::ToolBatch
+                | Self::ToolResult
                 | Self::ToolResultsSettled
                 | Self::Finish
                 | Self::Compaction
@@ -251,6 +271,22 @@ pub struct Fields {
     tool_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     call_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_outcome: Option<ToolOutcomeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_error_kind: Option<ToolErrorKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,6 +416,36 @@ impl Fields {
             .take(MAX_BATCH_ENTRIES)
             .map(opaque_id)
             .collect();
+        self
+    }
+
+    pub fn tool_result(name: &str, call_id: &str, outcome: ToolOutcomeKind) -> Self {
+        Self {
+            tool_name: Some(safe_tool_name(name)),
+            call_id: Some(opaque_id(call_id)),
+            tool_outcome: Some(outcome),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_tool_error(mut self, kind: ToolErrorKind) -> Self {
+        self.tool_error_kind = Some(kind);
+        self
+    }
+
+    pub fn with_elapsed(mut self, elapsed: Duration) -> Self {
+        self.elapsed_ms = Some(duration_millis(elapsed));
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout_ms = timeout.map(duration_millis);
+        self
+    }
+
+    pub fn with_process_status(mut self, exit_code: Option<i32>, signal: Option<i32>) -> Self {
+        self.exit_code = exit_code;
+        self.signal = signal;
         self
     }
 
@@ -900,6 +966,10 @@ fn hex_prefix(bytes: &[u8], count: usize) -> String {
     out
 }
 
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn global_journal() -> Option<Journal> {
     GLOBAL.get().and_then(|global| global.journal.clone())
 }
@@ -1028,7 +1098,7 @@ fn encode_line(run_id: &str, state: &JournalState, event: EventKind, fields: &Fi
         fields,
     };
     let mut encoded = serde_json::to_vec(&line).unwrap_or_else(|_| {
-        br#"{"schema_version":1,"event":"error","error_kind":"journal_write"}"#.to_vec()
+        br#"{"schema_version":2,"event":"error","error_kind":"journal_write"}"#.to_vec()
     });
     encoded.push(b'\n');
     encoded
@@ -1221,7 +1291,10 @@ mod tests {
         );
         let rows = read_parts(&path, "00000000-0000-4000-8000-000000000001");
         assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|row| row["schema_version"] == 1));
+        assert!(
+            rows.iter()
+                .all(|row| row["schema_version"] == SCHEMA_VERSION)
+        );
         assert_eq!(rows[0]["sequence"], 1);
         assert_eq!(rows[1]["sequence"], 2);
         assert_eq!(rows[2]["sequence"], 3);
@@ -1250,6 +1323,32 @@ mod tests {
         assert!(!raw.contains("result_text"), "{raw}");
         assert!(raw.contains("unknown-"));
         assert!(raw.contains("sha256:"));
+    }
+
+    #[test]
+    fn per_call_result_contains_only_typed_metadata() {
+        let secret = "TOP_SECRET_TIMEOUT_PAYLOAD";
+        let fields = Fields::tool_result("shell", secret, ToolOutcomeKind::Error)
+            .with_tool_error(ToolErrorKind::Timeout)
+            .with_elapsed(Duration::from_millis(280_003))
+            .with_timeout(Some(Duration::from_secs(280)))
+            .with_process_status(None, Some(9));
+        let encoded = serde_json::to_string(&fields).unwrap();
+        assert!(!encoded.contains(secret), "{encoded}");
+        assert!(!encoded.contains("command"), "{encoded}");
+        assert!(!encoded.contains("arguments"), "{encoded}");
+        assert!(!encoded.contains("stdout"), "{encoded}");
+        assert!(!encoded.contains("stderr"), "{encoded}");
+        assert!(!encoded.contains("result_text"), "{encoded}");
+
+        let value = serde_json::to_value(fields).unwrap();
+        assert_eq!(value["tool_name"], "shell");
+        assert_eq!(value["call_id"], opaque_id(secret));
+        assert_eq!(value["tool_outcome"], "error");
+        assert_eq!(value["tool_error_kind"], "timeout");
+        assert_eq!(value["elapsed_ms"], 280_003);
+        assert_eq!(value["timeout_ms"], 280_000);
+        assert_eq!(value["signal"], 9);
     }
 
     #[test]

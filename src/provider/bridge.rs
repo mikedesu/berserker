@@ -1376,7 +1376,10 @@ impl Inner {
                 .as_deref()
                 .ok_or_else(|| bridge_error("tool result message has no tool_call_id"))?;
             let content = message.content.as_deref().unwrap_or("");
-            if results.insert(id, (content, false)).is_some() {
+            if results
+                .insert(id, (content, message.tool_result_error))
+                .is_some()
+            {
                 return Err(bridge_error(format!("duplicate tool result for {id}")));
             }
         }
@@ -1434,6 +1437,7 @@ fn lenient_eq(a: &Message, b: &Message) -> bool {
         && a.content == b.content
         && a.tool_calls == b.tool_calls
         && a.tool_call_id == b.tool_call_id
+        && a.tool_result_error == b.tool_result_error
 }
 
 fn prefix_matches(sent: &[Message], convo: &[Message]) -> bool {

@@ -38,6 +38,10 @@ pub struct Message {
     /// Present on a `role = "tool"` result: which call it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Provider-neutral error bit for a tool result. The Mythos bridge maps this
+    /// to the SDK's `is_error`; the OpenAI wire serializer deliberately omits it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tool_result_error: bool,
     /// Thinking-mode trace (DeepSeek `reasoning_content`): captured on assistant
     /// turns and sent back on later requests. DeepSeek's thinking mode rejects a
     /// continuation whose prior assistant turn dropped it, so this must round-trip
@@ -54,6 +58,7 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            tool_result_error: false,
             reasoning_content: None,
         }
     }
@@ -63,6 +68,7 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            tool_result_error: false,
             reasoning_content: None,
         }
     }
@@ -73,6 +79,7 @@ impl Message {
             content,
             tool_calls: Some(tool_calls),
             tool_call_id: None,
+            tool_result_error: false,
             reasoning_content: None,
         }
     }
@@ -83,8 +90,16 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            tool_result_error: false,
             reasoning_content: None,
         }
+    }
+    /// A failed tool result. It remains a normal `role = "tool"` message for
+    /// OpenAI-compatible providers and carries `is_error=true` through Mythos.
+    pub fn tool_error(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        let mut message = Self::tool(tool_call_id, content);
+        message.tool_result_error = true;
+        message
     }
     /// A system message (the layered prompt is rendered into one of these).
     pub fn system(content: impl Into<String>) -> Self {
@@ -93,6 +108,7 @@ impl Message {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            tool_result_error: false,
             reasoning_content: None,
         }
     }
@@ -103,6 +119,10 @@ impl Message {
         self.reasoning_content = reasoning.filter(|r| !r.is_empty());
         self
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A tool call emitted by the model (OpenAI `tool_calls[]` shape).
@@ -436,6 +456,11 @@ mod tests {
         assert_eq!(v["role"], "tool");
         assert_eq!(v["content"], "output");
         assert_eq!(v["tool_call_id"], "c1");
+        assert!(v.get("tool_result_error").is_none());
+
+        let error = serde_json::to_value(Message::tool_error("c2", "failed")).unwrap();
+        assert_eq!(error["tool_call_id"], "c2");
+        assert_eq!(error["tool_result_error"], true);
     }
 
     #[test]

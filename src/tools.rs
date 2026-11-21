@@ -40,6 +40,35 @@ pub struct ToolCtx {
     pub default_timeout: Duration,
 }
 
+/// Privacy-safe execution metadata that a tool may return beside its model-facing
+/// text. The agent uses this only for structured diagnostics; it never derives
+/// metadata by parsing the tool's payload.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ToolOutputMeta {
+    /// Effective wall-clock timeout for this invocation, when the tool has one.
+    pub timeout: Option<Duration>,
+    /// Process exit code, when the tool represents a completed process.
+    pub exit_code: Option<i32>,
+    /// Terminating signal, when the platform exposes one.
+    pub signal: Option<i32>,
+}
+
+/// A tool's model-facing output plus optional structured execution metadata.
+#[derive(Debug)]
+pub struct ToolOutput {
+    pub text: String,
+    pub meta: ToolOutputMeta,
+}
+
+impl ToolOutput {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            meta: ToolOutputMeta::default(),
+        }
+    }
+}
+
 /// Why a tool failed. Fed back to the model as data (never fatal to the run);
 /// the loop turns it into a tool-result message so the model can adapt.
 #[derive(Debug, thiserror::Error)]
@@ -48,8 +77,14 @@ pub enum ToolError {
     BadArgs(String),
     #[error("{0}")]
     Exec(String),
-    #[error("timed out after {0:?}")]
-    Timeout(Duration),
+    #[error("timed out after {elapsed:?} (limit {limit:?})")]
+    Timeout {
+        limit: Duration,
+        elapsed: Duration,
+        /// Captured stdout/stderr up to the deadline. This remains model-facing
+        /// data and is never admitted to the diagnostic journal.
+        partial_output: String,
+    },
 }
 
 /// A callable tool. `execute` is async (tools do I/O); the trait is used behind
@@ -64,6 +99,16 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> serde_json::Value;
     /// Run the tool, returning text for the model (or a [`ToolError`]).
     async fn execute(&self, args: serde_json::Value, ctx: &ToolCtx) -> Result<String, ToolError>;
+    /// Run the tool with optional structured metadata. Existing tools need not
+    /// override this; process-backed tools can do so without changing their
+    /// public model-facing result.
+    async fn execute_detailed(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolCtx,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute(args, ctx).await.map(ToolOutput::new)
+    }
 }
 
 /// Registry of tools, dispatched by name. Preserves registration order so the
