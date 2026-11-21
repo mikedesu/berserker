@@ -2515,38 +2515,44 @@ first; only the calls used in `repl.py` are verified.
         37 Python bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks clean;
         no live model call.)*
 
-  **7e-vi-d7 — durable tool/error visibility and TUI information architecture (problem + plan,
-  2026-11-20).** A real hunt showed that merely enlarging the activity pane is not enough. It is
-  fixed at six rows (four usable inside its border), but the deeper failure is information loss and
-  discoverability: the live `App.activity` list is scrollable with Tab + PgUp/PgDn, yet successful
-  multiline tool results render only `(N lines)`, failures are flattened and truncated to 120
-  characters, and the optional transcript log also keeps only a result summary / 200-character
-  failure. The full bounded result still reaches the model and is persisted as a session `tool`
-  message after the exchange, but the TUI has no way to inspect that full value. The operator cannot
-  reliably diagnose a live tool error from the interface.
-  - [ ] **Design gate before runtime code:** reconsider the separate conversation/activity model.
-        Compare a single chronological conversation + tool-event timeline (Claude Code/Codex style)
-        against a resizable/equal split with a selected-event detail view. Do not lock in the earlier
-        50/50 proposal until the operator reviews a concrete interaction/layout plan. The winning
-        design must keep model prose readable while making tool progress and failures impossible to
-        miss.
-  - [ ] Guarantee full-fidelity operator inspection for every live tool call, result, denial, and
-        error without flooding the default frame: inline expansion or a detail overlay/pane must show
-        the complete bounded value, identify spill files when output was bounded, and recover stored
-        tool messages after resume where possible. Never make `--log` the only escape hatch. Preserve
-        fail-closed redaction in the default frame, expanded view, logs, and resumed history.
-  - [ ] Make navigation self-evident and preserve the existing input, palette, busy notice, autonomy
-        status, minimum-terminal behavior, scrolling, and ordinary/Mythos TUI paths. If panes remain,
-        allocate height dynamically (50/50 is the baseline) rather than retaining a fixed four-line
-        activity viewport; surface unseen/error state so scrolling is discoverable.
-  - [ ] Add deterministic reducer, geometry, navigation, redaction, full-error/detail, resume, and
-        frame tests at minimum, standard, odd, and tall terminal sizes. Run fmt, clippy
+  **7e-vi-d7 — unified conversation/activity timeline (operator decision + implementation,
+  2026-11-20).** A real hunt first exposed the fixed four-line activity viewport. A 50/50 split was
+  implemented as an immediate correction, then rejected after review: two scroll targets still make
+  the operator watch the wrong place, and routine tool arguments/results are not worth permanent
+  screen space. The final design is one Claude Code/Codex-style timeline. Detailed tool payloads
+  remain model/session data and the existing transcript records remain; the live screen deliberately
+  summarizes them.
+  - [x] **Design gate:** merge conversation and activity into one chronological, borderless timeline;
+        retain the bordered message/autonomy pane and footer. Remove activity focus, its border, and
+        every Tab-to-switch hint/path; all scroll keys now drive the timeline.
+  - [x] Collapse every assistant turn's routine tool traffic into one live-updated singular/plural
+        counter (`1 tool called` / `20 tools called`) positioned between the turn's aggregated thinking
+        and answer. Never display successful call names, arguments, or result previews in the TUI.
+        Keep concise failures, denials, safety blocks, cost/compaction/diagnostic notes, assessments,
+        and hunt lifecycle events as styled timeline lines. `--no-tools` hides the counter + failures.
+  - [x] Preserve the full tool exchange where it belongs: bounded results still reach the model and
+        persist in session messages; `--log` retains its tool records; the default structured journal
+        retains causal metadata. Keep whole-line redaction for every operational timeline entry.
+  - [x] Add deterministic reducer, aggregation/reset, geometry, navigation, redaction, no-tools,
+        ordinary/Mythos, autonomy, minimum/standard/tall-frame tests. Run fmt, clippy
         `-D warnings`, the full Rust suite, all Python bridge tests, release build, and
         `git diff --check`; make no live model call.
+        *(Built 2026-11-20: one borderless timeline now owns all flexible height and all scrolling;
+        Tab pane-switching and activity timestamps/details are gone. Each assistant turn maintains
+        stable thinking/tool-count/answer blocks, including out-of-order provider events; successful
+        results stay off-screen, concise failures and operational notices remain, and `--no-tools`
+        controls the compact tool surface. 520 library + 35 binary tests and 38 Python bridge tests
+        passed; release build, fmt, clippy `-D warnings`, and diff checks clean; no live model call.)*
 
-  **7e-vi-d8 — truthful live Mythos cost/context telemetry (acceptance finding + plan,
-  2026-11-20).** The same hunt exposed two footer signals that look authoritative but are not
-  currently truthful during a long SDK tool turn.
+  **7e-vi-d8 — truthful live Mythos cost/context/token telemetry (acceptance findings + revised
+  plan, 2026-11-20).** The durable d9a journal resolved the context mystery that predated it. In the
+  captured hunt, the main work context genuinely grew from 37,066 to 82,745 tokens; a later
+  tool-free compaction-summary request used 42,547 tokens, then Berserker folded 42 messages and the
+  next work request used 37,066. An earlier cycle similarly reached 208,066 tokens, summarized a
+  122,743-token prefix, folded 113 messages, and restarted work at 37,028. The arithmetic is real,
+  but a lone integer percentage is semantically misleading: it does not identify the request scope,
+  expose its numerator, or distinguish cumulative API traffic from current context occupancy. The
+  old four-line activity pane also made the accompanying compaction notice easy to miss.
   - [ ] **Cost:** `total_cost_usd` exists only on the SDK's final `ResultMessage`, so a long chain of
         intermediate `tool_use` responses leaves the footer at its seeded `$0.000000` and writes no
         spend-ledger row until the whole SDK query ends, when it jumps to the exact cumulative value.
@@ -2554,21 +2560,36 @@ first; only the calls used in `repl.py` are verified.
         provider-supported incremental charge if one exists; otherwise show exact spend plus an
         explicitly approximate usage-derived in-flight estimate, or label the unresolved increment
         as pending, then reconcile to the SDK total without double-counting.
-  - [ ] **Context:** Rust's cheap pre-request estimate and the SDK's measured per-response occupancy
-        currently write the same footer field. During tool continuation, a fresh Rust estimate can
-        overwrite the prior authoritative SDK reading and make the percentage jump backward until
-        the next SDK response. Keep provider-reported context authoritative for an active Mythos
-        turn while retaining Rust's private estimate for compaction decisions.
-  - [ ] **Compaction semantics:** the observed low-percentage drop was not compaction. The inspected
-        SDK usage rose monotonically from about 1.4% to 11.2% and recorded no compact boundary. With
-        Mythos's 1,000,000-token window and no explicit `compact_at`, Berserker's effective automatic
-        fold threshold is the 850,000-token safety ceiling (85%); `/compact` remains the manual early
-        trigger, and the SDK may independently compact its own internal session. Surface real
-        compaction distinctly so a context change is never the only clue.
-  - [ ] Pin long tool-chain behavior, exact-at-result reconciliation, sidecar restart accounting,
-        estimate/provider context precedence, and actual compaction events with deterministic tests.
-        Run the full offline quality gates and no live model call; operator acceptance is another
-        capped hunt.
+  - [ ] **One truthful context gauge:** define the footer as the active operator-visible agent
+        context, not whichever model request most recently emitted usage. Normal work/saved-chat
+        provider readings may update it; internal assessment and compaction-summary requests must
+        retain their usage in accounting/diagnostics without replacing it. Keep Rust's cheap
+        pre-request estimate as a fallback/private compaction input, never a lower-priority overwrite
+        of an authoritative Mythos reading in the same active exchange. Thread request provenance (or
+        isolate internal sinks) rather than guessing from a falling number.
+  - [ ] **Show the calculation:** render a compact numerator, denominator, and one-decimal percentage
+        before cost, for example `ctx 52.6k/1m (5.3%) · $0.123456`. Keep metrics first under narrow
+        clipping and preserve the token-only fallback when the window is unknown. A completed real
+        fold must immediately move the gauge to its reported post-fold estimate and leave a visible
+        unified-timeline line such as `compacted 42 msg(s) → ~3.5k tok`; an intentional decrease must
+        never be an unexplained percentage flip. SDK-owned compaction may be labeled only when the
+        provider supplies evidence—do not infer it from a decrease alone.
+  - [ ] **Per-turn API traffic beside tool traffic:** replace the current after-answer
+        `tokens prompt=... completion=... total=...` note with one stable metadata block between
+        thinking and the answer. When both signals exist it should read like
+        `20 tools called · 1.17m input · 20.1k output`; with no tools, show only the token pair.
+        Tool count means individual calls, while tokens are the completed visible assistant
+        exchange's cumulative API traffic across all model/tool rounds. Mythos input includes
+        uncached input + cache creation + cache reads and therefore may exceed the context window;
+        output is generated completion tokens. Internal assessment/compaction usage remains in spend
+        totals and diagnostics but is not misattributed to the visible answer. Usage arriving after
+        streamed content must still insert before the answer without reordering thinking. `--no-tools`
+        hides only the tool count, not token telemetry.
+  - [ ] Pin long tool-chain behavior, exact-at-result cost reconciliation, sidecar restart
+        accounting, estimate/provider/request-scope precedence, real fold updates, compact footer
+        formatting, stable thinking/tools/tokens/answer ordering, cache-inclusive token totals,
+        no-tools behavior, and internal-call isolation with deterministic tests. Run the full offline
+        quality gates and no live model call; operator acceptance is another capped hunt.
 
   **7e-vi-d9a — automatic durable diagnostic journal — ✅ DONE (2026-11-20).** Redirecting
   `BERSERKER_LOG=debug` is only a developer stopgap: the current tracing is sparse, TUI-only
@@ -2654,6 +2675,36 @@ first; only the calls used in `repl.py` are verified.
         assessment and continuation, cost reconciliation, and ordered d9a diagnostics. 514 library +
         35 binary + 38 Python bridge tests passed; release build, fmt, clippy `-D warnings`, help, and
         diff checks clean; no live model call.)*
+
+  **7e-vi-d9c — shell-timeout diagnostics + process-tree cleanup (acceptance finding + plan,
+  2026-11-20).** A live hunt's shell call requested a 280-second limit and settled as a timeout after
+  280.003 seconds. Its redirected result artifacts were updated about 1.7 seconds later, the next
+  call found no surviving worker, and Mythos recovered the saved output and completed normally. This
+  was neither a bridge failure nor lost session state: the external command finished or terminated
+  just beyond an overly tight model-selected deadline. It nevertheless exposed two harness gaps.
+  - [ ] Emit one privacy-safe per-call diagnostic result before the existing batch-settled boundary:
+        opaque call id, tool name, `ok`/`error`/`blocked`, sanitized error kind (`timeout`, bad args,
+        execution, policy, unknown tool), elapsed milliseconds, and configured timeout when relevant.
+        Shell success may include exit/signal status. Never record commands, arguments, stdout/stderr,
+        paths, hosts, or result text. Keep `tool_results_settled` as the exact batch barrier. The live
+        incident currently appears only as `tool_batch` followed 280 seconds later by
+        `tool_results_settled`, so diagnosis required joining the private persisted transcript.
+  - [ ] Run each shell invocation in its own process group. On timeout, terminate the whole group,
+        allow one short bounded grace period, force-kill any survivors, and reap the direct child
+        before returning. `kill_on_drop(true)` on the parent shell alone is insufficient evidence
+        that grandchildren are gone; no descendant may continue mutating artifacts after Berserker
+        reports the timeout.
+  - [ ] Preserve bounded partial stdout/stderr for the model-facing timeout result while keeping all
+        payloads out of the default diagnostic journal. Make the concise operator line report the
+        limit and elapsed time; retain full-fidelity session/log behavior under the existing output
+        bounds and redaction chokepoints. A timeout remains a recoverable tool error, not a failed
+        agent turn.
+  - [ ] Add deterministic tests for exact timeout metadata, concurrent batches with mixed outcomes,
+        no diagnostic payload leakage, partial-output preservation, and a shell that forks a
+        long-lived grandchild. Assert the descendant is gone, no post-timeout file write occurs, the
+        child is reaped, the error reaches Mythos, and the next tool round continues. Run all offline
+        quality gates and no live model call; the next long-command acceptance can ride the planned
+        capped hunt.
 
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into

@@ -59,7 +59,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub thinking: bool,
 
-    /// Hide tool call/result activity lines (reasoning still shows).
+    /// Hide tool activity (the compact TUI count and plain call/result lines;
+    /// reasoning still shows).
     #[arg(long = "no-tools", global = true)]
     pub no_tools: bool,
 

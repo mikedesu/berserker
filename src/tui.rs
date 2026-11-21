@@ -20,7 +20,7 @@
 use std::future::Future;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -40,7 +40,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver, UnboundedSender},
     oneshot,
@@ -68,8 +68,7 @@ use crate::style::Role;
 /// Smallest terminal the panes render in; below this we show a notice instead.
 const MIN_WIDTH: u16 = 40;
 const MIN_HEIGHT: u16 = 15;
-/// Heights of the fixed bottom panes (including borders).
-const ACTIVITY_HEIGHT: u16 = 6;
+/// Height of the fixed message/autonomy-status pane (including its border).
 const INPUT_HEIGHT: u16 = 4;
 const ESC_CANCEL_WINDOW: Duration = Duration::from_secs(2);
 /// Bracketed pastes at or above this many Unicode scalar values stay out of the
@@ -229,6 +228,10 @@ enum ConvKind {
     Note,
     User,
     Thinking,
+    /// One compact, live-updated count for all tool calls in an assistant turn.
+    ToolSummary(usize),
+    /// A concise harness/provider event embedded in the chronological timeline.
+    Activity(Role),
     Answer,
 }
 
@@ -292,22 +295,6 @@ pub enum Mode {
     Running,
 }
 
-/// Which pane the scroll keys drive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pane {
-    Conversation,
-    Activity,
-}
-
-impl Pane {
-    fn next(self) -> Pane {
-        match self {
-            Pane::Conversation => Pane::Activity,
-            Pane::Activity => Pane::Conversation,
-        }
-    }
-}
-
 /// A key's meaning, resolved by [`classify`] from the key + mode + whether the
 /// input is empty. Pure, so the (notable) key model is unit-tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,7 +308,6 @@ pub enum Action {
     ClearInput,
     ScrollUp(u16),
     ScrollDown(u16),
-    FocusNext,
     /// Hand the raw key to the text editor (typing, backspace, cursor moves, …).
     Edit,
     None,
@@ -359,20 +345,25 @@ impl Approver for TuiProjectApprover {
 /// by [`Action`]s. The interesting logic is testable without a terminal.
 pub struct App {
     conversation: Vec<ConvBlock>,
-    activity: Vec<(Role, String, OffsetDateTime)>,
     context: Option<(u64, Option<u64>, u64)>,
     mode: Mode,
-    focus: Pane,
     conv_scroll: u16,
-    act_scroll: u16,
     input: TextArea<'static>,
-    error: Option<String>,
+    /// Indices of the three live-updated assistant blocks for the current turn.
+    /// Keeping them stable collapses many model/tool cycles into thinking → tool
+    /// count → answer without losing the turn's chronological position.
+    turn_thinking: Option<usize>,
+    turn_tools: Option<usize>,
+    turn_answer: Option<usize>,
     /// Render answer blocks as formatted markdown (off ⇒ raw text; `--no-markdown`).
     markdown: bool,
     /// Show `[thinking]` reasoning blocks. Off (`--no-thinking`, and the default under
     /// `--redacted`) hides them from the display — reasoning is the leakiest surface for a
     /// livestream — while the model + session store keep full fidelity.
     show_thinking: bool,
+    /// Show the compact per-turn tool count. Failures follow this gate too, matching
+    /// `--no-tools`; safety blocks remain visible regardless.
+    show_tools: bool,
     /// Running-spinner frame index, advanced by a timer while a turn is in flight
     /// (see `run_turn`); indexes the active theme's `spinner` frames.
     spinner_frame: usize,
@@ -423,8 +414,8 @@ pub struct App {
     escape_to_cancel: EscapeToCancel,
     project_approval: Option<ProjectApproval>,
     /// A transient in-progress notice (e.g. a manual `/compact` fold) shown as an
-    /// animated spinner line at the bottom of the **activity** pane. `None` = nothing
-    /// in progress. Static label text only (no target data).
+    /// animated line at the bottom of the unified timeline. `None` = nothing in
+    /// progress. Static label text only (no target data).
     busy_note: Option<String>,
     /// Sent-message history (oldest→newest), for shell-style Up/Down recall in the
     /// input box. Only the operator's typed submissions land here (not goal seeds or
@@ -460,16 +451,16 @@ impl Default for App {
     fn default() -> Self {
         App {
             conversation: Vec::new(),
-            activity: Vec::new(),
             context: None,
             mode: Mode::Running, // the initial task runs first
-            focus: Pane::Conversation,
             conv_scroll: 0,
-            act_scroll: 0,
             input: fresh_input(),
-            error: None,
+            turn_thinking: None,
+            turn_tools: None,
+            turn_answer: None,
             markdown: true,
             show_thinking: true,
+            show_tools: true,
             spinner_frame: 0,
             channel: Arc::new(RedactionChannel::disabled()),
             usage: Usage::default(),
@@ -551,8 +542,8 @@ impl App {
     /// Fold one loop event into the state.
     pub fn apply(&mut self, ev: UiEvent) {
         // Mirror the event into the session log first (it redacts internally), so
-        // the transcript records the same stream the panes show. Borrow ends before
-        // the pane updates below.
+        // the transcript retains full tool detail even though the live timeline only
+        // shows a compact count. Borrow ends before the display state updates below.
         if let Some(l) = self.log.as_mut() {
             match &ev {
                 UiEvent::Reasoning(t) => l.on_reasoning(t),
@@ -577,23 +568,19 @@ impl App {
             }
         }
         match ev {
-            UiEvent::Reasoning(t) => self.append_conv(ConvKind::Thinking, &t),
-            UiEvent::Content(t) => self.append_conv(ConvKind::Answer, &t),
-            UiEvent::ToolCall { name, args } => {
-                // Show the FULL tool-call args (collapsed to one line); the activity
-                // pane wraps, so a long call spills onto more rows instead of being cut.
-                self.act(Role::ToolCall, format!("{name} {}", flatten_ws(&args)))
-            }
+            UiEvent::Reasoning(t) => self.append_turn_reasoning(&t),
+            UiEvent::Content(t) => self.append_turn_answer(&t),
+            UiEvent::ToolCall { .. } if self.show_tools => self.record_tool_call(),
+            UiEvent::ToolCall { .. } => {}
             UiEvent::ToolResult { name, result, ok } => {
-                let (role, body) = if ok {
-                    (Role::Ok, format!("{name}  {}", summarize(&result)))
-                } else {
-                    (
+                // Routine successful output is already available to the model, session,
+                // and optional transcript log. Only failures need a live timeline line.
+                if !ok && self.show_tools {
+                    self.act(
                         Role::Error,
-                        format!("{name} failed  {}", one_line(result.trim(), 120)),
-                    )
-                };
-                self.act(role, body);
+                        format!("{name} failed  {}", one_line(result.trim(), 160)),
+                    );
+                }
             }
             UiEvent::Blocked { name, reason } => {
                 self.act(Role::Blocked, format!("{name} blocked  {reason}"))
@@ -637,6 +624,90 @@ impl App {
         self.refresh_diagnostic_status();
     }
 
+    /// Start a new assistant turn. Tool and text blocks are updated in place while
+    /// the turn runs, so repeated model ↔ tool cycles render as one compact group.
+    fn begin_assistant_turn(&mut self) {
+        self.turn_thinking = None;
+        self.turn_tools = None;
+        self.turn_answer = None;
+        self.conv_scroll = 0;
+    }
+
+    fn append_turn_reasoning(&mut self, text: &str) {
+        if let Some(index) = self.turn_thinking
+            && let Some(block) = self.conversation.get_mut(index)
+            && block.kind == ConvKind::Thinking
+        {
+            block.text.push_str(text);
+            return;
+        }
+        // Providers normally emit reasoning before tools, but keep the grouped
+        // layout deterministic even if events arrive in a different order.
+        let index = self
+            .turn_tools
+            .into_iter()
+            .chain(self.turn_answer)
+            .min()
+            .unwrap_or(self.conversation.len())
+            .min(self.conversation.len());
+        self.insert_turn_block(index, ConvKind::Thinking, text.to_string());
+        self.turn_thinking = Some(index);
+    }
+
+    fn insert_turn_block(&mut self, index: usize, kind: ConvKind, text: String) {
+        for slot in [
+            &mut self.turn_thinking,
+            &mut self.turn_tools,
+            &mut self.turn_answer,
+        ] {
+            if let Some(existing) = slot.as_mut()
+                && *existing >= index
+            {
+                *existing = existing.saturating_add(1);
+            }
+        }
+        self.conversation.insert(
+            index,
+            ConvBlock {
+                kind,
+                text,
+                safe_labels: Vec::new(),
+            },
+        );
+    }
+
+    fn append_turn_answer(&mut self, text: &str) {
+        if let Some(index) = self.turn_answer
+            && let Some(block) = self.conversation.get_mut(index)
+            && block.kind == ConvKind::Answer
+        {
+            block.text.push_str(text);
+            return;
+        }
+        self.conversation.push(ConvBlock {
+            kind: ConvKind::Answer,
+            text: text.to_string(),
+            safe_labels: Vec::new(),
+        });
+        self.turn_answer = Some(self.conversation.len() - 1);
+    }
+
+    fn record_tool_call(&mut self) {
+        if let Some(index) = self.turn_tools
+            && let Some(block) = self.conversation.get_mut(index)
+            && let ConvKind::ToolSummary(count) = &mut block.kind
+        {
+            *count = count.saturating_add(1);
+            return;
+        }
+        let index = self
+            .turn_answer
+            .unwrap_or(self.conversation.len())
+            .min(self.conversation.len());
+        self.insert_turn_block(index, ConvKind::ToolSummary(1), String::new());
+        self.turn_tools = Some(index);
+    }
+
     fn append_conv(&mut self, kind: ConvKind, text: &str) {
         if let Some(last) = self.conversation.last_mut()
             && last.kind == kind
@@ -659,6 +730,7 @@ impl App {
     /// Record a compact operator turn, retaining only the generated labels that may
     /// remain visible when the rest of the user-authored echo is wholesale-masked.
     fn push_user_display(&mut self, text: &str, safe_labels: Vec<String>) {
+        self.begin_assistant_turn();
         self.conversation.push(ConvBlock {
             kind: ConvKind::User,
             text: text.to_string(),
@@ -695,9 +767,13 @@ impl App {
         });
     }
 
-    /// Push one activity-pane entry, time-stamped for the pane clock.
+    /// Push one concise operational event into the chronological conversation.
     fn act(&mut self, role: Role, body: String) {
-        self.activity.push((role, body, OffsetDateTime::now_utc()));
+        self.conversation.push(ConvBlock {
+            kind: ConvKind::Activity(role),
+            text: body,
+            safe_labels: Vec::new(),
+        });
     }
 
     fn note(&mut self, role: Role, text: impl Into<String>) {
@@ -858,14 +934,12 @@ impl App {
     }
 
     /// Reset the conversation to a fresh context (`/clear`): drop the on-screen
-    /// transcript and activity, reset scroll and the context gauge, clear the input, and
-    /// leave a marker. The model context (`messages`) is cleared by the run loop; the
-    /// agent's system prompt is separate and survives, so the next turn starts clean.
+    /// timeline, reset scroll and the context gauge, clear the input, and leave a
+    /// marker. The model context (`messages`) is cleared by the run loop; the agent's
+    /// system prompt is separate and survives, so the next turn starts clean.
     fn clear_conversation(&mut self) {
         self.conversation.clear();
-        self.activity.clear();
-        self.conv_scroll = 0;
-        self.act_scroll = 0;
+        self.begin_assistant_turn();
         self.context = None;
         self.clear_input();
         self.push_note_conv("— context cleared —");
@@ -1026,14 +1100,10 @@ impl App {
     }
 
     fn scroll(&mut self, delta: i32) {
-        let target = match self.focus {
-            Pane::Conversation => &mut self.conv_scroll,
-            Pane::Activity => &mut self.act_scroll,
-        };
         if delta >= 0 {
-            *target = target.saturating_add(delta as u16);
+            self.conv_scroll = self.conv_scroll.saturating_add(delta as u16);
         } else {
-            *target = target.saturating_sub((-delta) as u16);
+            self.conv_scroll = self.conv_scroll.saturating_sub((-delta) as u16);
         }
     }
 
@@ -1211,9 +1281,9 @@ enum PaletteRun {
     /// at the turn boundary, below the auto threshold.
     Compact,
     /// Manage scheduled jobs (`/schedule …`): the run loop runs the request against the
-    /// schedule store and notes the result in the activity pane.
+    /// schedule store and notes the result in the unified timeline.
     Schedule(ScheduleRequest),
-    /// Reset the conversation (`/clear`): the run loop clears `messages` and the panes.
+    /// Reset the conversation (`/clear`): the run loop clears `messages` and the timeline.
     Clear,
     /// Already applied in place (a note printed / the input cleared).
     Handled,
@@ -1236,7 +1306,6 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
             KeyCode::PageDown => Action::ScrollDown(10),
             KeyCode::Up => Action::ScrollUp(1),
             KeyCode::Down => Action::ScrollDown(1),
-            KeyCode::Tab => Action::FocusNext,
             _ => Action::None, // typing is ignored while the agent works
         },
         Mode::Idle => {
@@ -1274,7 +1343,9 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
                 }
                 KeyCode::PageUp => Action::ScrollUp(10),
                 KeyCode::PageDown => Action::ScrollDown(10),
-                KeyCode::Tab => Action::FocusNext,
+                // There is only one scrollable timeline; Tab no longer switches panes
+                // or inserts a literal tab into the message editor.
+                KeyCode::Tab => Action::None,
                 // Everything else (printable, Backspace, ←→, Home/End, ↑↓, and
                 // Shift/Alt+Enter→newline where the terminal delivers it) goes to
                 // the editor.
@@ -1287,6 +1358,17 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
 /// Whether the panes fit; below this the UI shows a "too small" notice instead.
 fn fits(area: Rect) -> bool {
     area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT
+}
+
+/// Divide the screen into title, unified conversation timeline, input, and footer.
+fn pane_areas(area: Rect) -> [Rect; 4] {
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(INPUT_HEIGHT),
+        Constraint::Length(1),
+    ])
+    .areas(area)
 }
 
 // ---------------------------------------------------------------------------
@@ -1376,6 +1458,24 @@ fn conversation_text(app: &App) -> Text<'static> {
                     }
                 }
             }
+            ConvKind::ToolSummary(count) => {
+                let noun = if count == 1 { "tool" } else { "tools" };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", Role::ToolCall.glyph()),
+                        role_style(Role::ToolCall),
+                    ),
+                    Span::styled(format!("{count} {noun} called"), role_style(Role::ToolCall)),
+                ]));
+            }
+            ConvKind::Activity(role) => {
+                // Operational notices share the chronology but remain visually
+                // distinct. Redact the complete body before styling it.
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", role.glyph()), role_style(role)),
+                    Span::styled(line_of(&block.text), role_style(role)),
+                ]));
+            }
             ConvKind::Answer => {
                 if redacted {
                     // Whole-line redacted plain (markdown bypassed, fail-closed).
@@ -1394,55 +1494,8 @@ fn conversation_text(app: &App) -> Text<'static> {
             }
         }
     }
-    if let Some(err) = &app.error {
-        // Compose then redact the whole line, so a host in the message masks too.
-        lines.push(Line::styled(
-            line_of(&format!("error: {err}")),
-            role_style(Role::Error),
-        ));
-    }
-    Text::from(lines)
-}
-
-/// The operator's local UTC offset, resolved once in `main` before the async runtime
-/// spawns threads (`time` refuses `current_local_offset()` in a multithreaded process).
-/// Defaults to UTC until set. Drives the activity-pane wall-clock.
-static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
-
-/// Record the operator's local UTC offset for the activity-pane clock. Call once, early
-/// (while single-threaded), before building the async runtime.
-pub fn set_local_offset(offset: UtcOffset) {
-    let _ = LOCAL_OFFSET.set(offset);
-}
-
-/// Format an instant as a local `HH:MM:SS` wall-clock string for the activity pane.
-fn local_hms(at: OffsetDateTime) -> String {
-    let t = at.to_offset(LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC));
-    format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second())
-}
-
-fn activity_text(app: &App) -> Text<'static> {
-    let redacted = app.channel.is_on();
-    let mut lines: Vec<Line> = app
-        .activity
-        .iter()
-        .map(|(role, body, at)| {
-            // Dim local HH:MM:SS stamp, then glyph + role style; the body (tool
-            // args/results — may carry a host/token) is redacted as one whole line when on.
-            let body = if redacted {
-                app.channel.render(body)
-            } else {
-                body.clone()
-            };
-            Line::from(vec![
-                Span::styled(format!("{} ", local_hms(*at)), role_style(Role::Dim)),
-                Span::styled(format!("{} ", role.glyph()), role_style(*role)),
-                Span::styled(body, role_style(*role)),
-            ])
-        })
-        .collect();
-    // Transient in-progress notice (e.g. a `/compact` fold): an animated spinner line
-    // pinned to the bottom of the pane. Static label (no target data) ⇒ not redacted.
+    // A transient operation (currently manual compaction) stays pinned after the
+    // durable timeline while it runs, then disappears when the operation settles.
     if let Some(note) = &app.busy_note {
         lines.push(Line::styled(
             format!("{} {note}", app.spinner()),
@@ -1466,16 +1519,16 @@ fn footer_line(app: &App) -> Line<'static> {
         " press Esc again to cancel · Ctrl-C cancels immediately ".to_string()
     } else if app.auto {
         let kind = if app.hunt { "hunt" } else { "auto-loop" };
-        format!(" {spin} {kind} · Ctrl-C stop · Tab pane · PgUp/PgDn scroll ")
+        format!(" {spin} {kind} · Ctrl-C stop · PgUp/PgDn scroll ")
     } else {
         match app.mode {
-            Mode::Idle => " Enter send · Ctrl-C ×2 quit · Tab pane · PgUp/PgDn scroll ".to_string(),
+            Mode::Idle => " Enter send · Ctrl-C ×2 quit · PgUp/PgDn scroll ".to_string(),
             Mode::Running => {
                 let cancel_keys = match app.escape_to_cancel {
                     EscapeToCancel::Once => "Ctrl-C cancel",
                     EscapeToCancel::Twice { .. } => "Esc ×2 or Ctrl-C cancel",
                 };
-                format!(" {spin} working · {cancel_keys} · Tab pane · PgUp/PgDn scroll ")
+                format!(" {spin} working · {cancel_keys} · PgUp/PgDn scroll ")
             }
         }
     };
@@ -1552,14 +1605,7 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         return;
     }
 
-    let [title, body, activity, input, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(ACTIVITY_HEIGHT),
-        Constraint::Length(INPUT_HEIGHT),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let [title, body, input, footer] = pane_areas(area);
 
     // Title bar: name on the left, and the redaction badge on the right whenever
     // the channel is on (no code path hides it while redacting — pinned by a test).
@@ -1587,18 +1633,12 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         frame.render_widget(badge, title);
     }
 
-    // The copy-heavy **conversation** pane stays borderless (box-drawing chars snag a
-    // terminal selection of commands/PoCs; see `2b5be41`): a plain header line that
-    // doubles as the focus cue. The low-copy **activity** + **input** panes are bordered
-    // (operator request) — a `│` there rarely lands in a copied selection.
-
-    // Conversation pane (borderless).
+    // The unified copy-heavy timeline stays borderless (box-drawing chars snag a
+    // terminal selection of commands/PoCs; see `2b5be41`). Only the input pane keeps
+    // a border.
     let [conv_head, conv_body] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
-    frame.render_widget(
-        Paragraph::new(pane_header("conversation", app.focus == Pane::Conversation)),
-        conv_head,
-    );
+    frame.render_widget(Paragraph::new(pane_header("conversation")), conv_head);
     let conv_para = Paragraph::new(conversation_text(app)).wrap(Wrap { trim: false });
     let offset = scroll_offset(
         conv_para.line_count(conv_body.width),
@@ -1606,18 +1646,6 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
         app.conv_scroll,
     );
     frame.render_widget(conv_para.scroll((offset, 0)), conv_body);
-
-    // Tool-activity pane (bordered).
-    let act_block = bordered_pane("activity", app.focus == Pane::Activity);
-    let act_body = act_block.inner(activity);
-    frame.render_widget(act_block, activity);
-    let act_para = Paragraph::new(activity_text(app)).wrap(Wrap { trim: false });
-    let act_offset = scroll_offset(
-        act_para.line_count(act_body.width),
-        act_body.height,
-        app.act_scroll,
-    );
-    frame.render_widget(act_para.scroll((act_offset, 0)), act_body);
 
     // Input pane (bordered). In autonomous loop mode there is no editor (the operator
     // doesn't type) — show the loop status line instead. Interactive: the editor is shown
@@ -1758,24 +1786,17 @@ fn render_palette(frame: &mut ratatui::Frame, app: &App, input_area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-/// A borderless pane header: the label in bold, cyan when the pane has focus and
-/// dim otherwise (the focus cue the border used to carry).
-fn pane_header(title: &str, focused: bool) -> Line<'static> {
-    let color = if focused {
-        Color::Cyan
-    } else {
-        Color::DarkGray
-    };
+/// A borderless header for the single scrollable conversation timeline.
+fn pane_header(title: &str) -> Line<'static> {
     Line::from(Span::styled(
         title.to_string(),
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
     ))
 }
 
-/// A bordered pane block whose title doubles as the focus cue (cyan+bold border and
-/// title when focused, dim otherwise — matching [`pane_header`]). Used for the
-/// low-copy activity + input panes; the copy-heavy conversation pane stays borderless
-/// so a terminal selection never snags a `│` (why borders were dropped in `2b5be41`).
+/// A bordered input/status pane whose title doubles as its active-state cue.
 fn bordered_pane(title: &str, focused: bool) -> Block<'static> {
     let color = if focused {
         Color::Cyan
@@ -1920,6 +1941,8 @@ pub struct TuiConfig {
     /// Show `[thinking]` blocks in the conversation pane. `false` (e.g. the `--redacted`
     /// default) hides them from the display; the model + store keep full fidelity.
     pub show_thinking: bool,
+    /// Show the compact per-turn tool count and concise tool failures.
+    pub show_tools: bool,
     pub channel: Arc<RedactionChannel>,
     pub model: String,
     /// Seed an authoritative `$0.000000` footer that provider cost events replace.
@@ -1941,8 +1964,8 @@ pub struct TuiConfig {
     /// injected as a user turn when the TUI is idle. `None` ⇒ inbound off (never fires).
     pub tg_inbound: Option<mpsc::UnboundedReceiver<String>>,
     /// One-line startup note for the opt-in inbound poller (Slice 5g-iv): names the
-    /// channel + poll interval + any discarded stale count, shown in the activity pane so
-    /// the enabled poller is never silent. `None` ⇒ inbound off (nothing shown).
+    /// channel + poll interval + any discarded stale count, shown in the timeline so the
+    /// enabled poller is never silent. `None` ⇒ inbound off (nothing shown).
     pub tg_startup_note: Option<String>,
     /// Persistent input-history file (shell-style Up/Down recall across sessions). Loaded
     /// at startup and appended on each typed submit. `None` ⇒ in-memory only (this
@@ -2028,7 +2051,7 @@ fn submit_turn(
 }
 
 /// Execute a `/schedule` request (Slice 7c-ii) against the global schedule store and
-/// return the lines to show in the activity pane. Mirrors the `berserker schedule`
+/// return the lines to show in the unified timeline. Mirrors the `berserker schedule`
 /// subcommand, but returns messages instead of printing (the TUI owns the screen).
 /// Add is one-shot only here (budget/interval flags go through the subcommand).
 fn run_schedule_request(store: &Store, req: ScheduleRequest) -> Vec<String> {
@@ -2105,7 +2128,7 @@ fn run_schedule_request(store: &Store, req: ScheduleRequest) -> Vec<String> {
 }
 
 /// Collapse whitespace and cap a string to `max` chars (with an ellipsis), for a tidy
-/// one-line schedule-list entry in the activity pane.
+/// one-line schedule-list entry in the timeline.
 fn clip(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max {
@@ -2151,6 +2174,7 @@ pub async fn run<P: Provider>(
         recorder,
         markdown,
         show_thinking,
+        show_tools,
         channel,
         model,
         provider_reports_cost,
@@ -2173,6 +2197,7 @@ pub async fn run<P: Provider>(
     let mut app = App::new();
     app.markdown = markdown;
     app.show_thinking = show_thinking;
+    app.show_tools = show_tools;
     app.channel = channel;
     app.model = model;
     if provider_reports_cost {
@@ -2233,7 +2258,7 @@ pub async fn run<P: Provider>(
     {
         app.push_user(seed);
     }
-    // Surface the opt-in inbound poller (Slice 5g-iv) in the activity pane before the
+    // Surface the opt-in inbound poller (Slice 5g-iv) in the timeline before the
     // first frame, so an enabled poller is never silent (a pre-alt-screen stderr line
     // would be swallowed by the alternate screen).
     if let Some(note) = tg_startup_note {
@@ -2333,7 +2358,7 @@ pub async fn run<P: Provider>(
                         ],
                     );
                     app.turn_usage = Usage::default();
-                    // Error already surfaced in the activity pane; flush the log.
+                    // Error already surfaced in the timeline; flush the log.
                     app.log_turn_end(None);
                 }
             }
@@ -2776,7 +2801,7 @@ pub async fn run<P: Provider>(
                             match app.palette_run() {
                                 PaletteRun::Quit => break 'outer,
                                 PaletteRun::Clear => {
-                                    // Reset context: drop the model transcript + the panes.
+                                    // Reset context: drop the model transcript + timeline.
                                     messages.clear();
                                     app.clear_conversation();
                                 }
@@ -2856,7 +2881,7 @@ pub async fn run<P: Provider>(
                                     // Fold the settled prefix into a digest now (below the
                                     // auto threshold), keeping the UI responsive; Ctrl-C/Esc
                                     // cancels (a canceled fold persists nothing). The in-progress
-                                    // notice is an animated spinner line in the **activity** pane
+                                    // notice is an animated line at the bottom of the timeline
                                     // (busy_note + the spinner tick in the helper); the message
                                     // pane is left alone.
                                     app.busy_note = Some("compacting…".to_string());
@@ -2938,7 +2963,6 @@ pub async fn run<P: Provider>(
                     Action::ClearInput => app.clear_input(),
                     Action::ScrollUp(n) => app.scroll(n as i32),
                     Action::ScrollDown(n) => app.scroll(-(n as i32)),
-                    Action::FocusNext => app.focus = app.focus.next(),
                     Action::Edit => app.edit(key),
                     Action::Cancel | Action::None => {}
                 }
@@ -3163,7 +3187,6 @@ pub async fn run_mythos_chat(
                         Action::ClearInput => app.clear_input(),
                         Action::ScrollUp(n) => app.scroll(n as i32),
                         Action::ScrollDown(n) => app.scroll(-(n as i32)),
-                        Action::FocusNext => app.focus = app.focus.next(),
                         Action::Edit => app.edit(key),
                         _ => {}
                     }
@@ -3218,6 +3241,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
     guard: &mut TerminalGuard,
     mut approvals: Option<&mut mpsc::Receiver<ProjectApproval>>,
 ) -> Result<TurnEnd> {
+    app.begin_assistant_turn();
     tokio::pin!(fut);
 
     // Advance the Running spinner on a timer so it animates even when no agent event
@@ -3235,7 +3259,6 @@ async fn wait_for_turn<E: std::fmt::Display>(
                 let end = match res {
                     Ok(o) => TurnEnd::Done(o),
                     Err(e) => {
-                        app.error = Some(e.to_string());
                         app.note(Role::Error, format!("turn failed: {e}"));
                         TurnEnd::Failed
                     }
@@ -3272,7 +3295,6 @@ async fn wait_for_turn<E: std::fmt::Display>(
                             Action::Cancel => return Ok(TurnEnd::Cancelled),
                             Action::ScrollUp(n) => app.scroll(n as i32),
                             Action::ScrollDown(n) => app.scroll(-(n as i32)),
-                            Action::FocusNext => app.focus = app.focus.next(),
                             _ if key.kind == KeyEventKind::Press && key.modifiers.is_empty()
                                 && matches!(key.code, KeyCode::Char('y' | 'n')) =>
                             {
@@ -3334,7 +3356,6 @@ async fn sleep_or_interrupt(
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
                         KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
                         KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
-                        KeyCode::Tab => { app.focus = app.focus.next(); guard.draw(app)?; }
                         _ => {}
                     }
                 }
@@ -3449,7 +3470,6 @@ async fn assess_or_interrupt<P: Provider>(
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
                         KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
                         KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
-                        KeyCode::Tab => { app.focus = app.focus.next(); guard.draw(app)?; }
                         _ => {}
                     }
                 }
@@ -3496,7 +3516,6 @@ async fn compact_or_interrupt<P: Provider>(
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
                         KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
                         KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
-                        KeyCode::Tab => { app.focus = app.focus.next(); guard.draw(app)?; }
                         _ => {}
                     }
                 }
@@ -3508,7 +3527,7 @@ async fn compact_or_interrupt<P: Provider>(
     }
 }
 
-/// Surface a manual-compaction result in the activity pane. Token counts only (no
+/// Surface a manual-compaction result in the timeline. Token counts only (no
 /// target data), so this is shown unredacted like the `[context]` footer.
 fn report_compaction_tui(report: &FoldReport, app: &mut App) {
     if report.folded == 0 {
@@ -3525,8 +3544,8 @@ fn report_compaction_tui(report: &FoldReport, app: &mut App) {
 }
 
 /// Surface a parsed hunt self-assessment (status, progress, banked findings) in the
-/// activity pane. Raw text is stored; `activity_text` redacts it at render time when
-/// the channel is on (so entities in model-reported progress/evidence stay masked).
+/// timeline. Raw text is redacted at render time when the channel is on, so entities
+/// in model-reported progress/evidence stay masked.
 fn report_assessment_tui(assessment: Option<&crate::autonomy::Assessment>, app: &mut App) {
     match assessment {
         None => app.note(Role::Dim, "assessment unparseable — treating as continue"),
@@ -3593,19 +3612,6 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-fn summarize(result: &str) -> String {
-    let trimmed = result.trim();
-    if trimmed.is_empty() {
-        return "(no output)".to_string();
-    }
-    let lines = trimmed.lines().count();
-    if lines <= 1 && trimmed.len() <= 120 {
-        one_line(trimmed, 120)
-    } else {
-        format!("({lines} lines)")
-    }
-}
-
 fn fmt_tokens(n: u64) -> String {
     if n < 1_000 {
         n.to_string()
@@ -3653,6 +3659,16 @@ mod tests {
         fn on_checkpoint(&self, _step: usize) {}
     }
 
+    fn activity_entries(app: &App) -> Vec<(Role, &str)> {
+        app.conversation
+            .iter()
+            .filter_map(|block| match block.kind {
+                ConvKind::Activity(role) => Some((role, block.text.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn settled_resume_opens_idle_but_unanswered_boundary_runs() {
         assert!(!transcript_needs_turn(&[]));
@@ -3679,8 +3695,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_activity_and_context() {
+    fn tool_calls_collapse_between_thinking_and_answer() {
         let mut app = App::new();
+        app.apply(UiEvent::Reasoning("first ".into()));
         app.apply(UiEvent::ToolCall {
             name: "shell".into(),
             args: "ls".into(),
@@ -3690,15 +3707,102 @@ mod tests {
             result: "a\nb".into(),
             ok: true,
         });
+        app.apply(UiEvent::Reasoning("second".into()));
+        app.apply(UiEvent::ToolCall {
+            name: "read_file".into(),
+            args: r#"{"path":"README.md"}"#.into(),
+        });
+        app.apply(UiEvent::ToolResult {
+            name: "read_file".into(),
+            result: "contents".into(),
+            ok: true,
+        });
+        app.apply(UiEvent::Content("done".into()));
         app.apply(UiEvent::Context {
             used: 10,
             threshold: Some(800),
             window: 1000,
         });
-        assert_eq!(app.activity.len(), 2);
-        assert_eq!(app.activity[0].0, Role::ToolCall);
-        assert_eq!(app.activity[1].0, Role::Ok);
+        assert_eq!(app.conversation.len(), 3);
+        assert_eq!(app.conversation[0].kind, ConvKind::Thinking);
+        assert_eq!(app.conversation[0].text, "first second");
+        assert_eq!(app.conversation[1].kind, ConvKind::ToolSummary(2));
+        assert_eq!(app.conversation[2].kind, ConvKind::Answer);
+        assert_eq!(app.conversation[2].text, "done");
         assert_eq!(app.context, Some((10, Some(800), 1000)));
+    }
+
+    #[test]
+    fn twenty_calls_render_as_one_count_and_reset_next_turn() {
+        let mut app = App::new();
+        for n in 0..20 {
+            app.apply(UiEvent::ToolCall {
+                name: format!("tool-{n}"),
+                args: "{}".into(),
+            });
+        }
+        let shown = flatten(&conversation_text(&app));
+        assert!(shown.contains("20 tools called"), "wrong summary: {shown}");
+        assert_eq!(
+            app.conversation
+                .iter()
+                .filter(|block| matches!(block.kind, ConvKind::ToolSummary(_)))
+                .count(),
+            1
+        );
+
+        app.begin_assistant_turn();
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "true".into(),
+        });
+        assert_eq!(
+            app.conversation.last().unwrap().kind,
+            ConvKind::ToolSummary(1)
+        );
+    }
+
+    #[test]
+    fn turn_group_order_is_stable_when_events_arrive_out_of_order() {
+        let mut app = App::new();
+        app.apply(UiEvent::Content("answer".into()));
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "true".into(),
+        });
+        app.apply(UiEvent::Reasoning("reasoning".into()));
+
+        assert_eq!(app.conversation.len(), 3);
+        assert_eq!(app.conversation[0].kind, ConvKind::Thinking);
+        assert_eq!(app.conversation[1].kind, ConvKind::ToolSummary(1));
+        assert_eq!(app.conversation[2].kind, ConvKind::Answer);
+    }
+
+    #[test]
+    fn no_tools_hides_counts_and_failures_but_not_safety_blocks() {
+        let mut app = App::new();
+        app.show_tools = false;
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "false".into(),
+        });
+        app.apply(UiEvent::ToolResult {
+            name: "shell".into(),
+            result: "exit 1".into(),
+            ok: false,
+        });
+        app.apply(UiEvent::Blocked {
+            name: "shell".into(),
+            reason: "approval required".into(),
+        });
+
+        let shown = flatten(&conversation_text(&app));
+        assert!(!shown.contains("tool called"), "tool count shown: {shown}");
+        assert!(!shown.contains("exit 1"), "tool failure shown: {shown}");
+        assert!(
+            shown.contains("approval required"),
+            "safety block hidden: {shown}"
+        );
     }
 
     #[test]
@@ -3706,9 +3810,10 @@ mod tests {
         let mut app = App::new();
         app.note(Role::Prompt, crate::agent::tool_round_budget_line(25));
         app.note(Role::Prompt, crate::agent::tool_round_budget_line(0));
-        assert!(app.activity[0].1.contains("max 25 per run"));
-        assert!(app.activity[0].1.contains("batches count as one"));
-        assert!(app.activity[1].1.contains("unlimited per run"));
+        let entries = activity_entries(&app);
+        assert!(entries[0].1.contains("max 25 per run"));
+        assert!(entries[0].1.contains("batches count as one"));
+        assert!(entries[1].1.contains("unlimited per run"));
     }
 
     #[test]
@@ -3728,9 +3833,9 @@ mod tests {
             error_kind: None,
         });
         assert!(
-            app.activity
+            activity_entries(&app)
                 .iter()
-                .any(|(_, line, _)| line.contains(journal.to_str().unwrap()))
+                .any(|(_, line)| line.contains(journal.to_str().unwrap()))
         );
         app.note_diagnostic_status_value(crate::diagnostics::Status {
             run_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -3738,7 +3843,7 @@ mod tests {
             availability: crate::diagnostics::Availability::Unavailable,
             error_kind: Some("permission_denied"),
         });
-        assert!(app.activity.iter().any(|(role, line, _)| {
+        assert!(activity_entries(&app).iter().any(|(role, line)| {
             *role == Role::Error
                 && line.contains("unavailable")
                 && line.contains("permission_denied")
@@ -3751,20 +3856,53 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_activity_keeps_full_args_no_truncation() {
+    fn tool_summary_never_exposes_names_or_arguments() {
         let mut app = App::new();
         let long_path = "/home/alice/engagements/acme/poc/case-actions/count_items.py";
-        // Pretty-printed, multi-whitespace args: collapse to one line but never cut.
         let args = format!("{{\"path\":   \"{long_path}\",\n  \"mode\": \"w\"}}");
         app.apply(UiEvent::ToolCall {
             name: "write_file".into(),
             args,
         });
-        let body = &app.activity[0].1;
-        assert!(!body.contains('…'), "args were truncated: {body}");
-        assert!(body.contains(long_path), "full path missing: {body}");
-        assert!(!body.contains('\n'), "newlines not collapsed: {body}");
-        assert!(!body.contains("   "), "whitespace not collapsed: {body}");
+        let shown = flatten(&conversation_text(&app));
+        assert!(shown.contains("1 tool called"), "summary missing: {shown}");
+        assert!(!shown.contains("write_file"), "tool name leaked: {shown}");
+        assert!(!shown.contains(long_path), "tool arguments leaked: {shown}");
+    }
+
+    #[test]
+    fn compact_screen_keeps_existing_tool_records_in_transcript_log() {
+        let path =
+            std::env::temp_dir().join(format!("bsk-compact-tool-log-{}.log", uuid::Uuid::new_v4()));
+        let mut app = App::new();
+        app.log =
+            Some(LogSink::open(&path, Arc::new(RedactionChannel::disabled()), "fixture").unwrap());
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: r#"{"command":"printf fixture-detail"}"#.into(),
+        });
+        app.apply(UiEvent::ToolResult {
+            name: "shell".into(),
+            result: "fixture-result".into(),
+            ok: true,
+        });
+        let shown = flatten(&conversation_text(&app));
+        assert!(shown.contains("1 tool called"), "summary missing: {shown}");
+        assert!(
+            !shown.contains("fixture-detail"),
+            "arguments leaked: {shown}"
+        );
+        assert!(!shown.contains("fixture-result"), "result leaked: {shown}");
+
+        drop(app);
+        let logged = std::fs::read_to_string(&path).unwrap();
+        assert!(logged.contains("shell"), "tool record missing: {logged}");
+        assert!(logged.contains("fixture-detail"), "args missing: {logged}");
+        assert!(
+            logged.contains("fixture-result"),
+            "result missing: {logged}"
+        );
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -3820,7 +3958,7 @@ mod tests {
             Action::Edit
         );
         // Idle Ctrl-C is a *request* (guarded by the two-press confirm), not an
-        // immediate quit; Esc on an empty input still quits outright.
+        // immediate quit; Esc never exits an idle session.
         assert_eq!(
             classify(
                 KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -3863,10 +4001,7 @@ mod tests {
             classify(key(KeyCode::PageUp), Mode::Idle, false),
             Action::ScrollUp(10)
         );
-        assert_eq!(
-            classify(key(KeyCode::Tab), Mode::Idle, true),
-            Action::FocusNext
-        );
+        assert_eq!(classify(key(KeyCode::Tab), Mode::Idle, true), Action::None);
         assert_eq!(
             classify(key(KeyCode::Char('x')), Mode::Idle, false),
             Action::Edit
@@ -3935,7 +4070,7 @@ mod tests {
         assert_eq!(app.running_action(esc, after_expiry), Action::None);
         assert_eq!(
             app.running_action(key(KeyCode::Tab), after_expiry),
-            Action::FocusNext
+            Action::None
         );
         assert_eq!(app.running_action(esc, after_expiry), Action::None);
     }
@@ -4125,6 +4260,24 @@ mod tests {
     }
 
     #[test]
+    fn unified_conversation_uses_all_flexible_height() {
+        let [title, conversation, input, footer] = pane_areas(Rect::new(0, 0, 80, 24));
+        assert_eq!(title.height, 1);
+        assert_eq!(conversation.height, 18);
+        assert_eq!(input.height, INPUT_HEIGHT);
+        assert_eq!(footer.height, 1);
+
+        let [_, tall_conversation, _, _] = pane_areas(Rect::new(0, 0, 80, 48));
+        assert_eq!(tall_conversation.height, 42);
+
+        let [_, odd_conversation, _, _] = pane_areas(Rect::new(0, 0, 80, 25));
+        assert_eq!(odd_conversation.height, 19);
+
+        let [_, minimum_conversation, _, _] = pane_areas(Rect::new(0, 0, MIN_WIDTH, MIN_HEIGHT));
+        assert_eq!(minimum_conversation.height, 9);
+    }
+
+    #[test]
     fn answer_markdown_toggle() {
         // With markdown on, `**x**` becomes bold text "x"; off, it stays literal.
         let mut on = App::new();
@@ -4247,7 +4400,7 @@ mod tests {
             "estimate won precedence: {updated}"
         );
         assert!(
-            app.activity.is_empty(),
+            activity_entries(&app).is_empty(),
             "ordinary spend updates must not create warning lines"
         );
 
@@ -4256,8 +4409,9 @@ mod tests {
             spent_usd: 5.0,
             cap_usd: 10.0,
         });
-        assert_eq!(app.activity.len(), 1);
-        assert!(app.activity[0].1.contains("50% of cap"));
+        let entries = activity_entries(&app);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].1.contains("50% of cap"));
     }
 
     #[test]
@@ -4488,9 +4642,9 @@ mod tests {
     }
 
     #[test]
-    fn compacting_notice_shows_in_the_activity_pane() {
-        // A manual `/compact` shows an animated spinner line in the activity pane
-        // (`busy_note`) while the fold runs — not in the message pane.
+    fn compacting_notice_shows_in_the_unified_timeline() {
+        // A manual `/compact` shows an animated transient line at the bottom of the
+        // conversation (`busy_note`) while the fold runs.
         let mut app = App::new();
         app.busy_note = Some("compacting…".to_string());
         let s = frame_string(&app, 80, 24);
@@ -4498,14 +4652,33 @@ mod tests {
     }
 
     #[test]
-    fn activity_and_input_panes_are_bordered() {
-        // The low-copy activity + input panes gained borders (operator request); the
-        // conversation pane stays borderless. A box-drawing char proves a border drew.
+    fn conversation_and_activity_share_one_timeline() {
+        let mut app = App::new();
+        app.push_user("inspect it");
+        app.apply(UiEvent::Reasoning("checking".into()));
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: "true".into(),
+        });
+        app.note(Role::Prompt, "iteration finished");
+        app.apply(UiEvent::Content("done".into()));
+
+        let s = frame_string(&app, 80, 24);
+        assert!(s.contains("checking"), "thinking missing: {s}");
+        assert!(s.contains("1 tool called"), "tool summary missing: {s}");
+        assert!(s.contains("iteration finished"), "activity missing: {s}");
+        assert!(s.contains("done"), "answer missing: {s}");
+    }
+
+    #[test]
+    fn activity_pane_is_gone_and_only_input_is_bordered() {
         let app = App::new();
         let s = frame_string(&app, 80, 24);
+        assert!(s.contains("conversation"), "timeline header missing: {s}");
+        assert!(!s.contains("activity"), "old activity pane remains: {s}");
         assert!(
             s.contains('┌') || s.contains('│'),
-            "no pane border drawn: {s}"
+            "input pane border missing: {s}"
         );
     }
 
@@ -4596,20 +4769,20 @@ mod tests {
     }
 
     #[test]
-    fn activity_redacts_when_on() {
+    fn unified_activity_lines_redact_when_on() {
         let mut app = App::new();
         app.channel = chan(true, &[]);
-        app.apply(UiEvent::ToolCall {
-            name: "shell".into(),
-            args: "curl https://evil.example.net/x".into(),
-        });
-        let s = flatten(&activity_text(&app));
+        app.act(
+            Role::Error,
+            "request to https://evil.example.net/x failed".to_string(),
+        );
+        let s = flatten(&conversation_text(&app));
         assert!(
             !s.contains("example") && !s.contains("evil"),
-            "tool args leaked: {s}"
+            "activity body leaked: {s}"
         );
         // The glyph/role prefix is still present (only the body is redacted).
-        assert!(s.contains(Role::ToolCall.glyph()), "glyph dropped: {s}");
+        assert!(s.contains(Role::Error.glyph()), "glyph dropped: {s}");
     }
 
     #[test]
@@ -4942,10 +5115,9 @@ mod tests {
              \"evidence\":\"/go?u= bounced offsite\"}]}",
         );
         report_assessment_tui(a.as_ref(), &mut app);
-        let joined = app
-            .activity
+        let joined = activity_entries(&app)
             .iter()
-            .map(|(_, t, _)| t.as_str())
+            .map(|(_, text)| *text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("assessment: in progress"), "{joined}");
@@ -4955,9 +5127,9 @@ mod tests {
         let mut app2 = App::new();
         report_assessment_tui(None, &mut app2);
         assert!(
-            app2.activity
+            activity_entries(&app2)
                 .iter()
-                .any(|(_, t, _)| t.contains("unparseable"))
+                .any(|(_, text)| text.contains("unparseable"))
         );
     }
 
@@ -5118,7 +5290,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_conversation_empties_panes_and_context() {
+    fn clear_conversation_empties_timeline_and_context() {
         let mut app = App::new();
         app.apply(UiEvent::ToolCall {
             name: "shell".into(),
@@ -5132,9 +5304,11 @@ mod tests {
         });
         app.paste(&large_paste('c'));
         app.clear_conversation();
-        assert!(app.activity.is_empty());
         assert_eq!(app.context, None);
         // The transcript is reset to just the "cleared" marker.
+        assert_eq!(app.conversation.len(), 1);
+        assert_eq!(app.conversation[0].kind, ConvKind::Note);
+        assert!(app.conversation[0].text.contains("context cleared"));
         assert!(app.input_empty());
         assert!(app.paste_capsules.is_empty());
     }

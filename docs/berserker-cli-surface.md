@@ -60,7 +60,7 @@ Verified offline:
 | `--no-stream` | buffer whole reply instead of streaming tokens |
 | `-q`, `--quiet` | suppress activity log; only final answer |
 | `--no-thinking` | hide `[thinking]` reasoning blocks |
-| `--no-tools` | hide tool call/result activity lines |
+| `--no-tools` | hide tool activity (compact TUI count; plain call/result lines) |
 | `--scope <HOST>` | in-scope host for networked tools (repeatable) |
 | `--bb-handle <HANDLE>` | sent as `X-Bug-Bounty` self-ID header |
 | `--rate <F64>` | `http_fetch` pacing req/s per host (default 6; 0 = unlimited) |
@@ -68,7 +68,7 @@ Verified offline:
 | `--remember` | enable the `remember` tool (persist facts to memory) |
 | `--read-only` | drop write_file/edit_file and `remember` (shell can still redirect) |
 | `--no-tui` | disable full-screen TUI for `run`/`resume` |
-| `--no-markdown` | plain text instead of markdown in the TUI answer pane |
+| `--no-markdown` | plain text instead of markdown in TUI answer blocks |
 | `--redacted` | redact streamed output (URLs/hosts/IPs/emails/tokens/program names); sticky, forces buffering |
 | `--redact-style <STYLE>` | `mask` (default) or `pseudonym` (HOST-1 style labels) |
 | `--redact-words <FILE>` | extra words to redact (`#` comments allowed) |

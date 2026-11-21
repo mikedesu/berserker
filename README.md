@@ -118,6 +118,11 @@ In an interactive TUI session, type `/` for the command palette (`/help`, `/skil
 `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a double
 Ctrl-C or `/quit`. The Mythos TUI exposes the same full command palette and tool
 registry as every other provider, including for a bare `berserker --mythos` launch.
+Conversation, thinking, tool progress, failures, and harness notices share one
+scrollable timeline. Routine calls collapse to one per-turn count such as
+`20 tools called`; successful names, arguments, and result previews stay out of the
+frame. The bounded full exchange remains in model/session history, while `--log`
+retains its existing tool records.
 
 `berserker --mythos` opens an automatically saved full-tool agent session. Find its
 ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.

@@ -71,12 +71,6 @@ use uuid::Uuid;
 use crate::cli::{Cli, Commands, PromptCmd, ScheduleCmd};
 
 fn main() -> Result<()> {
-    // Resolve the local UTC offset while the process is still single-threaded — `time`
-    // refuses `current_local_offset()` once tokio spawns worker threads (soundness),
-    // so capture it here for the TUI activity-pane clock. Falls back to UTC.
-    berserker::tui::set_local_offset(
-        time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
-    );
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -1174,6 +1168,7 @@ async fn run_agent(
                 recorder: turn_recorder,
                 markdown,
                 show_thinking: !display.no_thinking,
+                show_tools: !display.no_tools,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 provider_reports_cost: cfg.profile == Profile::Mythos,
@@ -1878,6 +1873,7 @@ async fn run_loop_with_store(
                 recorder: Some(recorder.clone()),
                 markdown,
                 show_thinking: !display.no_thinking,
+                show_tools: !display.no_tools,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 provider_reports_cost: cfg.profile == Profile::Mythos,
@@ -1915,8 +1911,8 @@ async fn run_loop_with_store(
     // Ctrl-C, until a budget hits.
     let mut tracker = Tracker::new(budget);
     let mut total = Usage::default();
-    // Surface the opt-in inbound poller once up front (the TUI path shows it in the
-    // activity pane instead).
+    // Surface the opt-in inbound poller once up front (the TUI path shows it in its
+    // unified timeline instead).
     if let Some(note) = &tg_startup_note {
         eprintln!("{}", style::line(Role::Prompt, note, stderr_color()));
     }
@@ -2391,6 +2387,7 @@ async fn run_hunt_with_store(
                 recorder: Some(recorder.clone()),
                 markdown,
                 show_thinking: !display.no_thinking,
+                show_tools: !display.no_tools,
                 channel: channel.clone(),
                 model: cfg.model.clone(),
                 provider_reports_cost: cfg.profile == Profile::Mythos,
@@ -2432,8 +2429,8 @@ async fn run_hunt_with_store(
     let mut total = Usage::default();
     let mut next_instruction: Option<String> = None;
     let mut prev_banked: u64 = 0;
-    // Surface the opt-in inbound poller once up front (the TUI path shows it in the
-    // activity pane instead).
+    // Surface the opt-in inbound poller once up front (the TUI path shows it in its
+    // unified timeline instead).
     if let Some(note) = &tg_startup_note {
         eprintln!("{}", style::line(Role::Prompt, note, stderr_color()));
     }
