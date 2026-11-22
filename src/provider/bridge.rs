@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{
-    EventStream, FinishReason, Message, Provider, ProviderError, ProviderHandoff, ResponseUsage,
-    StreamEvent, ToolChoice, ToolSpec, Usage,
+    ContextSplit, EventStream, FinishReason, Message, Provider, ProviderError, ProviderHandoff,
+    ResponseUsage, StreamEvent, ToolChoice, ToolSpec, Usage,
 };
 use crate::session::{ChatCheckpoint, SpendLedger};
 
@@ -668,6 +668,10 @@ enum BridgeEvent {
     Context {
         used: u64,
         window: u64,
+        #[serde(default)]
+        input_tokens: Option<u64>,
+        #[serde(default)]
+        output_tokens: Option<u64>,
     },
     ResponseUsage {
         usage: ResponseUsage,
@@ -721,6 +725,16 @@ enum BridgeEvent {
         #[serde(default)]
         fatal: bool,
     },
+}
+
+fn validated_context_split(
+    used: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+) -> Option<ContextSplit> {
+    input_tokens
+        .zip(output_tokens)
+        .and_then(|(input, output)| ContextSplit::checked(used, input, output))
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1029,19 +1043,27 @@ impl MythosBridge {
                         }
                         yield StreamEvent::Reasoning(text);
                     }
-                    Ok(BridgeEvent::Context { used, window }) => {
+                    Ok(BridgeEvent::Context {
+                        used,
+                        window,
+                        input_tokens,
+                        output_tokens,
+                    }) => {
+                        let split =
+                            validated_context_split(used, input_tokens, output_tokens);
                         crate::diagnostics::emit(
                             crate::diagnostics::EventKind::BridgeEvent,
                             crate::diagnostics::Fields::bridge(
                                 crate::diagnostics::BridgeEventKind::Context,
                             )
-                            .with_context(used, window),
+                            .with_context(used, window)
+                            .with_context_split(split.as_ref()),
                         );
                         // The sidecar already rejects zero/unknown windows and
                         // malformed counters. Keep one defensive check at the
                         // typed boundary so no fabricated percentage escapes.
                         if used > 0 && window > 0 {
-                            yield StreamEvent::Context { used, window };
+                            yield StreamEvent::Context { used, window, split };
                         }
                     }
                     Ok(BridgeEvent::ResponseUsage { usage }) => {
@@ -1592,6 +1614,43 @@ mod tests {
         assert!(!raw.contains("result"));
     }
 
+    #[test]
+    fn context_split_accepts_exact_pairs_and_drops_legacy_or_malformed_pairs() {
+        let decode = |raw: &str| {
+            let BridgeEvent::Context {
+                used,
+                input_tokens,
+                output_tokens,
+                ..
+            } = serde_json::from_str(raw).unwrap()
+            else {
+                panic!("expected context event");
+            };
+            validated_context_split(used, input_tokens, output_tokens)
+        };
+
+        assert_eq!(
+            decode(
+                r#"{"type":"context","used":12,"window":1000,"input_tokens":7,"output_tokens":5}"#
+            ),
+            ContextSplit::checked(12, 7, 5)
+        );
+        assert_eq!(
+            decode(r#"{"type":"context","used":12,"window":1000}"#),
+            None
+        );
+        assert_eq!(
+            decode(r#"{"type":"context","used":12,"window":1000,"input_tokens":7}"#),
+            None
+        );
+        assert_eq!(
+            decode(
+                r#"{"type":"context","used":12,"window":1000,"input_tokens":7,"output_tokens":4}"#
+            ),
+            None
+        );
+    }
+
     async fn collect(provider: &MythosBridge, messages: &[Message]) -> Vec<StreamEvent> {
         collect_with(provider, messages, &[]).await
     }
@@ -1681,7 +1740,11 @@ mod tests {
             e,
             StreamEvent::Context {
                 used: 12,
-                window: 1_000_000
+                window: 1_000_000,
+                split: Some(ContextSplit {
+                    input_tokens: 7,
+                    output_tokens: 5,
+                })
             }
         )));
         assert!(

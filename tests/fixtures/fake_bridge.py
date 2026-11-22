@@ -45,7 +45,13 @@ def turn_done(
 ) -> None:
     response_usage(uncached_input=7, output=5)
     if CONTEXT_WINDOW > 0:
-        emit("context", used=12, window=CONTEXT_WINDOW)
+        emit(
+            "context",
+            used=12,
+            window=CONTEXT_WINDOW,
+            input_tokens=7,
+            output_tokens=5,
+        )
     emit(
         "turn_done",
         usage={

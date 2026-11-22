@@ -216,19 +216,30 @@ impl EventSink for LogSink {
         let reason = self.channel.render(reason);
         self.raw_line(&format!("⚠ {name} blocked  {reason}"));
     }
-    fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+    fn on_context(
+        &mut self,
+        used: u64,
+        threshold: Option<u64>,
+        window: u64,
+        split: Option<crate::provider::ContextSplit>,
+    ) {
         self.flush_pending();
         let fold = threshold
             .map(|t| format!(" · fold ≥ {}", fmt_tokens(t)))
             .unwrap_or_default();
-        let body = if window > 0 {
-            format!(
-                "[context] {} / {}{fold}",
+        let occupancy = match split {
+            Some(split) => format!(
+                "{} ({} in / {} out)",
                 fmt_tokens(used),
-                fmt_tokens(window)
-            )
+                fmt_tokens(split.input_tokens),
+                fmt_tokens(split.output_tokens)
+            ),
+            None => fmt_tokens(used),
+        };
+        let body = if window > 0 {
+            format!("[context] {occupancy} / {}{fold}", fmt_tokens(window))
         } else {
-            format!("[context] {} tok{fold}", fmt_tokens(used))
+            format!("[context] {occupancy} tok{fold}")
         };
         self.raw_line(&body);
     }
@@ -274,9 +285,15 @@ impl EventSink for TeeSink<'_> {
         self.display.on_blocked(name, reason);
         self.log.on_blocked(name, reason);
     }
-    fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
-        self.display.on_context(used, threshold, window);
-        self.log.on_context(used, threshold, window);
+    fn on_context(
+        &mut self,
+        used: u64,
+        threshold: Option<u64>,
+        window: u64,
+        split: Option<crate::provider::ContextSplit>,
+    ) {
+        self.display.on_context(used, threshold, window, split);
+        self.log.on_context(used, threshold, window, split);
     }
     fn on_response_usage(&mut self, usage: &crate::provider::ResponseUsage) {
         // Provisional usage is display state only; the transcript records the

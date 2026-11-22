@@ -104,9 +104,13 @@ and are never forwarded to the model or displayed as conversation content.
 
 `context` is emitted from each top-level `AssistantMessage.usage`. `used` sums
 the current input, cache-read, cache-creation, and output counters for that one
-model response; it deliberately does not use the turn-level result usage, which
-can aggregate repeated tool-continuation requests. The update drives the TUI
-gauge only. Mythos compaction remains owned by the Claude Agent SDK.
+model response; `input_tokens` carries the first three buckets and `output_tokens`
+carries the last, with `input_tokens + output_tokens == used`. Rust treats the
+split as optional for legacy sidecars and discards a partial or non-summing split
+without discarding the valid total. The event deliberately does not use the
+turn-level result usage, which can aggregate repeated tool-continuation requests.
+The update drives the TUI gauge only. Mythos compaction remains owned by the
+Claude Agent SDK.
 
 `response_usage` is emitted beside `context` from the same top-level response. It
 contains numeric-only uncached input, output, cache-read, total cache-creation,

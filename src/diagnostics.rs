@@ -336,6 +336,10 @@ pub struct Fields {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_window: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    context_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     folded_messages: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary_tokens: Option<u64>,
@@ -510,6 +514,14 @@ impl Fields {
     pub fn with_context(mut self, used: u64, window: u64) -> Self {
         self.context_used = Some(used);
         self.context_window = Some(window);
+        self
+    }
+
+    pub fn with_context_split(mut self, split: Option<&crate::provider::ContextSplit>) -> Self {
+        if let Some(split) = split {
+            self.context_input_tokens = Some(split.input_tokens);
+            self.context_output_tokens = Some(split.output_tokens);
+        }
         self
     }
 
@@ -1399,6 +1411,24 @@ mod tests {
         assert_eq!(value["cache_creation_5m_tokens"], 30);
         assert_eq!(value["cache_creation_1h_tokens"], 20);
         let encoded = serde_json::to_string(&fields).unwrap();
+        for forbidden in ["prompt_text", "message", "arguments", "result_text"] {
+            assert!(!encoded.contains(forbidden), "{encoded}");
+        }
+    }
+
+    #[test]
+    fn context_split_journal_fields_are_numeric_and_privacy_safe() {
+        let split = crate::provider::ContextSplit::checked(47_600, 40_000, 7_600);
+        let fields = Fields::bridge(BridgeEventKind::Context)
+            .with_context(47_600, 1_000_000)
+            .with_context_split(split.as_ref());
+        let value = serde_json::to_value(fields).unwrap();
+        assert_eq!(value["bridge_event"], "context");
+        assert_eq!(value["context_used"], 47_600);
+        assert_eq!(value["context_window"], 1_000_000);
+        assert_eq!(value["context_input_tokens"], 40_000);
+        assert_eq!(value["context_output_tokens"], 7_600);
+        let encoded = value.to_string();
         for forbidden in ["prompt_text", "message", "arguments", "result_text"] {
             assert!(!encoded.contains(forbidden), "{encoded}");
         }

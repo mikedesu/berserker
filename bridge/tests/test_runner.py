@@ -562,6 +562,8 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(events[1]["used"], 167)
+        self.assertEqual(events[1]["input_tokens"], 160)
+        self.assertEqual(events[1]["output_tokens"], 7)
         self.assertEqual(events[2]["usage"]["cache_creation_1h_input_tokens"], 20)
 
     async def test_sdk_owned_tool_block_without_handler_completes(self):

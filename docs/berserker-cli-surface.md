@@ -122,15 +122,20 @@ name, outcome/error category, elapsed/timeout milliseconds, and optional numeric
 exit/signal status—never arguments, commands, paths, stdout/stderr, or result text.
 Mythos `response_usage` rows likewise contain numeric token/cache buckets only.
 
-The TUI footer renders active work occupancy as `ctx used/window (percent)` and
-places cost beside it. During an in-flight Mythos query, top-level SDK responses
-advance an approximate list-rate total (`~$…`) across tool pauses; the exact
+The TUI footer renders active work occupancy as
+`ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05`. The split is the latest
+provider response, replaces rather than accumulates across tool pauses, and is
+omitted when unavailable or inconsistent; the total and percentage remain. During
+an in-flight Mythos query, top-level SDK responses separately accumulate an
+approximate two-decimal list-rate total (`~$…`) across tool pauses; the exact
 cumulative SDK result replaces it at settlement. Unknown/managed pricing retains
-the last exact total with `+pending`. The unified timeline's per-exchange metadata
-combines individual tool-call count with cumulative API input/output traffic; cache
-reads and cache creation are included in input, and `--no-tools` leaves token traffic
-visible. Internal assessment/compaction calls remain in accounting and diagnostics
-but do not overwrite the work gauge or visible-turn metadata.
+the last exact total with `+pending`. An active visible turn adds a monotonic
+`Working for …` timer covering streaming, tool execution, and provider
+continuations. The unified timeline's per-exchange metadata combines individual
+tool-call count with cumulative API input/output traffic; cache reads and cache
+creation are included in input, and `--no-tools` leaves token traffic visible.
+Internal assessment/compaction calls remain in accounting and diagnostics but do
+not overwrite the work gauge, timer, or visible-turn metadata.
 
 ## Other runtime behaviors
 

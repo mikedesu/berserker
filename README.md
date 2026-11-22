@@ -128,13 +128,19 @@ token traffic. Successful names, arguments, and result previews stay out of the
 frame. The bounded full exchange remains in model/session history, while `--log`
 retains its existing tool records.
 
-The footer shows the active work context as `ctx used/window (percent)` before
-cost. Internal assessment and compaction requests are still charged and diagnosed,
-but cannot replace that work-context gauge or the visible turn's token line. Mythos
-spend is exact when the SDK settles a result. While a query is in flight, each SDK
-response advances a list-rate estimate such as `~$1.234567`; the exact cumulative
-SDK total replaces it at settlement. If the selected model/rate cannot be priced,
-the footer keeps the last exact total with `+pending`. A completed local fold
+The footer shows the active work context and latest response composition before
+cost, for example `ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05`. Input includes
+uncached input, cache reads, and cache creation; input plus output always equals the
+displayed context total. Providers without an authoritative split keep the total
+and percentage but omit the parenthetical. Internal assessment and compaction
+requests are still charged and diagnosed, but cannot replace that work-context
+gauge or the visible turn's token line. Mythos spend is exact when the SDK settles a
+result. While a query is in flight, each SDK response advances a two-decimal
+list-rate estimate; the exact cumulative SDK total replaces it at settlement. If
+the selected model/rate cannot be priced, the footer keeps the last exact total
+with `+pending`. While an operator-visible turn is active, the same line shows a
+monotonic timer such as `⠋ Working for 10m 11s`; it includes provider streaming,
+tools, and continuations, then resets at the turn boundary. A completed local fold
 immediately updates the gauge and leaves a `compacted …` marker in the timeline.
 
 `berserker --mythos` opens an automatically saved full-tool agent session. Find its

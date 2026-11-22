@@ -38,7 +38,12 @@ class EncodeTests(unittest.TestCase):
         events = [
             protocol.text_delta("x"),
             protocol.thinking_delta("y"),
-            protocol.context(350_000, 1_000_000),
+            protocol.context(
+                350_000,
+                1_000_000,
+                input_tokens=300_000,
+                output_tokens=50_000,
+            ),
             protocol.response_usage_from_sdk(
                 {"input_tokens": 3, "output_tokens": 2}
             ),
@@ -167,8 +172,25 @@ class UsageTests(unittest.TestCase):
             1_000_000,
         )
         self.assertEqual(
-            event, {"type": "context", "used": 345_030, "window": 1_000_000}
+            event,
+            {
+                "type": "context",
+                "used": 345_030,
+                "window": 1_000_000,
+                "input_tokens": 345_010,
+                "output_tokens": 20,
+            },
         )
+
+    def test_context_split_is_all_or_nothing_and_must_sum_to_used(self):
+        legacy = protocol.context(12, 1_000_000)
+        partial = protocol.context(12, 1_000_000, input_tokens=7)
+        mismatched = protocol.context(
+            12, 1_000_000, input_tokens=7, output_tokens=4
+        )
+        for event in (legacy, partial, mismatched):
+            self.assertNotIn("input_tokens", event)
+            self.assertNotIn("output_tokens", event)
 
     def test_context_ignores_unknown_or_malformed_readings(self):
         usage = {"input_tokens": 10}

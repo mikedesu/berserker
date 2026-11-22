@@ -4019,7 +4019,13 @@ impl EventSink for TtySink {
         let body = format!("{name} blocked  {}", self.red(reason));
         eprintln!("{}", style::line(Role::Blocked, &body, self.color));
     }
-    fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+    fn on_context(
+        &mut self,
+        used: u64,
+        threshold: Option<u64>,
+        window: u64,
+        split: Option<berserker::provider::ContextSplit>,
+    ) {
         self.end_reasoning();
         if self.quiet {
             return;
@@ -4029,6 +4035,15 @@ impl EventSink for TtySink {
         let fold = threshold
             .map(|t| format!(" · fold ≥ {}", fmt_tokens(t)))
             .unwrap_or_default();
+        let occupancy = match split {
+            Some(split) => format!(
+                "{} ({} in / {} out)",
+                fmt_tokens(used),
+                fmt_tokens(split.input_tokens),
+                fmt_tokens(split.output_tokens)
+            ),
+            None => fmt_tokens(used),
+        };
         let body = if window > 0 {
             let pct = used
                 .saturating_mul(100)
@@ -4036,12 +4051,11 @@ impl EventSink for TtySink {
                 .unwrap_or(0)
                 .min(100);
             format!(
-                "[context] {} / {} ({pct}%){fold}",
-                fmt_tokens(used),
+                "[context] {occupancy} / {} ({pct}%){fold}",
                 fmt_tokens(window)
             )
         } else {
-            format!("[context] {} tok{fold}", fmt_tokens(used))
+            format!("[context] {occupancy} tok{fold}")
         };
         eprintln!("{}", style::line(Role::Dim, &body, self.color));
     }

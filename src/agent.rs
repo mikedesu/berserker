@@ -23,8 +23,8 @@ use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::context::{self, Budget};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
-    FinishReason, FunctionCall, Message, Provider, ProviderHandoff, ResponseUsage, StreamEvent,
-    ToolCall, ToolChoice, ToolSpec, Usage,
+    ContextSplit, FinishReason, FunctionCall, Message, Provider, ProviderHandoff, ResponseUsage,
+    StreamEvent, ToolCall, ToolChoice, ToolSpec, Usage,
 };
 use crate::session::{NullRecorder, Recorder};
 use crate::tools::output::{OutputLimits, bound_output};
@@ -64,10 +64,17 @@ pub trait EventSink {
     /// but must not let it overwrite a provider-measured reading from the same
     /// visible exchange. The default preserves the pre-D8 sink contract.
     fn on_context_estimate(&mut self, used: u64, ceiling: Option<u64>, window: u64) {
-        self.on_context(used, ceiling, window);
+        self.on_context(used, ceiling, window, None);
     }
     /// Provider-measured context occupancy for the active visible exchange.
-    fn on_context(&mut self, _used: u64, _ceiling: Option<u64>, _window: u64) {}
+    fn on_context(
+        &mut self,
+        _used: u64,
+        _ceiling: Option<u64>,
+        _window: u64,
+        _split: Option<ContextSplit>,
+    ) {
+    }
     /// The turn's **running** token usage after a step reported it (cumulative
     /// within this turn). Emitted per step so a live display (e.g. the TUI footer's
     /// cost estimate) can update mid-turn instead of only when the turn finishes.
@@ -624,9 +631,15 @@ impl<P: Provider> Agent<P> {
                         crate::diagnostics::Fields::new().with_cost(Some(spent_usd), cap_usd),
                     );
                 }
-                Ok(StreamEvent::Context { used, window }) => crate::diagnostics::emit(
+                Ok(StreamEvent::Context {
+                    used,
+                    window,
+                    split,
+                }) => crate::diagnostics::emit(
                     crate::diagnostics::EventKind::Context,
-                    crate::diagnostics::Fields::new().with_context(used, window),
+                    crate::diagnostics::Fields::new()
+                        .with_context(used, window)
+                        .with_context_split(split.as_ref()),
                 ),
                 Ok(StreamEvent::Finish(finish)) => crate::diagnostics::emit(
                     crate::diagnostics::EventKind::Finish,
@@ -1019,15 +1032,21 @@ impl<P: Provider> Agent<P> {
                             sink.on_cost_warning(*spent_usd, cap_usd.unwrap_or(0.0), *percent);
                         }
                     }
-                    StreamEvent::Context { used, window } => {
+                    StreamEvent::Context {
+                        used,
+                        window,
+                        split,
+                    } => {
                         crate::diagnostics::emit(
                             crate::diagnostics::EventKind::Context,
-                            crate::diagnostics::Fields::new().with_context(*used, *window),
+                            crate::diagnostics::Fields::new()
+                                .with_context(*used, *window)
+                                .with_context_split(split.as_ref()),
                         );
                         // Mythos reports the latest individual SDK request.
                         // It supersedes the pre-request estimate for display,
                         // but never drives Rust compaction (the SDK owns that).
-                        sink.on_context(*used, None, *window);
+                        sink.on_context(*used, None, *window, *split);
                     }
                     StreamEvent::ResponseUsage(response_usage) => {
                         crate::diagnostics::emit(
@@ -1441,10 +1460,16 @@ impl<P: Provider> Agent<P> {
                         }
                     }
                 }
-                StreamEvent::Context { used, window } => {
+                StreamEvent::Context {
+                    used,
+                    window,
+                    split,
+                } => {
                     crate::diagnostics::emit(
                         crate::diagnostics::EventKind::Context,
-                        crate::diagnostics::Fields::new().with_context(used, window),
+                        crate::diagnostics::Fields::new()
+                            .with_context(used, window)
+                            .with_context_split(split.as_ref()),
                     );
                 }
                 StreamEvent::ResponseUsage(response_usage) => {
@@ -1824,8 +1849,8 @@ mod tests {
     };
     use crate::authorize::{AllowAll, Approver, Authorizer, Decision, Invocation};
     use crate::provider::{
-        BridgeConfig, EventStream, FinishReason, Message, MythosBridge, Provider, ProviderError,
-        ResponseUsage, StreamEvent, ToolChoice, ToolSpec,
+        BridgeConfig, ContextSplit, EventStream, FinishReason, Message, MythosBridge, Provider,
+        ProviderError, ResponseUsage, StreamEvent, ToolChoice, ToolSpec,
     };
     use crate::session::{Recorder, SqliteRecorder, Store};
     use crate::tools::shell::ShellTool;
@@ -1844,7 +1869,7 @@ mod tests {
     struct CostSink {
         costs: Vec<(f64, Option<f64>)>,
         warnings: Vec<u32>,
-        contexts: Vec<(u64, Option<u64>, u64)>,
+        contexts: Vec<(u64, Option<u64>, u64, Option<ContextSplit>)>,
         usages: Vec<crate::provider::Usage>,
         response_usages: Vec<ResponseUsage>,
     }
@@ -1855,8 +1880,14 @@ mod tests {
         fn on_cost_warning(&mut self, _: f64, _: f64, percent: u32) {
             self.warnings.push(percent);
         }
-        fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
-            self.contexts.push((used, threshold, window));
+        fn on_context(
+            &mut self,
+            used: u64,
+            threshold: Option<u64>,
+            window: u64,
+            split: Option<ContextSplit>,
+        ) {
+            self.contexts.push((used, threshold, window, split));
         }
         fn on_usage(&mut self, usage: &crate::provider::Usage) {
             self.usages.push(*usage);
@@ -2114,6 +2145,7 @@ mod tests {
             StreamEvent::Context {
                 used: 350_000,
                 window: 1_000_000,
+                split: ContextSplit::checked(350_000, 300_000, 50_000),
             },
             StreamEvent::Cost {
                 spent_usd: 0.25,
@@ -2134,7 +2166,15 @@ mod tests {
         assert_eq!(outcome.cost_usd, Some(0.25));
         assert_eq!(sink.costs, [(0.25, Some(10.0))]);
         assert!(sink.warnings.is_empty());
-        assert_eq!(sink.contexts, [(350_000, None, 1_000_000)]);
+        assert_eq!(
+            sink.contexts,
+            [(
+                350_000,
+                None,
+                1_000_000,
+                ContextSplit::checked(350_000, 300_000, 50_000)
+            )]
+        );
     }
 
     #[tokio::test]
@@ -2487,6 +2527,7 @@ mod tests {
             StreamEvent::Context {
                 used: 420_000,
                 window: 1_000_000,
+                split: ContextSplit::checked(420_000, 400_000, 20_000),
             },
             StreamEvent::Cost {
                 spent_usd: 1.25,
@@ -3264,7 +3305,13 @@ mod tests {
             window: u64,
         }
         impl EventSink for CtxSink {
-            fn on_context(&mut self, used: u64, ceiling: Option<u64>, window: u64) {
+            fn on_context(
+                &mut self,
+                used: u64,
+                ceiling: Option<u64>,
+                window: u64,
+                _split: Option<ContextSplit>,
+            ) {
                 self.calls += 1;
                 self.used = used;
                 self.ceiling = ceiling;

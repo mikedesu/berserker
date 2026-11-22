@@ -90,10 +90,33 @@ def thinking_delta(text: str) -> dict[str, Any]:
     return {"type": "thinking_delta", "text": text}
 
 
-def context(used: int, window: int) -> dict[str, Any]:
-    """Latest top-level model context occupancy for display/accounting."""
+def context(
+    used: int,
+    window: int,
+    *,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Latest top-level model context occupancy for display/accounting.
 
-    return {"type": "context", "used": used, "window": window}
+    Older sidecars emitted only ``used`` and ``window``.  The optional split is
+    included only as a complete, internally consistent pair so a newer Rust
+    client can display it without guessing while legacy events remain valid.
+    """
+
+    event: dict[str, Any] = {"type": "context", "used": used, "window": window}
+    if (
+        isinstance(input_tokens, int)
+        and not isinstance(input_tokens, bool)
+        and input_tokens >= 0
+        and isinstance(output_tokens, int)
+        and not isinstance(output_tokens, bool)
+        and output_tokens >= 0
+        and input_tokens + output_tokens == used
+    ):
+        event["input_tokens"] = input_tokens
+        event["output_tokens"] = output_tokens
+    return event
 
 
 def response_usage_from_sdk(raw: Any) -> dict[str, Any] | None:
@@ -273,8 +296,16 @@ def context_from_sdk(raw: Any, window: Any) -> dict[str, Any] | None:
         or window <= 0
     ):
         return None
-    used = usage_from_sdk(raw)["total_tokens"]
-    return context(used, window) if used > 0 else None
+    usage = usage_from_sdk(raw)
+    used = usage["total_tokens"]
+    if used <= 0:
+        return None
+    return context(
+        used,
+        window,
+        input_tokens=usage["prompt_tokens"],
+        output_tokens=usage["completion_tokens"],
+    )
 
 
 def _int(value: Any) -> int:

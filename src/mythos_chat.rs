@@ -203,8 +203,12 @@ impl MythosChat {
                             sink.on_cost_warning(spent_usd, cap, percent);
                         }
                     }
-                    StreamEvent::Context { used, window } => {
-                        sink.on_context(used, None, window);
+                    StreamEvent::Context {
+                        used,
+                        window,
+                        split,
+                    } => {
+                        sink.on_context(used, None, window, split);
                     }
                     StreamEvent::ResponseUsage(response_usage) => {
                         sink.on_response_usage(&response_usage);
@@ -424,7 +428,13 @@ mod tests {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
             self.costs.push((spent_usd, cap_usd));
         }
-        fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+        fn on_context(
+            &mut self,
+            used: u64,
+            threshold: Option<u64>,
+            window: u64,
+            _split: Option<crate::provider::ContextSplit>,
+        ) {
             self.contexts.push((used, threshold, window));
         }
     }

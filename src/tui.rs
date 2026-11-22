@@ -55,7 +55,7 @@ use crate::autonomy::{
 };
 use crate::logging::LogSink;
 use crate::mythos_chat::{MythosChat, ProjectAccess};
-use crate::provider::{Message, Provider, ResponseUsage, Usage};
+use crate::provider::{ContextSplit, Message, Provider, ResponseUsage, Usage};
 use crate::redact::RedactionChannel;
 use crate::schedule::{self, ScheduleArgs};
 use crate::session::{Recorder, Store};
@@ -109,6 +109,7 @@ pub enum UiEvent {
         used: u64,
         threshold: Option<u64>,
         window: u64,
+        split: Option<ContextSplit>,
     },
     /// The current turn's running token usage (for the live footer cost).
     Usage(Usage),
@@ -185,11 +186,18 @@ impl EventSink for TuiSink {
             window,
         });
     }
-    fn on_context(&mut self, used: u64, threshold: Option<u64>, window: u64) {
+    fn on_context(
+        &mut self,
+        used: u64,
+        threshold: Option<u64>,
+        window: u64,
+        split: Option<ContextSplit>,
+    ) {
         self.send(UiEvent::Context {
             used,
             threshold,
             window,
+            split,
         });
     }
     fn on_cost_warning(&mut self, spent_usd: f64, cap_usd: f64, percent: u32) {
@@ -375,6 +383,9 @@ impl Approver for TuiProjectApprover {
 pub struct App {
     conversation: Vec<ConvBlock>,
     context: Option<(u64, Option<u64>, u64)>,
+    /// Authoritative input/output composition of the latest provider context
+    /// reading. Estimates and local folds clear it instead of fabricating a split.
+    context_split: Option<ContextSplit>,
     /// A provider measurement has won context precedence in the current visible
     /// assistant exchange. Reset at a new exchange or a real local fold.
     provider_context_for_turn: bool,
@@ -399,6 +410,9 @@ pub struct App {
     /// Running-spinner frame index, advanced by a timer while a turn is in flight
     /// (see `run_turn`); indexes the active theme's `spinner` frames.
     spinner_frame: usize,
+    /// Monotonic start of the operator-visible turn currently in flight. Internal
+    /// assessment/compaction calls do not touch it.
+    working_since: Option<Instant>,
     /// The redaction chokepoint. When on, every rendered agent-sourced line routes
     /// through it (whole-line, markdown bypassed) and the title gains the badge;
     /// off ⇒ pure pass-through. Shared (`Arc`) so it is the one sink for the TUI.
@@ -493,6 +507,7 @@ impl Default for App {
         App {
             conversation: Vec::new(),
             context: None,
+            context_split: None,
             provider_context_for_turn: false,
             mode: Mode::Running, // the initial task runs first
             conv_scroll: 0,
@@ -504,6 +519,7 @@ impl Default for App {
             show_thinking: true,
             show_tools: true,
             spinner_frame: 0,
+            working_since: None,
             channel: Arc::new(RedactionChannel::disabled()),
             usage: Usage::default(),
             model: String::new(),
@@ -549,6 +565,14 @@ impl App {
     /// Advance the Running spinner one frame (driven by a timer while a turn runs).
     fn tick_spinner(&mut self) {
         self.spinner_frame = self.spinner_frame.wrapping_add(1);
+    }
+
+    fn start_working(&mut self, now: Instant) {
+        self.working_since = Some(now);
+    }
+
+    fn stop_working(&mut self) {
+        self.working_since = None;
     }
 
     /// The current spinner frame glyph, from the active theme.
@@ -609,12 +633,13 @@ impl App {
                     used,
                     threshold,
                     window,
-                }
-                | UiEvent::Context {
+                } => l.on_context(*used, *threshold, *window, None),
+                UiEvent::Context {
                     used,
                     threshold,
                     window,
-                } => l.on_context(*used, *threshold, *window),
+                    split,
+                } => l.on_context(*used, *threshold, *window, *split),
                 UiEvent::Compaction {
                     folded,
                     summary_tokens,
@@ -656,14 +681,19 @@ impl App {
             } => {
                 if !self.provider_context_for_turn {
                     self.context = Some((used, threshold, window));
+                    self.context_split = None;
                 }
             }
             UiEvent::Context {
                 used,
                 threshold,
                 window,
+                split,
             } => {
                 self.context = Some((used, threshold, window));
+                self.context_split = split.and_then(|split| {
+                    ContextSplit::checked(used, split.input_tokens, split.output_tokens)
+                });
                 self.provider_context_for_turn = true;
             }
             UiEvent::Compaction {
@@ -671,6 +701,7 @@ impl App {
                 summary_tokens,
             } => {
                 self.provider_context_for_turn = false;
+                self.context_split = None;
                 self.act(
                     Role::Dim,
                     format!(
@@ -1063,6 +1094,7 @@ impl App {
         self.conversation.clear();
         self.begin_assistant_turn();
         self.context = None;
+        self.context_split = None;
         self.provider_context_for_turn = false;
         self.clear_input();
         self.push_note_conv("— context cleared —");
@@ -1655,11 +1687,15 @@ fn conversation_text(app: &App) -> Text<'static> {
 }
 
 fn footer_line(app: &App) -> Line<'static> {
+    footer_line_at(app, Instant::now())
+}
+
+fn footer_line_at(app: &App, now: Instant) -> Line<'static> {
     // A pending quit confirmation (first idle Ctrl-C) takes over the hint and is
     // highlighted, so the operator sees that one more Ctrl-C exits.
     let quit_armed = !app.auto && app.mode == Mode::Idle && app.quit_armed;
     let cancel_armed = app.mode == Mode::Running
-        && matches!(app.escape_to_cancel, EscapeToCancel::Twice { deadline: Some(until) } if Instant::now() < until);
+        && matches!(app.escape_to_cancel, EscapeToCancel::Twice { deadline: Some(until) } if now < until);
     // The spinner animates in every "running" state (a turn, or an auto loop/hunt iteration).
     let spin = app.spinner();
     let hint: String = if quit_armed {
@@ -1668,7 +1704,13 @@ fn footer_line(app: &App) -> Line<'static> {
         " press Esc again to cancel · Ctrl-C cancels immediately ".to_string()
     } else if app.auto {
         let kind = if app.hunt { "hunt" } else { "auto-loop" };
-        format!(" {spin} {kind} · Ctrl-C stop · PgUp/PgDn scroll ")
+        match app.working_since {
+            Some(started) => format!(
+                " {spin} {kind} · Working for {} · Ctrl-C stop · PgUp/PgDn scroll ",
+                fmt_working_elapsed(now.saturating_duration_since(started))
+            ),
+            None => format!(" {spin} {kind} · Ctrl-C stop · PgUp/PgDn scroll "),
+        }
     } else {
         match app.mode {
             Mode::Idle => " Enter send · Ctrl-C ×2 quit · PgUp/PgDn scroll ".to_string(),
@@ -1677,7 +1719,14 @@ fn footer_line(app: &App) -> Line<'static> {
                     EscapeToCancel::Once => "Ctrl-C cancel",
                     EscapeToCancel::Twice { .. } => "Esc ×2 or Ctrl-C cancel",
                 };
-                format!(" {spin} working · {cancel_keys} · PgUp/PgDn scroll ")
+                let working = match app.working_since {
+                    Some(started) => format!(
+                        "Working for {}",
+                        fmt_working_elapsed(now.saturating_duration_since(started))
+                    ),
+                    None => "Working".to_string(),
+                };
+                format!(" {spin} {working} · {cancel_keys} · PgUp/PgDn scroll ")
             }
         }
     };
@@ -1692,18 +1741,22 @@ fn footer_line(app: &App) -> Line<'static> {
     // right edge, so keyboard hints must yield to context and cost rather than
     // hiding them on an ordinary-width terminal.
     let mut spans = Vec::new();
+    let mut has_metric = false;
     if let Some((used, _, window)) = app.context {
-        let ctx = if window > 0 {
+        let mut ctx = format!(" ctx {}", fmt_context_tokens(used));
+        if let Some(split) = app.context_split {
+            ctx.push_str(&format!(
+                " ({} in / {} out)",
+                fmt_context_tokens(split.input_tokens),
+                fmt_context_tokens(split.output_tokens)
+            ));
+        }
+        if window > 0 {
             let pct = used as f64 * 100.0 / window as f64;
-            format!(
-                " ctx {}/{} ({pct:.1}%) ",
-                fmt_tokens(used),
-                fmt_tokens(window)
-            )
-        } else {
-            format!(" ctx {} tok ", fmt_tokens(used))
-        };
+            ctx.push_str(&format!(" . {pct:.1}%"));
+        }
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
+        has_metric = true;
     }
     // Prefer real cumulative provider spend (Mythos) over a static token-rate
     // estimate. While the next exact SDK result is pending, add the separately
@@ -1730,23 +1783,25 @@ fn footer_line(app: &App) -> Line<'static> {
         // `+pending` is retained only when no honest numeric estimate is available.
         spans.push(Span::styled(
             format!(
-                "· {}${cost:.6}{} ",
+                "{}{}${cost:.2}{}",
+                if has_metric { " . " } else { " " },
                 if estimated { "~" } else { "" },
                 if pending { " +pending" } else { "" }
             ),
             Style::default().fg(Color::Yellow),
         ));
+        has_metric = true;
     }
-    let hint = if spans.is_empty() {
+    let hint = if !has_metric {
         hint
     } else {
-        format!("·{}", hint)
+        format!(" .{}", hint)
     };
     spans.push(Span::styled(hint, hint_style));
     // Optional berserk-flavored status line (off unless `[theme].status_line` is set).
     if let Some(flavor) = &crate::style::active().status_line {
         spans.push(Span::styled(
-            format!("· {flavor} "),
+            format!(". {flavor} "),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -2104,7 +2159,7 @@ pub struct TuiConfig {
     pub show_tools: bool,
     pub channel: Arc<RedactionChannel>,
     pub model: String,
-    /// Seed an authoritative `$0.000000` footer that provider cost events replace.
+    /// Seed an authoritative `$0.00` footer that provider cost events replace.
     /// False keeps the static `~$…` rate-card estimate behavior.
     pub provider_reports_cost: bool,
     pub log: Option<LogSink>,
@@ -3437,6 +3492,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
 ) -> Result<TurnEnd> {
     app.begin_assistant_turn();
     app.begin_provider_cost_pending();
+    app.start_working(Instant::now());
     tokio::pin!(fut);
 
     // Advance the Running spinner on a timer so it animates even when no agent event
@@ -3459,6 +3515,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
                     }
                 };
                 app.end_provider_cost_pending();
+                app.stop_working();
                 guard.draw(app)?;
                 return Ok(end);
             }
@@ -3490,6 +3547,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
                         match app.running_action(key, Instant::now()) {
                             Action::Cancel => {
                                 app.end_provider_cost_pending();
+                                app.stop_working();
                                 return Ok(TurnEnd::Cancelled);
                             }
                             Action::ScrollUp(n) => app.scroll(n as i32),
@@ -3508,6 +3566,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
                     Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
                     Some(Err(_)) | None => {
                         app.end_provider_cost_pending();
+                        app.stop_working();
                         return Ok(TurnEnd::Cancelled);
                     }
                     _ => {}
@@ -3776,6 +3835,7 @@ fn report_compaction_tui(report: &FoldReport, app: &mut App) {
     } else {
         let (_, threshold, window) = app.context.unwrap_or((0, None, 0));
         app.context = Some((report.after, threshold, window));
+        app.context_split = None;
         app.provider_context_for_turn = false;
         app.note(
             Role::Prompt,
@@ -3864,6 +3924,32 @@ fn fmt_tokens(n: u64) -> String {
         format_compact_number(n as f64 / 1_000.0, "k")
     } else {
         format_compact_number(n as f64 / 1_000_000.0, "m")
+    }
+}
+
+/// Footer context counters keep one decimal place so the input/output split is
+/// visually comparable (`40.0k`, not `40k`) and matches the live gauge contract.
+fn fmt_context_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}m", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_working_elapsed(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let hours = total / 3_600;
+    let minutes = (total % 3_600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
     }
 }
 
@@ -3987,6 +4073,7 @@ mod tests {
             used: 10,
             threshold: Some(800),
             window: 1000,
+            split: None,
         });
         assert_eq!(app.conversation.len(), 3);
         assert_eq!(app.conversation[0].kind, ConvKind::Thinking);
@@ -4697,28 +4784,92 @@ mod tests {
             .collect()
     }
 
+    fn footer_str_at(app: &App, now: Instant) -> String {
+        footer_line_at(app, now)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn footer_matches_context_split_cost_and_working_contract() {
+        let now = Instant::now();
+        let mut app = App::new();
+        app.mode = Mode::Running;
+        app.model = "claude-mythos-5-2".to_string();
+        app.provider_cost_usd = Some(1.0);
+        app.begin_provider_cost_pending();
+        app.apply(UiEvent::Context {
+            used: 47_600,
+            threshold: None,
+            window: 1_000_000,
+            split: ContextSplit::checked(47_600, 40_000, 7_600),
+        });
+        // Mythos cache reads are $0.40/M: 125k adds exactly five cents.
+        app.apply(UiEvent::ResponseUsage(ResponseUsage {
+            cache_read_input_tokens: 125_000,
+            ..Default::default()
+        }));
+        app.start_working(now - Duration::from_secs(10 * 60 + 11));
+
+        let footer = footer_str_at(&app, now);
+        assert!(
+            footer.contains(
+                "ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05 . ⠋ Working for 10m 11s"
+            ),
+            "{footer}"
+        );
+    }
+
+    #[test]
+    fn working_timer_formats_advances_and_resets_per_visible_turn() {
+        let now = Instant::now();
+        let mut app = App::new();
+        app.mode = Mode::Running;
+        app.start_working(now);
+        assert!(footer_str_at(&app, now + Duration::from_secs(11)).contains("Working for 11s"));
+        assert!(
+            footer_str_at(&app, now + Duration::from_secs(10 * 60 + 11))
+                .contains("Working for 10m 11s")
+        );
+        assert!(
+            footer_str_at(&app, now + Duration::from_secs(2 * 3_600 + 3 * 60 + 11))
+                .contains("Working for 2h 3m 11s")
+        );
+
+        app.stop_working();
+        assert!(!footer_str_at(&app, now).contains("Working for"));
+        app.start_working(now + Duration::from_secs(20));
+        assert!(footer_str_at(&app, now + Duration::from_secs(23)).contains("Working for 3s"));
+
+        app.auto = true;
+        app.hunt = true;
+        assert!(
+            footer_str_at(&app, now + Duration::from_secs(143))
+                .contains("hunt · Working for 2m 3s")
+        );
+    }
+
     #[test]
     fn footer_shows_running_cost_from_the_start() {
         let mut app = App::new();
         app.model = "deepseek-flash".to_string(); // a priced model
         // A priced model shows the running cost from the first frame (at
-        // ~$0.000000), before any usage — so a long autonomous iteration doesn't
+        // ~$0.00), before any usage — so a long autonomous iteration doesn't
         // look costless while it runs. (Regression: it used to be gated on usage.)
         let f0 = footer_str(&app);
-        assert!(f0.contains("~$0.000000"), "cost absent at zero usage: {f0}");
+        assert!(f0.contains("~$0.00"), "cost absent at zero usage: {f0}");
         // After a turn reports usage, the cumulative ~$ estimate grows.
         app.usage = Usage {
-            prompt_tokens: 1000,
-            completion_tokens: 500,
-            total_tokens: 1500,
+            prompt_tokens: 1_000_000,
+            completion_tokens: 500_000,
+            total_tokens: 1_500_000,
             ..Default::default()
         };
         let f = footer_str(&app);
         assert!(f.contains("~$"), "running cost estimate missing: {f}");
-        assert!(
-            !f.contains("~$0.000000"),
-            "cost did not grow with usage: {f}"
-        );
+        assert!(!f.contains("~$0.00"), "cost did not grow with usage: {f}");
     }
 
     #[test]
@@ -4748,7 +4899,7 @@ mod tests {
         };
         app.provider_cost_usd = Some(0.0);
         let initial = footer_str(&app);
-        assert!(initial.contains("· $0.000000"), "cost missing: {initial}");
+        assert!(initial.contains(" $0.00"), "cost missing: {initial}");
         assert!(
             !initial.contains("~$"),
             "estimate won precedence: {initial}"
@@ -4757,14 +4908,14 @@ mod tests {
         app.begin_provider_cost_pending();
         let pending = footer_str(&app);
         assert!(
-            pending.contains("$0.000000 +pending"),
+            pending.contains("$0.00 +pending"),
             "unresolved SDK increment looks settled: {pending}"
         );
 
         app.apply(UiEvent::ProviderCost { spent_usd: 1.25 });
         app.end_provider_cost_pending();
         let updated = footer_str(&app);
-        assert!(updated.contains("· $1.250000"), "cost stale: {updated}");
+        assert!(updated.contains(" $1.25"), "cost stale: {updated}");
         assert!(
             !updated.contains("~$"),
             "estimate won precedence: {updated}"
@@ -4790,7 +4941,7 @@ mod tests {
         app.model = "claude-mythos-5-2".to_string();
         app.provider_cost_usd = Some(1.0);
         app.begin_provider_cost_pending();
-        assert!(footer_str(&app).contains("$1.000000 +pending"));
+        assert!(footer_str(&app).contains("$1.00 +pending"));
 
         // The same SDK response updates context and provisional pricing. Live
         // usage must not enter the authoritative turn token metadata.
@@ -4798,32 +4949,50 @@ mod tests {
             used: 350_000,
             threshold: None,
             window: 1_000_000,
+            split: ContextSplit::checked(350_000, 300_000, 50_000),
         });
         app.apply(UiEvent::ResponseUsage(ResponseUsage {
             uncached_input_tokens: 1_000_000,
             ..Default::default()
         }));
         let first = footer_str(&app);
-        assert!(first.contains("ctx 350k/1m (35.0%)"), "{first}");
-        assert!(first.contains("~$17.000000"), "{first}");
+        assert!(
+            first.contains("ctx 350.0k (300.0k in / 50.0k out) . 35.0%"),
+            "{first}"
+        );
+        assert!(first.contains("~$17.00"), "{first}");
         assert!(!first.contains("+pending"), "{first}");
         assert_eq!(app.turn_usage.total_tokens, 0);
 
         // A later response after a tool pause accumulates rather than replacing
-        // the first response or touching final token accounting.
+        // the first response's pricing counters or touching final token
+        // accounting. Context composition, however, replaces with the latest
+        // individual response.
+        app.apply(UiEvent::Context {
+            used: 360_000,
+            threshold: None,
+            window: 1_000_000,
+            split: ContextSplit::checked(360_000, 340_000, 20_000),
+        });
         app.apply(UiEvent::ResponseUsage(ResponseUsage {
             output_tokens: 1_000_000,
             ..Default::default()
         }));
         let second = footer_str(&app);
-        assert!(second.contains("~$97.000000"), "{second}");
+        assert!(
+            second.contains("ctx 360.0k (340.0k in / 20.0k out) . 36.0%"),
+            "{second}"
+        );
+        assert!(second.contains("~$97.00"), "{second}");
+        assert_eq!(app.pending_response_usage.uncached_input_tokens, 1_000_000);
+        assert_eq!(app.pending_response_usage.output_tokens, 1_000_000);
         assert_eq!(app.usage.total_tokens, 0);
         assert_eq!(app.turn_usage.total_tokens, 0);
 
         // ResultMessage's SDK total is authoritative and replaces the estimate.
         app.apply(UiEvent::ProviderCost { spent_usd: 94.25 });
         let settled = footer_str(&app);
-        assert!(settled.contains("$94.250000"), "{settled}");
+        assert!(settled.contains("$94.25"), "{settled}");
         assert!(!settled.contains('~'), "{settled}");
         assert!(!settled.contains("+pending"), "{settled}");
         assert!(app.pending_response_usage.is_empty());
@@ -4840,14 +5009,14 @@ mod tests {
             ..Default::default()
         }));
         let pending = footer_str(&app);
-        assert!(pending.contains("$2.000000 +pending"), "{pending}");
+        assert!(pending.contains("$2.00 +pending"), "{pending}");
         assert!(!pending.contains("~$"), "{pending}");
 
         // Failure/cancellation drops the unresolved estimate instead of letting
         // stale counters leak into the next request.
         app.end_provider_cost_pending();
         let failed = footer_str(&app);
-        assert!(failed.contains("$2.000000"), "{failed}");
+        assert!(failed.contains("$2.00"), "{failed}");
         assert!(!failed.contains("+pending"), "{failed}");
         assert!(app.pending_response_usage.is_empty());
     }
@@ -4869,6 +5038,7 @@ mod tests {
             used: 350_000,
             threshold: None,
             window: 1_000_000,
+            split: ContextSplit::checked(350_000, 300_000, 50_000),
         });
         app.apply(UiEvent::ContextEstimate {
             used: 100_000,
@@ -4879,9 +5049,9 @@ mod tests {
 
         let footer = footer_str(&app);
         let context_at = footer
-            .find("ctx 350k/1m (35.0%)")
+            .find("ctx 350.0k (300.0k in / 50.0k out) . 35.0%")
             .expect("context calculation");
-        let cost_at = footer.find("$1.250000").expect("provider cost");
+        let cost_at = footer.find("$1.25").expect("provider cost");
         let hint_at = footer.find("Enter send").expect("keyboard hint");
         assert!(
             context_at < cost_at && cost_at < hint_at,
@@ -4889,13 +5059,12 @@ mod tests {
         );
 
         // Forty columns is the supported minimum. Metrics render first, so the
-        // long control hint may clip but the adjacent percentage + cost survive.
+        // context split remains first and later cost/control text may clip.
         let screen = frame_string(&app, MIN_WIDTH, MIN_HEIGHT);
         assert!(
-            screen.contains("ctx 350k/1m (35.0%)"),
+            screen.contains("ctx 350.0k (300.0k in / 50.0k"),
             "context clipped: {screen}"
         );
-        assert!(screen.contains("$1.250000"), "cost clipped: {screen}");
 
         // A new visible assistant exchange may fall back to its fresh estimate.
         app.begin_assistant_turn();
@@ -4905,6 +5074,7 @@ mod tests {
             window: 1_000_000,
         });
         assert_eq!(app.context, Some((125_000, None, 1_000_000)));
+        assert_eq!(app.context_split, None);
     }
 
     #[test]
@@ -4916,11 +5086,27 @@ mod tests {
             window: 0,
         });
         let footer = footer_str(&app);
-        assert!(
-            footer.contains("ctx 52.6k tok"),
-            "missing fallback: {footer}"
-        );
+        assert!(footer.contains("ctx 52.6k"), "missing fallback: {footer}");
         assert!(!footer.contains('%'), "fabricated percentage: {footer}");
+    }
+
+    #[test]
+    fn malformed_or_missing_context_split_never_reaches_the_footer() {
+        let mut app = App::new();
+        app.apply(UiEvent::Context {
+            used: 12,
+            threshold: None,
+            window: 1_000,
+            split: Some(ContextSplit {
+                input_tokens: 7,
+                output_tokens: 4,
+            }),
+        });
+        assert_eq!(app.context, Some((12, None, 1_000)));
+        assert_eq!(app.context_split, None);
+        let footer = footer_str(&app);
+        assert!(footer.contains("ctx 12 . 1.2%"), "{footer}");
+        assert!(!footer.contains(" in / "), "{footer}");
     }
 
     // -- Slice 4d: whole-TUI redaction + the badge --------------------------
@@ -4974,7 +5160,7 @@ mod tests {
         let s = frame_string(&app, 80, 24);
         assert!(s.contains("Enter send"), "idle footer hint missing: {s}");
         assert!(
-            !s.contains("working"),
+            !s.contains("Working"),
             "a no-seed start must not look like a running turn: {s}"
         );
     }
@@ -5131,6 +5317,7 @@ mod tests {
             used: 800_000,
             threshold: None,
             window: 1_000_000,
+            split: ContextSplit::checked(800_000, 750_000, 50_000),
         });
         report_compaction_tui(
             &FoldReport {
@@ -5148,7 +5335,7 @@ mod tests {
         assert_eq!(app.context, Some((37_000, None, 1_000_000)));
         assert!(!app.provider_context_for_turn);
         assert!(
-            footer_str(&app).contains("ctx 37k/1m (3.7%)"),
+            footer_str(&app).contains("ctx 37.0k . 3.7%"),
             "post-fold gauge was not updated: {}",
             footer_str(&app)
         );
@@ -5545,7 +5732,7 @@ mod tests {
     #[test]
     fn footer_cost_shows_from_zero_usage_when_priceable() {
         // Regression: the running cost must be visible from the first frame (at
-        // ~$0.000000), not gated on a completed turn — otherwise a long hunt
+        // ~$0.00), not gated on a completed turn — otherwise a long hunt
         // iteration (minutes with no reported usage yet) looks like it has no cost.
         let mut app = App::new();
         app.auto = true;
@@ -5555,7 +5742,7 @@ mod tests {
         app.usage = Usage::default(); // zero usage, as during a long first iteration
         let s = frame_string(&app, 100, 24);
         assert!(
-            s.contains("~$0.000000"),
+            s.contains("~$0.00"),
             "priceable cost missing at zero usage: {s}"
         );
 
@@ -5579,13 +5766,13 @@ mod tests {
     #[test]
     fn footer_cost_climbs_with_live_turn_usage_before_turn_end() {
         // The operator's bug: during a long multi-step turn `usage` (completed turns)
-        // is still zero, so the footer cost stayed ~$0.000000 even as ctx% climbed.
+        // is still zero, so the footer cost stayed ~$0.00 even as ctx% climbed.
         // The live `turn_usage` (per-step `on_usage`) must drive the estimate now.
         let mut app = App::new();
         app.model = "deepseek-flash".to_string();
         app.mode = Mode::Running;
         assert_eq!(app.usage.total_tokens, 0);
-        assert!(frame_string(&app, 100, 24).contains("~$0.000000")); // baseline
+        assert!(frame_string(&app, 100, 24).contains("~$0.00")); // baseline
 
         // A step reports usage mid-turn (before the turn ends / RunOutcome arrives).
         app.apply(UiEvent::Usage(Usage {
@@ -5599,7 +5786,7 @@ mod tests {
         let s = frame_string(&app, 100, 24);
         assert!(s.contains("~$"), "cost span missing: {s}");
         assert!(
-            !s.contains("~$0.000000"),
+            !s.contains("~$0.00"),
             "cost did not climb with live turn usage: {s}"
         );
 
@@ -5809,6 +5996,7 @@ mod tests {
             used: 10,
             threshold: Some(800),
             window: 1000,
+            split: None,
         });
         app.paste(&large_paste('c'));
         app.clear_conversation();

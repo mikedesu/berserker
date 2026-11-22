@@ -235,6 +235,30 @@ impl ResponseUsage {
     }
 }
 
+/// Input/output composition of one provider-reported context reading.
+///
+/// This describes the latest individual model response, not cumulative turn
+/// usage. Construction is checked against the accompanying `used` total so a
+/// malformed or half-populated bridge event can never produce a fabricated
+/// footer split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextSplit {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl ContextSplit {
+    pub fn checked(used: u64, input_tokens: u64, output_tokens: u64) -> Option<Self> {
+        input_tokens
+            .checked_add(output_tokens)
+            .filter(|total| *total == used)
+            .map(|_| Self {
+                input_tokens,
+                output_tokens,
+            })
+    }
+}
+
 /// Provider state recovered while forcing a clean boundary after a capped or
 /// cancelled turn.
 ///
@@ -308,7 +332,11 @@ pub enum StreamEvent {
     /// Latest provider-reported context occupancy. SDK-backed providers can
     /// report this for an individual model response; native HTTP providers use
     /// the agent's existing pre-request estimate instead.
-    Context { used: u64, window: u64 },
+    Context {
+        used: u64,
+        window: u64,
+        split: Option<ContextSplit>,
+    },
     /// Usage for one response inside an SDK-owned turn. Unlike [`Self::Usage`],
     /// this may arrive repeatedly around tool pauses and exists only to drive a
     /// live, approximate pending-cost display.

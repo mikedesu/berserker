@@ -2780,6 +2780,37 @@ first; only the calls used in `repl.py` are verified.
   and atomically returns to the SDK's exact cumulative total. 538 library + 35 binary + 41 Python
   bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks are clean.
 
+  **7e-vi-d9e - authoritative context split and visible-work timer - ✅ DONE
+  (2026-11-22).** Live acceptance established that the moving context total and cost estimate are
+  useful, but the footer still hid how much of the latest context was input versus generated output,
+  and the spinner gave no sense of elapsed turn time.
+  - [x] Extend each top-level sidecar `context` event with numeric-only `input_tokens` and
+        `output_tokens` from the same `AssistantMessage.usage`. Input includes uncached input, cache
+        reads, and cache creation; output is generated output; require their checked sum to equal
+        `used`. Keep the split optional for legacy/provider estimates and discard malformed splits
+        without discarding an otherwise valid total.
+  - [x] Carry the optional split through the typed bridge, provider stream, event sink, diagnostics,
+        saved Mythos chat, and TUI reducer. Replace it on every authoritative provider response while
+        D9d's provisional pricing counters continue to accumulate independently across tool pauses.
+        A fresh estimate or completed local fold clears stale split data. Internal assessment and
+        compaction requests cannot overwrite the visible work reading.
+  - [x] Render the operator-specified footer contract exactly as
+        `ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05`, using one decimal for compact context
+        counters and two decimals for dollars/cents. Missing split data omits only the parenthetical;
+        exact SDK settlement remains authoritative and unprefixed.
+  - [x] Track the active operator-visible turn with a monotonic clock and reuse the spinner redraw
+        tick for `Working for 10m 11s` updates. The timer spans provider streaming, Rust tool
+        execution, and tool continuations; stops on success, refusal, cancellation, or failure;
+        resets for the next turn; and does not attach to hidden assessment/compaction calls. Hunt and
+        loop labels remain visible.
+  - [x] Add Python usage/cache arithmetic and event-shape coverage, defensive Rust bridge and
+        journal validation, latest-split-versus-cumulative-cost reducer coverage, exact footer and
+        missing-split fallbacks, and deterministic seconds/minutes/hours timer tests. Run every
+        offline quality gate and no paid live model call; the operator's next hunt is acceptance.
+  The split and provisional pricing paths remain independently typed: the former replaces per
+  response, the latter accumulates until exact settlement. 543 library + 35 binary + 42 Python
+  bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks are clean.
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned
