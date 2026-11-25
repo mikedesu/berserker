@@ -251,6 +251,13 @@ design** — ordinary local tool use runs without nagging. The load-bearing rule
   **Landlock** where available. `--slayer` drops confinement (write anywhere, no prompt).
 - **Catastrophic-write floor** — always on, both modes: refuses writes to `/etc /boot
   /bin /sbin /lib* /usr/{bin,sbin,lib*} /proc /sys` and real device nodes.
+  The shell fast-path lexes quotes, escapes, separators, redirects, active command/process
+  substitutions, and heredocs: redirect-looking source text and data heredocs stay inert,
+  while a heredoc executed by `sh`/`bash`/`zsh` (and equivalents) is checked recursively.
+  This is intentionally not a complete shell evaluator—dynamically generated paths and
+  unmodelled writer commands remain best-effort. Landlock supplies the definitive
+  default-mode write boundary when the running Linux kernel supports it; `sandbox` reports
+  whether that enforcement is active.
 - **Web is not scope-gated** — `http_fetch` reaches any URL (recon/OSINT + target testing
   alike), with per-host pacing (default 6 req/s) and a self-ID header when a handle is set.
   Directing *active exploit traffic* at authorized targets only is agent doctrine.

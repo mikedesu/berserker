@@ -476,81 +476,693 @@ pub fn outward_action(command: &str) -> Option<String> {
 
 /// Best-effort extraction of the filesystem paths a `shell` command would **write**
 /// — the destinations of `cp`/`mv`/`install`, every `tee` file arg, a `dd of=`
-/// target, and `>`/`>>` redirects (spaced or attached, incl. `2>`/`&>`). Coarse by
-/// design (whitespace tokenization, like [`catastrophic`]): it catches how an agent
-/// normally writes, not every phrasing — a deliberately obfuscated write (`sh -c`,
-/// `eval`, base64) can slip, and tools we don't model (`git`, `curl -o`, `sed -i`)
-/// aren't covered. A true jail needs OS sandboxing. The caller resolves + normalizes.
+/// target, and output redirects. The lexer understands shell quoting, separators,
+/// command/process substitutions, and heredocs. Redirect-looking bytes inside a
+/// quoted argument or a data heredoc are inert; heredocs used as a shell
+/// interpreter's program are scanned recursively. It is still not a full shell
+/// parser: dynamically constructed targets and unmodelled tools remain the kernel
+/// sandbox's job. The caller resolves and normalizes each returned path.
 pub fn shell_write_targets(command: &str) -> Vec<String> {
-    // Split into statements on shell separators so each command's verb is seen — a
-    // chained `… && cp x /out` would otherwise hide the `cp` behind the first verb.
-    // Coarse: over-splitting (e.g. `&&`/`||` into empty pieces) is harmless here.
     let mut targets: Vec<String> = Vec::new();
-    for segment in command.split([';', '\n', '&', '|']) {
-        collect_segment_write_targets(segment, &mut targets);
-    }
+    scan_shell_write_targets(command, 0, &mut targets);
     targets
 }
 
-/// Extract the write targets of one shell statement (no separators): `>`/`>>`
-/// redirects (spaced or attached) and the destinations of `cp`/`mv`/`install`,
-/// `tee`, and `dd of=`.
-fn collect_segment_write_targets(segment: &str, targets: &mut Vec<String>) {
-    let raw: Vec<&str> = segment.split_whitespace().collect();
-    let mut cleaned: Vec<&str> = Vec::new();
+/// Recursion and body-size limits keep adversarial nesting from turning the policy
+/// pass into unbounded work. Normal tool calls are far below these ceilings.
+const MAX_SHELL_LEX_DEPTH: usize = 16;
+const MAX_NESTED_SHELL_BYTES: usize = 4 * 1024 * 1024;
 
-    let mut i = 0;
-    while i < raw.len() {
-        let tok = raw[i];
-        if is_redirect_op(tok) {
-            // Spaced redirect: the next token is the file (unless it is an fd dup).
-            if let Some(next) = raw.get(i + 1) {
-                if !next.starts_with('&') {
-                    let target = strip_unescaped_command_closers(next);
-                    if !target.is_empty() {
-                        targets.push(target.to_string());
-                    }
-                }
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(path) = attached_redirect_target(tok) {
-            targets.push(path);
-            i += 1;
-            continue;
-        }
-        cleaned.push(tok);
-        i += 1;
+#[derive(Debug, Default)]
+struct LexicalCommand {
+    words: Vec<String>,
+    heredocs: Vec<HeredocSpec>,
+}
+
+#[derive(Debug)]
+struct HeredocSpec {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+    stdin: bool,
+}
+
+#[derive(Debug)]
+struct QueuedHeredoc {
+    spec: HeredocSpec,
+    shell_program: bool,
+}
+
+#[derive(Debug)]
+struct ParsedShellWord {
+    text: String,
+    /// Quotes and backslashes quote a heredoc delimiter and prevent body expansion.
+    quoted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectKind {
+    Output,
+    OutputOrDup,
+    Input,
+    ReadWrite,
+    Heredoc { strip_tabs: bool },
+}
+
+fn scan_shell_write_targets(script: &str, depth: usize, targets: &mut Vec<String>) {
+    if depth > MAX_SHELL_LEX_DEPTH || (depth > 0 && script.len() > MAX_NESTED_SHELL_BYTES) {
+        return;
     }
 
-    if let Some(first) = cleaned.first() {
-        let bin = first.rsplit('/').next().unwrap_or(first);
+    let mut index = 0;
+    let mut command = LexicalCommand::default();
+    let mut line_heredocs: Vec<QueuedHeredoc> = Vec::new();
+
+    while index < script.len() {
+        match script.as_bytes()[index] {
+            b' ' | b'\t' | b'\r' => index += 1,
+            b'\n' => {
+                finish_lexical_command(&mut command, &mut line_heredocs, targets);
+                index += 1;
+                consume_heredocs(script, &mut index, &mut line_heredocs, depth, targets);
+            }
+            // At a word boundary `#` starts a shell comment. A `#` inside a word is
+            // consumed by `parse_shell_word` and remains ordinary data.
+            b'#' => {
+                index = script[index..]
+                    .find('\n')
+                    .map_or(script.len(), |offset| index + offset);
+            }
+            // Process substitutions are words, not redirects, and their bodies are
+            // active shell programs.
+            b'<' | b'>' if script[index + 1..].starts_with('(') => {
+                let word = parse_shell_word(script, &mut index, depth, targets);
+                if !word.text.is_empty() {
+                    command.words.push(word.text);
+                }
+            }
+            b'<' | b'>' | b'&' if redirect_operator(script, index).is_some() => {
+                parse_redirection(script, &mut index, depth, &mut command, targets, None);
+            }
+            b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' => {
+                finish_lexical_command(&mut command, &mut line_heredocs, targets);
+                index += separator_len(script, index);
+            }
+            _ => {
+                let word = parse_shell_word(script, &mut index, depth, targets);
+                if word.text.is_empty() && !word.quoted {
+                    // Defensive progress for malformed input.
+                    index += char_len_at(script, index);
+                    continue;
+                }
+
+                // An unquoted IO number immediately followed by a redirect is shell
+                // syntax (`2>err`), not an argument to cp/mv/install.
+                if word.text.bytes().all(|byte| byte.is_ascii_digit())
+                    && !word.quoted
+                    && redirect_operator(script, index).is_some()
+                {
+                    parse_redirection(
+                        script,
+                        &mut index,
+                        depth,
+                        &mut command,
+                        targets,
+                        Some(&word.text),
+                    );
+                } else {
+                    command.words.push(word.text);
+                }
+            }
+        }
+    }
+
+    finish_lexical_command(&mut command, &mut line_heredocs, targets);
+}
+
+fn finish_lexical_command(
+    command: &mut LexicalCommand,
+    line_heredocs: &mut Vec<QueuedHeredoc>,
+    targets: &mut Vec<String>,
+) {
+    collect_command_write_targets(&command.words, targets);
+    let shell_program = shell_interpreter_reads_stdin(&command.words);
+    // Shells execute only the final heredoc redirected to stdin as their program.
+    // Earlier stdin heredocs and heredocs for other fds are still read/expanded by
+    // the outer shell, but their bare contents are data.
+    let program_heredoc = shell_program
+        .then(|| command.heredocs.iter().rposition(|spec| spec.stdin))
+        .flatten();
+    line_heredocs.extend(command.heredocs.drain(..).enumerate().map(|(index, spec)| {
+        QueuedHeredoc {
+            spec,
+            shell_program: program_heredoc == Some(index),
+        }
+    }));
+    command.words.clear();
+}
+
+fn collect_command_write_targets(words: &[String], targets: &mut Vec<String>) {
+    let Some(command_index) = executable_word_index(words) else {
+        return;
+    };
+    let bin = words[command_index]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&words[command_index]);
+    let args = &words[command_index + 1..];
+
+    match bin {
+        // Destination is the last non-flag argument, matching the original
+        // high-precision model (rather than pretending to implement every option).
+        "cp" | "mv" | "install" => {
+            if let Some(dest) = args.iter().rev().find(|word| !word.starts_with('-')) {
+                targets.push((*dest).clone());
+            }
+        }
+        "tee" => {
+            targets.extend(args.iter().filter(|word| !word.starts_with('-')).cloned());
+        }
+        "dd" => {
+            targets.extend(
+                args.iter()
+                    .filter_map(|word| word.strip_prefix("of="))
+                    .map(str::to_owned),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn executable_word_index(words: &[String]) -> Option<usize> {
+    words
+        .iter()
+        .position(|word| !is_assignment_word(word.as_str()))
+}
+
+fn is_assignment_word(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_'
+                || if index == 0 {
+                    byte.is_ascii_alphabetic()
+                } else {
+                    byte.is_ascii_alphanumeric()
+                }
+        })
+}
+
+fn parse_redirection(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    command: &mut LexicalCommand,
+    targets: &mut Vec<String>,
+    explicit_fd: Option<&str>,
+) {
+    let Some((kind, length)) = redirect_operator(script, *index) else {
+        return;
+    };
+    *index += length;
+    skip_horizontal_space(script, index);
+
+    if *index >= script.len() || script.as_bytes()[*index] == b'\n' {
+        return;
+    }
+    let word = parse_shell_word(script, index, depth, targets);
+    if word.text.is_empty() {
+        return;
+    }
+
+    match kind {
+        RedirectKind::Output | RedirectKind::ReadWrite => targets.push(word.text),
+        RedirectKind::OutputOrDup => {
+            if word.text != "-" && !word.text.bytes().all(|byte| byte.is_ascii_digit()) {
+                targets.push(word.text);
+            }
+        }
+        RedirectKind::Input => {}
+        RedirectKind::Heredoc { strip_tabs } => command.heredocs.push(HeredocSpec {
+            delimiter: word.text,
+            strip_tabs,
+            quoted: word.quoted,
+            stdin: explicit_fd.is_none_or(|fd| fd == "0"),
+        }),
+    }
+}
+
+fn redirect_operator(script: &str, index: usize) -> Option<(RedirectKind, usize)> {
+    let rest = script.get(index..)?;
+    if rest.starts_with("&>>") {
+        Some((RedirectKind::Output, 3))
+    } else if rest.starts_with("&>") {
+        Some((RedirectKind::Output, 2))
+    } else if rest.starts_with("<<<") {
+        Some((RedirectKind::Input, 3))
+    } else if rest.starts_with("<<-") {
+        Some((RedirectKind::Heredoc { strip_tabs: true }, 3))
+    } else if rest.starts_with("<<") {
+        Some((RedirectKind::Heredoc { strip_tabs: false }, 2))
+    } else if rest.starts_with("<>") {
+        Some((RedirectKind::ReadWrite, 2))
+    } else if rest.starts_with("<&") {
+        Some((RedirectKind::Input, 2))
+    } else if rest.starts_with('<') {
+        Some((RedirectKind::Input, 1))
+    } else if rest.starts_with(">>") || rest.starts_with(">|") {
+        Some((RedirectKind::Output, 2))
+    } else if rest.starts_with(">&") {
+        Some((RedirectKind::OutputOrDup, 2))
+    } else if rest.starts_with('>') {
+        Some((RedirectKind::Output, 1))
+    } else {
+        None
+    }
+}
+
+fn separator_len(script: &str, index: usize) -> usize {
+    let rest = &script[index..];
+    if rest.starts_with("&&")
+        || rest.starts_with("||")
+        || rest.starts_with(";;")
+        || rest.starts_with(";&")
+        || rest.starts_with("|&")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn parse_shell_word(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    targets: &mut Vec<String>,
+) -> ParsedShellWord {
+    let mut text = String::new();
+    let mut quoted = false;
+
+    while *index < script.len() {
+        let byte = script.as_bytes()[*index];
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|') {
+            break;
+        }
+        if matches!(byte, b'<' | b'>') && !script[*index + 1..].starts_with('(') {
+            break;
+        }
+        if matches!(byte, b'(' | b')' | b'{' | b'}') {
+            break;
+        }
+
+        match byte {
+            b'\\' => {
+                quoted = true;
+                *index += 1;
+                if *index >= script.len() {
+                    text.push('\\');
+                } else if script.as_bytes()[*index] == b'\n' {
+                    *index += 1;
+                } else {
+                    push_char_at(script, index, &mut text);
+                }
+            }
+            b'\'' => {
+                quoted = true;
+                *index += 1;
+                while *index < script.len() && script.as_bytes()[*index] != b'\'' {
+                    push_char_at(script, index, &mut text);
+                }
+                if *index < script.len() {
+                    *index += 1;
+                }
+            }
+            b'"' => {
+                quoted = true;
+                *index += 1;
+                parse_double_quoted(script, index, depth, targets, &mut text);
+            }
+            b'`' => parse_backtick_substitution(script, index, depth, targets, &mut text),
+            b'$' if script[*index..].starts_with("$((") => {
+                parse_arithmetic_expansion(script, index, depth, targets, &mut text);
+            }
+            b'$' if script[*index..].starts_with("$(") => {
+                parse_command_substitution(script, index, depth, targets, &mut text);
+            }
+            b'<' | b'>' if script[*index + 1..].starts_with('(') => {
+                parse_process_substitution(script, index, depth, targets, &mut text);
+            }
+            _ => push_char_at(script, index, &mut text),
+        }
+    }
+
+    ParsedShellWord { text, quoted }
+}
+
+fn parse_double_quoted(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    targets: &mut Vec<String>,
+    text: &mut String,
+) {
+    while *index < script.len() {
+        match script.as_bytes()[*index] {
+            b'"' => {
+                *index += 1;
+                return;
+            }
+            b'\\' => {
+                *index += 1;
+                if *index >= script.len() {
+                    text.push('\\');
+                } else if script.as_bytes()[*index] == b'\n' {
+                    *index += 1;
+                } else {
+                    push_char_at(script, index, text);
+                }
+            }
+            b'`' => parse_backtick_substitution(script, index, depth, targets, text),
+            b'$' if script[*index..].starts_with("$((") => {
+                parse_arithmetic_expansion(script, index, depth, targets, text);
+            }
+            b'$' if script[*index..].starts_with("$(") => {
+                parse_command_substitution(script, index, depth, targets, text);
+            }
+            _ => push_char_at(script, index, text),
+        }
+    }
+}
+
+fn parse_command_substitution(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    targets: &mut Vec<String>,
+    text: &mut String,
+) {
+    let open = *index + 1;
+    if let Some(close) = matching_paren(script, open) {
+        scan_shell_write_targets(&script[open + 1..close], depth + 1, targets);
+        text.push_str("$()");
+        *index = close + 1;
+    } else {
+        text.push('$');
+        *index += 1;
+    }
+}
+
+fn parse_arithmetic_expansion(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    targets: &mut Vec<String>,
+    text: &mut String,
+) {
+    let open = *index + 1;
+    if let Some(close) = matching_paren(script, open) {
+        scan_active_expansions(&script[open + 1..close], depth + 1, targets);
+        text.push_str("$(())");
+        *index = close + 1;
+    } else {
+        text.push('$');
+        *index += 1;
+    }
+}
+
+fn parse_process_substitution(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    targets: &mut Vec<String>,
+    text: &mut String,
+) {
+    let prefix = script.as_bytes()[*index] as char;
+    let open = *index + 1;
+    if let Some(close) = matching_paren(script, open) {
+        scan_shell_write_targets(&script[open + 1..close], depth + 1, targets);
+        text.push(prefix);
+        text.push_str("()");
+        *index = close + 1;
+    } else {
+        text.push(prefix);
+        *index += 1;
+    }
+}
+
+fn parse_backtick_substitution(
+    script: &str,
+    index: &mut usize,
+    depth: usize,
+    targets: &mut Vec<String>,
+    text: &mut String,
+) {
+    let start = *index + 1;
+    if let Some(close) = matching_backtick(script, start) {
+        scan_shell_write_targets(&script[start..close], depth + 1, targets);
+        text.push_str("``");
+        *index = close + 1;
+    } else {
+        text.push('`');
+        *index += 1;
+    }
+}
+
+fn matching_paren(script: &str, open: usize) -> Option<usize> {
+    debug_assert_eq!(script.as_bytes().get(open), Some(&b'('));
+    let mut index = open + 1;
+    let mut nesting = 1usize;
+    let mut quote = None;
+
+    while index < script.len() {
+        let byte = script.as_bytes()[index];
+        match quote {
+            Some(b'\'') => {
+                if byte == b'\'' {
+                    quote = None;
+                }
+                index += char_len_at(script, index);
+            }
+            Some(b'"') => match byte {
+                b'\\' => index = skip_escaped_char(script, index),
+                b'"' => {
+                    quote = None;
+                    index += 1;
+                }
+                b'`' => {
+                    index = matching_backtick(script, index + 1)
+                        .map_or(script.len(), |close| close + 1);
+                }
+                b'$' if script[index..].starts_with("$(") => {
+                    index =
+                        matching_paren(script, index + 1).map_or(script.len(), |close| close + 1);
+                }
+                _ => index += char_len_at(script, index),
+            },
+            None => match byte {
+                b'\\' => index = skip_escaped_char(script, index),
+                b'\'' | b'"' => {
+                    quote = Some(byte);
+                    index += 1;
+                }
+                b'`' => {
+                    index = matching_backtick(script, index + 1)
+                        .map_or(script.len(), |close| close + 1);
+                }
+                b'(' => {
+                    nesting += 1;
+                    index += 1;
+                }
+                b')' => {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        return Some(index);
+                    }
+                    index += 1;
+                }
+                _ => index += char_len_at(script, index),
+            },
+            _ => unreachable!(),
+        }
+    }
+    None
+}
+
+fn matching_backtick(script: &str, mut index: usize) -> Option<usize> {
+    while index < script.len() {
+        match script.as_bytes()[index] {
+            b'\\' => index = skip_escaped_char(script, index),
+            b'`' => return Some(index),
+            _ => index += char_len_at(script, index),
+        }
+    }
+    None
+}
+
+fn scan_active_expansions(body: &str, depth: usize, targets: &mut Vec<String>) {
+    if depth > MAX_SHELL_LEX_DEPTH || body.len() > MAX_NESTED_SHELL_BYTES {
+        return;
+    }
+    let mut index = 0;
+    while index < body.len() {
+        match body.as_bytes()[index] {
+            b'\\' => index = skip_escaped_char(body, index),
+            b'`' => {
+                let mut ignored = String::new();
+                parse_backtick_substitution(body, &mut index, depth, targets, &mut ignored);
+            }
+            b'$' if body[index..].starts_with("$((") => {
+                let mut ignored = String::new();
+                parse_arithmetic_expansion(body, &mut index, depth, targets, &mut ignored);
+            }
+            b'$' if body[index..].starts_with("$(") => {
+                let mut ignored = String::new();
+                parse_command_substitution(body, &mut index, depth, targets, &mut ignored);
+            }
+            _ => index += char_len_at(body, index),
+        }
+    }
+}
+
+fn consume_heredocs(
+    script: &str,
+    index: &mut usize,
+    line_heredocs: &mut Vec<QueuedHeredoc>,
+    depth: usize,
+    targets: &mut Vec<String>,
+) {
+    for heredoc in line_heredocs.drain(..) {
+        let (body, after) = heredoc_body(script, *index, &heredoc.spec);
+        if heredoc.shell_program {
+            scan_shell_write_targets(body, depth + 1, targets);
+        } else if !heredoc.spec.quoted {
+            // Unquoted data heredocs still perform command substitution in the
+            // outer shell. Bare `>` bytes remain data, but `$(cmd > target)` runs.
+            scan_active_expansions(body, depth + 1, targets);
+        }
+        *index = after;
+    }
+}
+
+fn heredoc_body<'a>(script: &'a str, start: usize, spec: &HeredocSpec) -> (&'a str, usize) {
+    let mut line_start = start;
+    while line_start < script.len() {
+        let line_end = script[line_start..]
+            .find('\n')
+            .map_or(script.len(), |offset| line_start + offset);
+        let mut candidate = script[line_start..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&script[line_start..line_end]);
+        if spec.strip_tabs {
+            candidate = candidate.trim_start_matches('\t');
+        }
+        if candidate == spec.delimiter {
+            let after = if line_end < script.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+            return (&script[start..line_start], after);
+        }
+        line_start = if line_end < script.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+    }
+    (&script[start..], script.len())
+}
+
+fn shell_interpreter_reads_stdin(words: &[String]) -> bool {
+    let Some(mut index) = executable_word_index(words) else {
+        return false;
+    };
+
+    // Common transparent wrappers. This remains intentionally bounded and
+    // high-precision; dynamic `eval`/`sh -c "$x"` belongs to Landlock.
+    loop {
+        let bin = words[index].rsplit('/').next().unwrap_or(&words[index]);
         match bin {
-            // Destination is the last non-flag argument.
-            "cp" | "mv" | "install" => {
-                if let Some(dest) = cleaned.iter().skip(1).rev().find(|t| !t.starts_with('-')) {
-                    targets.push((*dest).to_string());
+            "command" | "exec" | "nohup" => {
+                index += 1;
+                while words.get(index).is_some_and(|word| word.starts_with('-')) {
+                    index += 1;
                 }
             }
-            // tee writes every non-flag file argument.
-            "tee" => {
-                for t in cleaned.iter().skip(1).filter(|t| !t.starts_with('-')) {
-                    targets.push((*t).to_string());
-                }
-            }
-            // dd writes its `of=` target.
-            "dd" => {
-                for t in &cleaned {
-                    if let Some(p) = t.strip_prefix("of=") {
-                        targets.push(p.to_string());
+            "env" => {
+                index += 1;
+                while let Some(word) = words.get(index) {
+                    if word.starts_with('-') || is_assignment_word(word) {
+                        index += 1;
+                    } else {
+                        break;
                     }
                 }
             }
-            _ => {}
+            "busybox" if words.get(index + 1).is_some_and(|word| word == "sh") => {
+                index += 1;
+                break;
+            }
+            _ => break,
         }
+        if index >= words.len() {
+            return false;
+        }
+    }
+
+    let bin = words[index].rsplit('/').next().unwrap_or(&words[index]);
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "yash", "posh",
+    ];
+    if !SHELLS.contains(&bin) {
+        return false;
+    }
+
+    let args = &words[index + 1..];
+    let has_command_string = args.iter().any(|arg| {
+        arg == "--command"
+            || arg
+                .strip_prefix('-')
+                .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
+    });
+    if has_command_string {
+        return false;
+    }
+    let reads_stdin_explicitly = args.iter().any(|arg| {
+        arg == "--stdin"
+            || arg
+                .strip_prefix('-')
+                .is_some_and(|flags| !flags.starts_with('-') && flags.contains('s'))
+    });
+    reads_stdin_explicitly || args.iter().all(|arg| arg.starts_with('-'))
+}
+
+fn skip_horizontal_space(script: &str, index: &mut usize) {
+    while *index < script.len() && matches!(script.as_bytes()[*index], b' ' | b'\t' | b'\r') {
+        *index += 1;
+    }
+}
+
+fn char_len_at(text: &str, index: usize) -> usize {
+    text[index..].chars().next().map_or(0, char::len_utf8)
+}
+
+fn push_char_at(script: &str, index: &mut usize, output: &mut String) {
+    if let Some(ch) = script[*index..].chars().next() {
+        output.push(ch);
+        *index += ch.len_utf8();
+    }
+}
+
+fn skip_escaped_char(script: &str, index: usize) -> usize {
+    let after_slash = index + 1;
+    if after_slash >= script.len() {
+        script.len()
+    } else {
+        after_slash + char_len_at(script, after_slash)
     }
 }
 
@@ -567,58 +1179,6 @@ fn expand_home(path: &str, home: &Path) -> String {
         return home.to_string_lossy().into_owned();
     }
     path.to_string()
-}
-
-/// A spaced shell redirect operator whose following token is a write target.
-fn is_redirect_op(tok: &str) -> bool {
-    matches!(
-        tok,
-        ">" | ">>" | ">|" | "&>" | "&>>" | "1>" | "1>>" | "2>" | "2>>"
-    )
-}
-
-/// The file path in an *attached* redirect token (`>out`, `>>out`, `2>out`,
-/// `&>out`, `>|out`), or `None` if `tok` is not an attached redirect — or is an fd
-/// dup like `2>&1`.
-fn attached_redirect_target(tok: &str) -> Option<String> {
-    // Strip an optional leading `&` or fd digits, then one or two `>` and a `|`.
-    let rest = match tok.strip_prefix('&') {
-        Some(r) => r,
-        None => tok.trim_start_matches(|c: char| c.is_ascii_digit()),
-    };
-    let rest = rest.strip_prefix('>')?;
-    let rest = rest.strip_prefix('>').unwrap_or(rest);
-    let rest = rest.strip_prefix('|').unwrap_or(rest);
-    // Whitespace tokenization leaves a command-substitution closer attached to
-    // its final redirect word: `$(stat file 2>/dev/null)` arrives here as
-    // `/dev/null)`. The `)` is shell syntax, not part of the filesystem path.
-    // Remove only unescaped trailing closers; `\)` remains a literal path byte.
-    let rest = strip_unescaped_command_closers(rest);
-    if rest.is_empty() || rest.starts_with('&') {
-        None
-    } else {
-        Some(rest.to_string())
-    }
-}
-
-/// Remove unescaped `)` tokens that close a shell subshell or `$(...)` after a
-/// redirect word. With no intervening whitespace, the coarse tokenizer above
-/// otherwise mistakes the closer for part of the path (`/dev/null)`). An escaped
-/// closer (`\)`) is a literal filename character and must remain.
-fn strip_unescaped_command_closers(mut token: &str) -> &str {
-    while let Some(prefix) = token.strip_suffix(')') {
-        let backslashes = prefix
-            .as_bytes()
-            .iter()
-            .rev()
-            .take_while(|&&byte| byte == b'\\')
-            .count();
-        if backslashes % 2 == 1 {
-            break;
-        }
-        token = prefix;
-    }
-    token
 }
 
 #[cfg(test)]
@@ -901,10 +1461,7 @@ mod tests {
             vec!["/dev/null".to_string()]
         );
         assert_eq!(t("sz=$(cat file 2>/dev/sda)"), vec!["/dev/sda".to_string()]);
-        assert_eq!(
-            t(r"printf x 2>/dev/null\)"),
-            vec![r"/dev/null\)".to_string()]
-        );
+        assert_eq!(t(r"printf x 2>/dev/null\)"), vec!["/dev/null)".to_string()]);
 
         let p = EngagementPolicy::new(PathBuf::from("/work/proj"));
         let harmless = p.authorize(&Invocation {
@@ -923,6 +1480,169 @@ bash q.sh"#
             args: &json!({"command": "sz=$(cat file 2>/dev/sda)"}),
         });
         assert_eq!(real_device.effect, Effect::Deny);
+    }
+
+    #[test]
+    fn shell_lexer_ignores_redirect_bytes_in_quoted_data() {
+        let t = shell_write_targets;
+        for inert in [
+            r#"echo '2>/dev/sda'"#,
+            r#"printf "%s\n" "literal > /etc/passwd""#,
+            r#"python3 -c "s.replace('shift 3 2>/dev/null', 'shift 3')""#,
+            r#"echo "punctuation: 2>/dev/null', and > /dev/sda;""#,
+            "echo escaped\\> /dev/sda",
+            "echo ok # ignored > /dev/sda",
+        ] {
+            assert!(
+                t(inert).is_empty(),
+                "quoted/comment data must be inert: {inert}"
+            );
+        }
+
+        assert_eq!(
+            t(r#"echo "active: $(cat file 2>/dev/sda)""#),
+            vec!["/dev/sda".to_string()]
+        );
+        assert_eq!(
+            t(r#"echo `cat file 2>/dev/nvme0n1`"#),
+            vec!["/dev/nvme0n1".to_string()]
+        );
+        assert_eq!(
+            t(r#"cat <(echo x > "/etc/process-substitution")"#),
+            vec!["/etc/process-substitution".to_string()]
+        );
+    }
+
+    #[test]
+    fn shell_lexer_unquotes_real_redirect_and_utility_targets() {
+        let t = shell_write_targets;
+        assert_eq!(t(r#"echo x > '/dev/sda'"#), vec!["/dev/sda".to_string()]);
+        assert_eq!(
+            t(r#"echo x > "/etc/passwd""#),
+            vec!["/etc/passwd".to_string()]
+        );
+        assert_eq!(
+            t(r#"echo x > "/tmp/a file""#),
+            vec!["/tmp/a file".to_string()]
+        );
+        assert_eq!(
+            t(r#"cp "a file" '/etc/copied file'"#),
+            vec!["/etc/copied file".to_string()]
+        );
+        assert_eq!(
+            t(r#"tee -- "/etc/one" '/dev/sda'"#),
+            vec!["/etc/one".to_string(), "/dev/sda".to_string()]
+        );
+        assert_eq!(
+            t(r#"dd if=/dev/zero "of=/dev/nvme0n1""#),
+            vec!["/dev/nvme0n1".to_string()]
+        );
+        assert!(t("echo x 2>&1 3<&0").is_empty());
+    }
+
+    #[test]
+    fn shell_lexer_distinguishes_data_and_shell_heredocs() {
+        let t = shell_write_targets;
+        for data in [
+            r#"python3 - <<'PY'
+s = "redirect-looking data: 2>/dev/sda and > /etc/passwd"
+PY"#,
+            r#"cat <<EOF
+literal > /dev/sda
+EOF"#,
+            r#"bash script.sh <<'INPUT'
+literal > /dev/sda
+INPUT"#,
+            r#"bash 3<<'DATA'
+literal > /dev/sda
+DATA"#,
+            r#"bash <<'IGNORED' <<'PROGRAM'
+literal > /dev/sda
+IGNORED
+echo harmless
+PROGRAM"#,
+        ] {
+            assert!(t(data).is_empty(), "data heredoc must be inert: {data}");
+        }
+
+        assert_eq!(
+            t(r#"cat <<EOF
+$(echo active > /dev/sda)
+EOF"#),
+            vec!["/dev/sda".to_string()]
+        );
+        assert_eq!(
+            t(r#"bash <<'EOF'
+echo active > /dev/sda
+EOF"#),
+            vec!["/dev/sda".to_string()]
+        );
+        assert_eq!(
+            t(r#"env MODE=test zsh -s <<-EOF
+	echo active > "/etc/nested"
+	EOF"#),
+            vec!["/etc/nested".to_string()]
+        );
+    }
+
+    #[test]
+    fn live_python_heredoc_false_positive_is_regressed_verbatim() {
+        let command = r###"cd /home/alice/engagements/acme && python3 - <<'EOF'
+p = "poc/case-01/probe.sh"; s = open(p).read()
+s = s.replace('M="$1"; P="$2"; B="$3"; shift 3 2>/dev/null', 'M="$1"; P="$2"; B="${3:-}"; if [ $# -ge 3 ]; then shift 3; else shift 2; fi')
+open(p, "w").write(s)
+EOF
+A=poc/case-01/probe.sh; Z=00000000-0000-0000-0000-000000000000
+{ $A GET "api/zz-synthetic-bogus/"; $A GET "api/"; $A GET "api/items/"; $A GET "api/questions/"; $A GET "api/invites/"; $A GET "api/invites/$Z/landing/"; $A GET "api/invites/1/landing/"; $A GET "api/items/$Z/item-info-by-uuid/"; $A GET "api/items/$Z/settings/"; $A GET "api/accounts/counts/1/"; $A GET "api/rooms"; $A GET "api/admin/items/$Z/clone/"; $A GET "api/feedbacks"; $A GET "api/reports"; } 2>&1 | tee poc/case-01/resp/01-get-matrix.txt"###;
+
+        assert_eq!(
+            shell_write_targets(command),
+            vec!["poc/case-01/resp/01-get-matrix.txt".to_string()]
+        );
+        let decision = policy().authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": command }),
+        });
+        assert_eq!(decision.effect, Effect::Allow);
+    }
+
+    #[test]
+    fn shell_lexer_preserves_write_policy_decisions() {
+        let p = policy();
+        for denied in [
+            r#"echo x > '/dev/sda'"#,
+            r#"echo x > "/etc/passwd""#,
+            r#"bash <<'EOF'
+echo x > /dev/nvme0n1
+EOF"#,
+            r#"echo "$(tee /sys/kernel/nope </dev/null)""#,
+        ] {
+            let decision = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": denied }),
+            });
+            assert_eq!(decision.effect, Effect::Deny, "must deny: {denied}");
+        }
+
+        let ask = p.authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": r#"echo x > "/srv/outside file""# }),
+        });
+        assert_eq!(ask.effect, Effect::Ask);
+
+        for allowed in [
+            r#"echo x > '/dev/null'"#,
+            r#"echo x > "/tmp/ok file""#,
+            r#"python3 - <<'PY'
+print("inert > /dev/sda")
+PY"#,
+        ] {
+            let decision = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": allowed }),
+            });
+            assert_eq!(decision.effect, Effect::Allow, "must allow: {allowed}");
+        }
     }
 
     #[test]

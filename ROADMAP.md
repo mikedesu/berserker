@@ -2811,6 +2811,51 @@ first; only the calls used in `repl.py` are verified.
   response, the latter accumulates until exact settlement. 543 library + 35 binary + 42 Python
   bridge tests passed; release build, fmt, clippy `-D warnings`, and diff checks are clean.
 
+  **7e-vi-d9f - quote/heredoc-aware shell write-target detection - ✅ DONE
+  (2026-11-24).** Live acceptance found a second false positive in the catastrophic-write floor.
+  In diagnostic run `00000000-0000-0000-0000-000000000002`, session
+  `00000000-0000-0000-0000-000000000003`, tool round 25 was rejected at 0 ms as a protected
+  device write. The command was editing an in-workspace shell script from a Python heredoc; the
+  only `/dev` text was inert source data inside
+  `s.replace('... shift 3 2>/dev/null', '...')`. Its real destinations were
+  `poc/case-01/probe.sh` and
+  `poc/case-01/resp/01-get-matrix.txt`. The coarse parser split the raw command on
+  shell punctuation without tracking quotes or heredoc boundaries, extracted the malformed token
+  `/dev/null',`, and rejected it because `null',` is not an allowlisted pseudo-device. This is
+  distinct from d9c's fixed `/dev/null)` command-substitution closer and must not be papered over by
+  allowing arbitrary `/dev/null*` prefixes.
+  - [x] Replace the raw delimiter/whitespace scan with a bounded shell lexical pass that tracks
+        single quotes, double quotes, escapes, separators, redirections, command substitutions, and
+        heredoc declarations/bodies. Redirect-looking bytes in inert quoted source or a data heredoc
+        must not become write targets; active substitutions and actual redirects must remain visible.
+  - [x] Preserve the catastrophic floor for real protected writes in every mode, including quoted
+        targets such as `> '/dev/sda'` and `> "/etc/passwd"`. Keep exact harmless pseudo-devices,
+        workspace paths, and `/tmp` usable. If a heredoc is fed to a shell interpreter (`sh`, `bash`,
+        `zsh`, and equivalents), scan that nested shell program with a strict recursion/size bound so
+        `bash <<'EOF' ... > /dev/sda ... EOF` cannot evade the floor.
+  - [x] Preserve existing extraction for `cp`/`mv`/`install` destinations, `tee` outputs, `dd of=`,
+        attached and spaced redirects, fd duplication, pipelines, and chained statements. Fail closed
+        only for a confidently parsed protected target; ambiguous source text must not be mislabeled as
+        a device write. Do not weaken the OS write sandbox or the slayer-independent catastrophic
+        seatbelt.
+  - [x] Add the exact persisted Python-heredoc command as a regression fixture plus a focused matrix:
+        literal `/dev/null` in single/double-quoted source, punctuation after inert text, real quoted
+        `/dev` and protected-system redirects, command substitutions, data heredocs, nested-shell
+        heredocs, safe pseudo-devices, and ordinary workspace/`/tmp` writes. Assert both extracted
+        targets and final `Allow`/`Ask`/`Deny` decisions.
+  - [x] Update the policy documentation to describe the lexical boundary and remaining best-effort
+        limits; run the complete offline Rust test suite, clippy `-D warnings`, formatting, release
+        build, and diff checks. Install only after operator approval; the next real hunt is acceptance.
+  The replacement lexer removes shell quoting before evaluating real redirect targets, treats quoted
+  arguments and data-heredoc bodies as data, follows active command/backtick/process substitutions,
+  and recursively checks bounded heredocs only when the final stdin heredoc is a shell program.
+  Quoted `/dev` and system targets still hit the same mode-independent floor; exact pseudo-devices,
+  workspace paths, and `/tmp` still pass. The exact persisted hunt command is pinned verbatim and now
+  yields only its modeled `tee` destination instead of the inert Python string. README documents the
+  remaining dynamic/unmodelled-command limit and Landlock boundary. 548 library + 35 binary + 42
+  Python bridge tests passed; release build, fmt, all-target clippy `-D warnings`, and diff checks are
+  clean. No live model call was performed.
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned
