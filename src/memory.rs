@@ -13,6 +13,7 @@
 //! control-char sanitization, and byte budgets so a huge file cannot crowd the
 //! safety tails or waste the window.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -133,12 +134,15 @@ pub struct ProjectContext {
 ///
 /// `exclude` lists paths already injected elsewhere (the config-folder body); a cwd file
 /// that resolves (canonicalized) to one of them is skipped, so running berserker from
-/// its own config dir doesn't inject `BERSERKER.md` twice.
+/// its own config dir doesn't inject `BERSERKER.md` twice. Project filenames that
+/// resolve to the same canonical target are also loaded only once; the first name in
+/// [`PROJECT_FILES`] wins (for example, `AGENTS.md -> CLAUDE.md` is labelled and loaded
+/// only as `AGENTS.md`).
 pub fn load_project_context(
     dir: &Path,
     exclude: &[PathBuf],
 ) -> std::io::Result<Option<ProjectContext>> {
-    let excl: Vec<PathBuf> = exclude
+    let mut seen: HashSet<PathBuf> = exclude
         .iter()
         .filter_map(|p| p.canonicalize().ok())
         .collect();
@@ -152,8 +156,13 @@ pub fn load_project_context(
             break;
         }
         let path = dir.join(name);
-        // Skip a file that is the same on disk as an excluded path (the body).
-        if path.canonicalize().is_ok_and(|c| excl.contains(&c)) {
+        // Canonical targets already injected as the body or reached through an
+        // earlier project filename are the same prompt source, even when one name
+        // is a symlink. First name wins in PROJECT_FILES order.
+        if path
+            .canonicalize()
+            .is_ok_and(|canonical| !seen.insert(canonical))
+        {
             continue;
         }
         let cap = MAX_MEMORY_FILE_BYTES.min(MAX_PROJECT_TOTAL_BYTES - total);
@@ -339,5 +348,37 @@ mod tests {
         assert_eq!(pc.files, vec!["AGENTS.md".to_string()]);
         assert!(!pc.text.contains("i am the body"));
         assert!(pc.text.contains("i am agents"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_context_loads_a_symlinked_alias_only_once() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tmpdir();
+        fs::write(dir.join("CLAUDE.md"), "one shared instruction file").unwrap();
+        symlink("CLAUDE.md", dir.join("AGENTS.md")).unwrap();
+
+        let pc = load_project_context(&dir, &[]).unwrap().unwrap();
+        // AGENTS.md precedes CLAUDE.md in PROJECT_FILES, so that label wins while
+        // the canonical target's bytes enter the prompt exactly once.
+        assert_eq!(pc.files, vec!["AGENTS.md".to_string()]);
+        assert!(pc.text.contains("### AGENTS.md"));
+        assert!(!pc.text.contains("### CLAUDE.md"));
+        assert_eq!(pc.text.matches("one shared instruction file").count(), 1);
+    }
+
+    #[test]
+    fn project_context_keeps_distinct_files_with_identical_contents() {
+        let dir = tmpdir();
+        fs::write(dir.join("AGENTS.md"), "same bytes, separate sources").unwrap();
+        fs::write(dir.join("CLAUDE.md"), "same bytes, separate sources").unwrap();
+
+        let pc = load_project_context(&dir, &[]).unwrap().unwrap();
+        assert_eq!(
+            pc.files,
+            vec!["AGENTS.md".to_string(), "CLAUDE.md".to_string()]
+        );
+        assert_eq!(pc.text.matches("same bytes, separate sources").count(), 2);
     }
 }

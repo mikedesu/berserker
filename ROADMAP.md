@@ -1747,6 +1747,16 @@ nothing is lost. *(Added 2026-10-25.)*
         conversation pane under the banner (redaction-routed).
   - [x] Tests: cwd-only discovery (order, missing skipped, caps); config resolve; the adversarial
         prompt test. Runnable: an `AGENTS.md` in cwd is picked up (tests + the surface line).
+
+  **Slice 7b-i — canonical project-context deduplication — ✅ DONE (2026-11-25).** The startup
+  surface exposed `loaded project context: AGENTS.md, CLAUDE.md` even when `AGENTS.md` was a
+  symlink to `CLAUDE.md`; the loader canonicalized only against the separately injected global
+  body and therefore injected the same bytes twice under two headings. `load_project_context`
+  now keeps a canonical-target set seeded by excluded body paths and applies first-name-wins in
+  `PROJECT_FILES` order. Thus `AGENTS.md -> CLAUDE.md` loads once and is surfaced as `AGENTS.md`,
+  while separate files with identical contents remain separate sources. Dedicated regressions pin
+  both cases. 550 library + 35 binary + 42 Python bridge tests passed; release build, fmt,
+  all-target clippy `-D warnings`, and diff checks are clean. No live model call was performed.
 - **Memory / prompt (other):** `@import` includes (with an import boundary); a memory
   summary/index + lazy grep for when memory grows; local-vs-global memory scope.
 - **Core / structure:** split the single crate into the `bsk-*` **workspace crates**
