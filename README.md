@@ -51,6 +51,18 @@ Log Claude Code into the Console account whose workspace has Mythos access befor
 starting berserker. Promotional-credit billing is account/workspace-specific;
 verify the selected workspace and charges in the Anthropic Console.
 
+```sh
+claude auth login --console
+```
+
+Use the Console login path, not an ordinary Claude subscription login. If that
+credential expires or is rejected while Berserker is open, the current turn stops
+without an automatic retry, assessment, continuation, or settlement call. Leave the
+TUI open, run the command above in another terminal, then retry. Berserker's `/login`
+command only shows this local guidance; it never sends `/login` to the model and does
+not embed Claude Code's login flow. `claude auth status` indicates local credential
+presence but is not used as a server-liveness check.
+
 Supply the workspace selector in one of these locations, in precedence order:
 
 1. `[provider] workspace_id` in berserker's config.
@@ -114,9 +126,9 @@ berserker hunt --goal "find an IDOR in the orders API"
 berserker --redacted                  # interactive, redacted livestream mode
 ```
 
-In an interactive TUI session, type `/` for the command palette (`/help`, `/skills`,
-`/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a double
-Ctrl-C or `/quit`. The Mythos TUI exposes the same full command palette and tool
+In an interactive TUI session, type `/` for the command palette (`/help`, `/login`,
+`/skills`, `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a
+double Ctrl-C or `/quit`. The Mythos TUI exposes the same full command palette and tool
 registry as every other provider, including for a bare `berserker --mythos` launch.
 Conversation, thinking, tool progress, failures, and harness notices share one
 scrollable timeline. Routine calls collapse to one per-turn count such as

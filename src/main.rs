@@ -958,6 +958,12 @@ async fn run_agent_repl(
                 }
                 continue;
             }
+            "/login" => {
+                if !display.quiet {
+                    eprintln!("{}", berserker::slash::LOGIN_GUIDANCE);
+                }
+                continue;
+            }
             _ => {}
         }
         channel.note_operator_input(input);
@@ -985,6 +991,7 @@ fn session_status(stop: StopReason) -> SessionStatus {
         StopReason::MaxSteps => SessionStatus::MaxSteps,
         StopReason::CostCap => SessionStatus::CostCap,
         StopReason::Refused => SessionStatus::Refused,
+        StopReason::AuthRequired => SessionStatus::AuthRequired,
     }
 }
 
@@ -1014,6 +1021,9 @@ async fn report_agent_stop(outcome: &RunOutcome, cost_cap_usd: Option<f64>, noti
                 })
                 .await;
         }
+        StopReason::AuthRequired => eprintln!(
+            "[stopped] Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry"
+        ),
         StopReason::Done => {}
     }
 }
@@ -1194,6 +1204,7 @@ async fn run_agent(
                     StopReason::MaxSteps => SessionStatus::MaxSteps,
                     StopReason::CostCap => SessionStatus::CostCap,
                     StopReason::Refused => SessionStatus::Refused,
+                    StopReason::AuthRequired => SessionStatus::AuthRequired,
                 };
                 store
                     .set_status(id, status)
@@ -1223,6 +1234,11 @@ async fn run_agent(
                     findings: 0,
                 })
                 .await;
+        }
+        if summary.last_stop == Some(StopReason::AuthRequired) {
+            eprintln!(
+                "[stopped] Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry"
+            );
         }
         report_usage(cfg, Some(summary.usage));
         return Ok(());
@@ -2017,6 +2033,9 @@ async fn run_loop_with_store(
 
         tracker.complete_iteration();
 
+        if outcome.stop == StopReason::AuthRequired {
+            break 'outer Terminal::AuthRequired;
+        }
         if outcome.stop == StopReason::CostCap {
             eprintln!("{}", cost_stop_line(outcome.cost_usd, cost_cap_usd));
             break 'outer Terminal::Exhausted(BudgetHit::Cost);
@@ -2077,6 +2096,7 @@ async fn finalize_loop(
     }
     let reason = match terminal {
         Some(Terminal::Exhausted(hit)) => hit.describe().to_string(),
+        Some(Terminal::AuthRequired) => "Mythos authentication required".to_string(),
         Some(Terminal::Blocked(r)) => r.clone(),
         Some(Terminal::Done) => "done".to_string(),
         None => "stopped".to_string(),
@@ -2174,6 +2194,7 @@ fn stop_label(stop: StopReason) -> &'static str {
         StopReason::MaxSteps => "hit tool-round budget",
         StopReason::CostCap => "cost cap reached",
         StopReason::Refused => "model refusal",
+        StopReason::AuthRequired => "authentication required",
     }
 }
 
@@ -2468,6 +2489,17 @@ async fn run_hunt_with_store(
                 };
                 sink.finish();
                 match settle {
+                    Some(Ok(o)) if o.stop == StopReason::AuthRequired => {
+                        total = add_usage(total, &o.usage);
+                        if let Some(l) = log.as_mut() {
+                            l.log_tokens(&o.usage, &cfg.model);
+                            l.log_harness_note(
+                                "[hunt] settlement stopped: authentication required",
+                            );
+                            l.flush_turn();
+                        }
+                        break 'outer Terminal::AuthRequired;
+                    }
                     Some(Ok(o)) => {
                         total = add_usage(total, &o.usage);
                         if let Some(l) = log.as_mut() {
@@ -2587,6 +2619,9 @@ async fn run_hunt_with_store(
         }
         tracker.complete_iteration();
 
+        if outcome.stop == StopReason::AuthRequired {
+            break 'outer Terminal::AuthRequired;
+        }
         if outcome.stop == StopReason::CostCap {
             eprintln!("{}", cost_stop_line(outcome.cost_usd, cost_cap_usd));
             break 'outer Terminal::Exhausted(BudgetHit::Cost);
@@ -2613,6 +2648,9 @@ async fn run_hunt_with_store(
         let assessment_text = match assess {
             Some(Ok(outcome)) => {
                 total = add_usage(total, &outcome.usage); // assessment spends tokens too
+                if outcome.stop == StopReason::AuthRequired {
+                    break 'outer Terminal::AuthRequired;
+                }
                 if outcome.stop == StopReason::CostCap {
                     eprintln!("{}", cost_stop_line(outcome.cost_usd, cost_cap_usd));
                     break 'outer Terminal::Exhausted(BudgetHit::Cost);
@@ -2837,6 +2875,7 @@ async fn finalize_hunt(
     let reason = match terminal {
         Some(Terminal::Done) => "goal met (evidence banked)".to_string(),
         Some(Terminal::Exhausted(hit)) => hit.describe().to_string(),
+        Some(Terminal::AuthRequired) => "Mythos authentication required".to_string(),
         Some(Terminal::Blocked(r)) => r.clone(),
         None => "stopped".to_string(),
     };
@@ -2865,6 +2904,7 @@ fn autonomy_session_status(terminal: Option<&Terminal>, hunt: bool) -> SessionSt
     match terminal {
         Some(Terminal::Done) if hunt => SessionStatus::Done,
         Some(Terminal::Exhausted(BudgetHit::Cost)) => SessionStatus::CostCap,
+        Some(Terminal::AuthRequired) => SessionStatus::AuthRequired,
         Some(Terminal::Blocked(reason)) if reason.starts_with("model refusal:") => {
             SessionStatus::Refused
         }
@@ -2877,6 +2917,7 @@ fn emit_autonomy_terminal(terminal: Option<&Terminal>) {
         Some(Terminal::Done) => DiagnosticStop::Done,
         Some(Terminal::Exhausted(BudgetHit::Cost)) => DiagnosticStop::CostCap,
         Some(Terminal::Exhausted(_)) => DiagnosticStop::Budget,
+        Some(Terminal::AuthRequired) => DiagnosticStop::AuthRequired,
         Some(Terminal::Blocked(reason)) if reason.starts_with("model refusal:") => {
             DiagnosticStop::Refused
         }
@@ -4508,13 +4549,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mythos_work_and_assessment_cap_refusal_skip_settlement() {
+    async fn mythos_work_and_assessment_provider_stops_skip_follow_ups() {
         let cfg = mythos_test_config(None);
         for (goal, expected) in [
             ("autonomy cap work", SessionStatus::CostCap),
             ("autonomy refuse work", SessionStatus::Refused),
             ("autonomy cap assessment", SessionStatus::CostCap),
             ("autonomy refuse assessment", SessionStatus::Refused),
+            ("autonomy auth work", SessionStatus::AuthRequired),
+            ("autonomy auth assessment", SessionStatus::AuthRequired),
         ] {
             let store = Store::open_memory().unwrap();
             run_hunt_with_store(
@@ -4823,6 +4866,11 @@ mod tests {
         for (id, payload, expected) in [
             ("cap", "autonomy cap work", SessionStatus::CostCap),
             ("refusal", "autonomy refuse work", SessionStatus::Refused),
+            (
+                "auth-required",
+                "autonomy auth work",
+                SessionStatus::AuthRequired,
+            ),
         ] {
             let job = scheduled_fixture(id, "run", payload, ScheduleArgs::default(), false);
             store.add_schedule(&job).unwrap();

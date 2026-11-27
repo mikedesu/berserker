@@ -178,6 +178,9 @@ pub enum Terminal {
     Done,
     /// A budget limit was hit.
     Exhausted(BudgetHit),
+    /// Mythos rejected its stored Console credential. No assessment,
+    /// continuation, or settlement call may follow this stop.
+    AuthRequired,
     /// The loop handed control back to the operator (Ctrl-C in 5a; PARK in 5c).
     Blocked(String),
 }
@@ -850,6 +853,7 @@ mod tests {
             Terminal::Exhausted(BudgetHit::Wall),
             Terminal::Exhausted(BudgetHit::HardCap)
         );
+        assert_ne!(Terminal::AuthRequired, Terminal::Done);
         assert_ne!(Terminal::Blocked("a".into()), Terminal::Blocked("b".into()));
     }
 

@@ -376,7 +376,13 @@ impl Inner {
                         record_bridge_event(crate::diagnostics::BridgeEventKind::Ready);
                         break resumed;
                     }
-                    BridgeEvent::Error { message, .. } => return Err(bridge_error(message)),
+                    BridgeEvent::Error {
+                        message,
+                        error_kind,
+                        ..
+                    } => {
+                        return Err(classified_bridge_error(error_kind.as_deref(), message));
+                    }
                     _ => {
                         return Err(bridge_error(
                             "expected the saved Mythos chat bridge to acknowledge init",
@@ -649,6 +655,14 @@ fn bridge_error(message: impl Into<String>) -> ProviderError {
     ProviderError::Stream(message.into())
 }
 
+fn classified_bridge_error(error_kind: Option<&str>, message: impl Into<String>) -> ProviderError {
+    if error_kind == Some("auth_required") {
+        ProviderError::AuthRequired
+    } else {
+        bridge_error(message)
+    }
+}
+
 fn tools_signature(tools: &[ToolSpec]) -> Result<String, ProviderError> {
     serde_json::to_string(tools).map_err(|e| bridge_error(format!("encoding tool specs: {e}")))
 }
@@ -724,6 +738,8 @@ enum BridgeEvent {
         message: String,
         #[serde(default)]
         fatal: bool,
+        #[serde(default)]
+        error_kind: Option<String>,
     },
 }
 
@@ -1212,6 +1228,23 @@ impl MythosBridge {
                             yield StreamEvent::Finish(FinishReason::CostCap);
                             return;
                         }
+                        if error_kind.as_deref() == Some("auth_required") {
+                            if cost_usd.is_some() {
+                                yield StreamEvent::Cost {
+                                    spent_usd: spent,
+                                    cap_usd: cap,
+                                    warning_percent: warning,
+                                };
+                            }
+                            if let Some(usage) = usage {
+                                yield StreamEvent::Usage(usage);
+                            }
+                            // The stored credential cannot recover inside this SDK
+                            // client. Discard it now; an operator retry starts cleanly
+                            // after `claude auth login --console` completes.
+                            guard.stop().await;
+                            Err(ProviderError::AuthRequired)?;
+                        }
                         if let Some(error) = error {
                             // An SDK error result leaves the turn state uncertain:
                             // restart cleanly on the next call.
@@ -1247,7 +1280,11 @@ impl MythosBridge {
                         yield StreamEvent::Finish(finish);
                         return;
                     }
-                    Ok(BridgeEvent::Error { message, fatal }) => {
+                    Ok(BridgeEvent::Error {
+                        message,
+                        fatal,
+                        error_kind,
+                    }) => {
                         crate::diagnostics::emit(
                             crate::diagnostics::EventKind::BridgeEvent,
                             crate::diagnostics::Fields::bridge(
@@ -1255,18 +1292,23 @@ impl MythosBridge {
                             )
                             .with_fatal(fatal),
                         );
-                        crate::diagnostics::emit_error(
-                            crate::diagnostics::ErrorKind::BridgeProtocol,
-                            &[
-                                crate::diagnostics::ErrorStage::Provider,
-                                crate::diagnostics::ErrorStage::BridgeRust,
-                                crate::diagnostics::ErrorStage::BridgePython,
-                            ],
-                        );
+                        if error_kind.as_deref() != Some("auth_required") {
+                            crate::diagnostics::emit_error(
+                                crate::diagnostics::ErrorKind::BridgeProtocol,
+                                &[
+                                    crate::diagnostics::ErrorStage::Provider,
+                                    crate::diagnostics::ErrorStage::BridgeRust,
+                                    crate::diagnostics::ErrorStage::BridgePython,
+                                ],
+                            );
+                        }
                         let mut guard = inner.lock().await;
                         guard.stop().await;
                         let suffix = if fatal { " (sidecar exited)" } else { "" };
-                        Err(bridge_error(format!("Mythos bridge error: {message}{suffix}")))?;
+                        Err(classified_bridge_error(
+                            error_kind.as_deref(),
+                            format!("Mythos bridge error: {message}{suffix}"),
+                        ))?;
                     }
                     Err(err) => {
                         let mut guard = inner.lock().await;
@@ -1968,6 +2010,54 @@ mod tests {
             Some(Some(80))
         );
         assert!(contents(&events) == "spent");
+    }
+
+    #[tokio::test]
+    async fn auth_required_is_typed_accounts_the_result_and_discards_sidecar() {
+        let provider = MythosBridge::new(fake_sidecar());
+        let mut stream = provider
+            .chat_stream(&[Message::user("auth-required")], &[], ToolChoice::Auto)
+            .await
+            .expect("stream starts");
+        let mut events = Vec::new();
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(event)) => events.push(event),
+                Some(Err(error)) => break error,
+                None => panic!("auth-required turn ended without an error"),
+            }
+        };
+        assert!(matches!(error, ProviderError::AuthRequired));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Usage(Usage {
+                total_tokens: 12,
+                ..
+            })
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Cost { spent_usd, .. } if *spent_usd == 0.0
+        )));
+        drop(stream);
+
+        // The rejected SDK client is unusable. A retry after external login must
+        // start a fresh sidecar rather than reuse any auth-failed state.
+        let recovered = collect(&provider, &[Message::user("after-auth")]).await;
+        assert_eq!(contents(&recovered), "hello");
+    }
+
+    #[test]
+    fn auth_error_events_map_without_forwarding_vendor_text() {
+        let error = classified_bridge_error(
+            Some("auth_required"),
+            "Not logged in · Please run /login secret-selector",
+        );
+        assert!(matches!(error, ProviderError::AuthRequired));
+        assert!(!error.to_string().contains("secret-selector"));
+
+        let ordinary = classified_bridge_error(None, "ordinary bridge failure");
+        assert!(matches!(ordinary, ProviderError::Stream(_)));
     }
 
     #[tokio::test]

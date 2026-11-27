@@ -129,6 +129,9 @@ pub enum SessionStatus {
     CostCap,
     /// The model refused the request — surfaced, never rerouted.
     Refused,
+    /// The stored Mythos Console credential was rejected. Resumable after the
+    /// operator authenticates externally with Claude Code.
+    AuthRequired,
 }
 
 impl SessionStatus {
@@ -139,6 +142,7 @@ impl SessionStatus {
             SessionStatus::MaxSteps => "max_steps",
             SessionStatus::CostCap => "cost_cap",
             SessionStatus::Refused => "refused",
+            SessionStatus::AuthRequired => "auth_required",
         }
     }
     /// Parse a stored status; anything unrecognized is treated as `Running`
@@ -149,6 +153,7 @@ impl SessionStatus {
             "max_steps" => SessionStatus::MaxSteps,
             "cost_cap" => SessionStatus::CostCap,
             "refused" => SessionStatus::Refused,
+            "auth_required" => SessionStatus::AuthRequired,
             _ => SessionStatus::Running,
         }
     }
@@ -1775,6 +1780,7 @@ mod tests {
             SessionStatus::Running,
             SessionStatus::Done,
             SessionStatus::MaxSteps,
+            SessionStatus::AuthRequired,
         ] {
             assert_eq!(SessionStatus::parse(s.as_str()), s);
         }
@@ -2378,6 +2384,7 @@ mod tests {
             SessionStatus::MaxSteps,
             SessionStatus::CostCap,
             SessionStatus::Refused,
+            SessionStatus::AuthRequired,
         ] {
             assert_eq!(SessionStatus::parse(status.as_str()), status);
         }

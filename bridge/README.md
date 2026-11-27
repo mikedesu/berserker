@@ -29,6 +29,22 @@ The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 `$ANTHROPIC_WORKSPACE_ID`, else `workspace_id` in
 `~/.config/anthropic/configs/default.json`.
 
+Authenticate the Claude Code credential against the Anthropic Console account whose
+workspace has Mythos access:
+
+```sh
+claude auth login --console
+```
+
+An ordinary Claude subscription login is a different route and does not restore the
+Console credential Mythos needs. The sidecar recognizes the SDK's explicit logged-out
+result, replaces its Claude-UI `/login` hint with the external command above, and emits
+`error_kind: "auth_required"`. Rust discards that SDK client immediately. Interactive
+sessions can remain open and retry after external login; autonomous modes stop before
+any retry, assessment, continuation, or settlement call. The bridge does not inspect
+stored keys, restore credential environment variables, make a paid startup probe, or
+use `claude auth status` as a liveness gate.
+
 ## Requests (berserker -> sidecar)
 
 ```json
@@ -126,6 +142,11 @@ berserker surfaces it as a provider error. `error_kind: "cost_cap"` marks the
 SDK's `error_max_budget_usd` result, which berserker turns into a clean
 `Finish(CostCap)` stop instead of an error. `fatal` on an `error` event means
 the sidecar cannot continue and exits nonzero after emitting it.
+
+`error_kind: "auth_required"` can appear on either the settled `turn_done` result or
+an `error` event raised while initializing/streaming. Its message is canonical,
+secret-free recovery guidance; Rust maps it to a typed provider stop and never treats
+the vendor's `/login` text as a Berserker model turn.
 
 A refused turn emits `refusal` with the API's `stop_details.category` when the
 raw stream carried it (`"unspecified"` otherwise), then `turn_done` with

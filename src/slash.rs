@@ -36,6 +36,10 @@ pub struct SlashCommand {
 pub const BUILTINS: &[(&str, &str)] = &[
     ("help", "list the available slash commands"),
     (
+        "login",
+        "show the external Claude Code Console login command for Mythos",
+    ),
+    (
         "goal",
         "pursue a goal: run a goal-driven hunt in this session",
     ),
@@ -55,6 +59,12 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("skills", "list the loaded hunt-skills"),
     ("quit", "exit berserker"),
 ];
+
+pub const LOGIN_GUIDANCE: &str = concat!(
+    "Berserker cannot perform Claude Code authentication. Leave this TUI open and run ",
+    "`claude auth login --console` in another terminal. Select the Anthropic Console ",
+    "account/workspace with Mythos access, then retry your turn here."
+);
 
 /// Build the command registry: the built-ins, then one `/<skill-name>` per discovered
 /// skill (its summary condensed from the skill description).
@@ -198,6 +208,7 @@ pub fn run_command(cmd: &SlashCommand, args: &str, cmds: &[SlashCommand]) -> Sla
             "clear" => SlashOutcome::ClearContext,
             "quit" => SlashOutcome::Quit,
             "help" => SlashOutcome::Note(help_text(cmds)),
+            "login" => SlashOutcome::Note(LOGIN_GUIDANCE.to_string()),
             "skills" => SlashOutcome::Note(skills_text(cmds)),
             "compact" => SlashOutcome::Compact,
             "goal" => {
@@ -395,9 +406,18 @@ mod tests {
         assert_eq!(dispatch("/clear", &cmds), SlashOutcome::ClearContext);
         assert_eq!(dispatch("/quit", &cmds), SlashOutcome::Quit);
         assert_eq!(dispatch("/compact", &cmds), SlashOutcome::Compact);
+        match dispatch("/login", &cmds) {
+            SlashOutcome::Note(n) => {
+                assert_eq!(n, LOGIN_GUIDANCE);
+                assert!(n.contains("claude auth login --console"));
+                assert!(n.contains("Leave this TUI open"));
+            }
+            other => panic!("expected login Note, got {other:?}"),
+        }
         match dispatch("/help", &cmds) {
             SlashOutcome::Note(n) => {
                 assert!(n.contains("/help"));
+                assert!(n.contains("/login"));
                 assert!(n.contains("/xss-hunt"));
             }
             other => panic!("expected Note, got {other:?}"),

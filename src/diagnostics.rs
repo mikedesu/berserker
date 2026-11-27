@@ -135,6 +135,7 @@ pub enum StopKind {
     MaxToolRounds,
     CostCap,
     Refused,
+    AuthRequired,
     Budget,
     Blocked,
     Cancelled,
@@ -151,6 +152,7 @@ pub enum ErrorKind {
     RateLimited,
     QuotaExhausted,
     Decode,
+    AuthRequired,
     ProviderStream,
     BridgeProtocol,
     BridgeLifecycle,
@@ -917,6 +919,7 @@ pub fn emit_provider_error(provider: ProviderKind, error: &crate::provider::Prov
         ProviderError::RateLimited => ErrorKind::RateLimited,
         ProviderError::QuotaExhausted { .. } => ErrorKind::QuotaExhausted,
         ProviderError::Decode(_) => ErrorKind::Decode,
+        ProviderError::AuthRequired => ErrorKind::AuthRequired,
         ProviderError::Stream(_) if provider == ProviderKind::Mythos => ErrorKind::BridgeLifecycle,
         ProviderError::Stream(_) => ErrorKind::ProviderStream,
     };

@@ -22,6 +22,11 @@ SECRET_KEY_RE = re.compile(r"(?i)\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}")
 SECRET_HEADER_RE = re.compile(
     r"(?im)\b(authorization|x-api-key|anthropic-workspace-id)\s*:\s*[^\r\n]+"
 )
+AUTH_REQUIRED_MESSAGE = (
+    "Mythos authentication is required. Run `claude auth login --console` in "
+    "another terminal, select the Anthropic Console account/workspace with Mythos "
+    "access, then retry in Berserker."
+)
 
 
 class BridgeError(RuntimeError):
@@ -448,6 +453,9 @@ class Bridge:
                     if "max_budget" in (message.subtype or "")
                     else None
                 )
+                if error_kind is None and _is_auth_required(error_text):
+                    error_text = AUTH_REQUIRED_MESSAGE
+                    error_kind = "auth_required"
                 if message.terminal_reason in ("aborted_streaming", "aborted_tools"):
                     stop_reason = message.terminal_reason
                 else:
@@ -593,16 +601,23 @@ async def run(stream_out=sys.stdout) -> int:
                     if request.get("text_chat") is True:
                         await emitter.emit({"type": "ready", "resumed": resumed})
                 except Exception as exc:  # noqa: BLE001 - fatal: no SDK session
+                    safe_error, error_kind = _classify_error(
+                        bridge.safe_error(exc)
+                    )
                     await emitter.emit(
                         protocol.diagnostic(
                             "error",
                             pending_count=len(bridge._pending),
                             fatal=True,
-                            error_kind=type(exc).__name__,
+                            error_kind=error_kind or type(exc).__name__,
                         )
                     )
                     await emitter.emit(
-                        protocol.error(bridge.safe_error(exc), fatal=True)
+                        protocol.error(
+                            safe_error,
+                            fatal=True,
+                            error_kind=error_kind,
+                        )
                     )
                     status = 1
                     break
@@ -614,16 +629,23 @@ async def run(stream_out=sys.stdout) -> int:
                 try:
                     await bridge.turn(text)
                 except Exception as exc:  # noqa: BLE001 - surfaced, session survives
+                    safe_error, error_kind = _classify_error(
+                        bridge.safe_error(exc)
+                    )
                     await emitter.emit(
                         protocol.diagnostic(
                             "error",
                             pending_count=len(bridge._pending),
                             fatal=False,
-                            error_kind=type(exc).__name__,
+                            error_kind=error_kind or type(exc).__name__,
                         )
                     )
                     await emitter.emit(
-                        protocol.error(bridge.safe_error(exc), fatal=False)
+                        protocol.error(
+                            safe_error,
+                            fatal=False,
+                            error_kind=error_kind,
+                        )
                     )
     finally:
         reader.cancel()
@@ -644,6 +666,21 @@ def main() -> int:
 
 def _string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _is_auth_required(message: str | None) -> bool:
+    """Recognize only the SDK/CLI's explicit logged-out recovery error."""
+
+    if not message:
+        return False
+    normalized = " ".join(message.casefold().split())
+    return "not logged in" in normalized and "run /login" in normalized
+
+
+def _classify_error(message: str) -> tuple[str, str | None]:
+    if _is_auth_required(message):
+        return AUTH_REQUIRED_MESSAGE, "auth_required"
+    return message, None
 
 
 def _sdk_budget(value: Any) -> float | None:

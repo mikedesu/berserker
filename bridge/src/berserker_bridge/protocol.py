@@ -245,8 +245,20 @@ def turn_done(
     }
 
 
-def error(message: str, *, fatal: bool = False) -> dict[str, Any]:
-    return {"type": "error", "message": message, "fatal": fatal}
+def error(
+    message: str,
+    *,
+    fatal: bool = False,
+    error_kind: str | None = None,
+) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "type": "error",
+        "message": message,
+        "fatal": fatal,
+    }
+    if error_kind:
+        event["error_kind"] = _safe_label(error_kind)
+    return event
 
 
 def normalize_stop_reason(raw: str | None) -> str | None:

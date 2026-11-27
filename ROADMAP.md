@@ -2866,6 +2866,59 @@ first; only the calls used in `repl.py` are verified.
   Python bridge tests passed; release build, fmt, all-target clippy `-D warnings`, and diff checks are
   clean. No live model call was performed.
 
+  **7e-vi-d9g - Mythos authentication-expiry recovery and local `/login` interception - ✅ DONE
+  (implemented 2026-11-26; committed 2026-11-27).** Live use hit an expired/invalid Claude Code Console credential in
+  diagnostic run
+  `00000000-0000-0000-0000-000000000004`, session
+  `00000000-0000-0000-0000-000000000005`. The SDK connected and initialized, then returned
+  `Not logged in · Please run /login` as an error result with zero tokens and `$0.00`. Berserker
+  surfaced it as a generic Mythos stream error. Because `/login` is a Claude Code UI command but is
+  not a Berserker command, the operator's next `/login` line was sent to Mythos as a normal user
+  turn and failed identically. The correct external recovery is
+  `claude auth login --console`, selecting the Console account/workspace with Mythos access; logging
+  Claude Code into an ordinary subscription does not restore the stored Console route Berserker
+  requires.
+  - [x] In the Python sidecar, narrowly recognize sanitized SDK authentication failures (including
+        the observed `Not logged in` / `Please run /login` result) and emit a stable
+        `error_kind=auth_required`. Replace the vendor-UI instruction with a canonical,
+        secret-free message that says to run `claude auth login --console` in another terminal and
+        then retry. Preserve any authoritative usage/cost fields and the settled result boundary.
+  - [x] Carry `auth_required` through the Rust bridge as a typed provider condition rather than a
+        generic bridge/stream defect. Stop and discard the unusable sidecar cleanly. In an
+        interactive TUI, end only the failed turn and return idle so the operator can reauthenticate
+        externally and retry without abandoning the saved session. In `run`/`loop`/`hunt` and
+        scheduled jobs, stop terminally without an automatic retry, assessment, continuation,
+        settlement prompt, or additional model spend; persist and diagnose the authentication stop
+        distinctly from refusal, cost cap, and ordinary provider failure.
+  - [x] Add Berserker's own `/login` built-in to the interactive palette. It must be a local note,
+        never a model turn: clear the input, make no provider call, add no user message/tool round,
+        and explain that Berserker cannot perform Claude Code authentication. Show the exact external
+        command and tell the operator the current TUI may remain open while login completes in
+        another terminal. `/help` must list it.
+  - [x] Do **not** treat `claude auth status` as a liveness gate. On the affected machine it reports
+        `loggedIn: true` / `authMethod: api_key` even under Berserker's scrubbed environment while
+        the actual Agent SDK turn rejects the credential; it establishes local credential presence,
+        not server acceptance. Do not add a paid startup probe, read/export the stored key, restore
+        `ANTHROPIC_API_KEY`, or weaken the sidecar environment allowlist. The real SDK result remains
+        authoritative.
+  - [x] Add Python tests for observed and non-auth SDK error results, canonical message redaction,
+        zero/nonzero usage preservation, and `auth_required` protocol shape. Add Rust fake-sidecar
+        tests for typed mapping, sidecar cleanup, no retries/follow-ups in autonomous modes, saved
+        session recovery, and privacy-safe diagnostics. Add slash/TUI tests proving `/login` is
+        handled locally with zero provider/transcript effects and unknown slash paths still pass
+        through unchanged.
+  - [x] Update Mythos setup/troubleshooting docs with expiry recovery, the Console-vs-subscription
+        distinction, and the fact that `/login` inside Berserker is guidance rather than an embedded
+        login flow. Run the complete offline Rust and Python suites, fmt, all-target clippy
+        `-D warnings`, release build, and diff checks; make no paid live call. Install only after
+        operator approval, then the next real hunt is acceptance.
+  Implemented a secret-free `auth_required` protocol/provider/session stop, clean sidecar disposal,
+  accounting-preserving interactive recovery, autonomous follow-up suppression, and local `/login`
+  guidance in both palettes and the plain REPL. A saved Mythos chat can be retried in place after
+  external Console login without committing the failed exchange. 557 library + 35 binary + 46
+  Python bridge tests passed; fmt, all-target clippy `-D warnings`, release build, and diff checks
+  are clean. No live or paid model call was performed during implementation.
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

@@ -483,15 +483,28 @@ class _AssistantMessage:
 
 
 class _ResultMessage:
-    is_error = False
-    result = None
-    errors = []
-    subtype = "success"
-    terminal_reason = None
-    stop_reason = "end_turn"
-    total_cost_usd = 0.01
-    usage = None
-    session_id = "fixture-session"
+    def __init__(
+        self,
+        *,
+        is_error=False,
+        result=None,
+        errors=None,
+        subtype="success",
+        terminal_reason=None,
+        stop_reason="end_turn",
+        total_cost_usd=0.01,
+        usage=None,
+        session_id="fixture-session",
+    ):
+        self.is_error = is_error
+        self.result = result
+        self.errors = errors or []
+        self.subtype = subtype
+        self.terminal_reason = terminal_reason
+        self.stop_reason = stop_reason
+        self.total_cost_usd = total_cost_usd
+        self.usage = usage
+        self.session_id = session_id
 
 
 class _StreamEvent:
@@ -512,6 +525,83 @@ class _ToolUseBlock:
 
 
 class TurnTests(unittest.IsolatedAsyncioTestCase):
+    async def result_events(self, result):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        async def messages():
+            yield result
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(side_effect=messages),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        bridge._sensitive_values = ["wrkspc_private"]
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            await bridge.turn("test result")
+        return events
+
+    async def test_logged_out_result_is_canonical_auth_required(self):
+        for usage, cost in (
+            (None, 0.0),
+            ({"input_tokens": 13, "output_tokens": 2}, 0.25),
+        ):
+            with self.subTest(usage=usage, cost=cost):
+                events = await self.result_events(
+                    _ResultMessage(
+                        is_error=True,
+                        result=(
+                            "Not logged in · Please run /login "
+                            "wrkspc_private sk-ant-api03-supersecret"
+                        ),
+                        subtype="error_during_execution",
+                        total_cost_usd=cost,
+                        usage=usage,
+                    )
+                )
+                done = events[-1]
+                self.assertEqual(done["type"], "turn_done")
+                self.assertEqual(done["error_kind"], "auth_required")
+                self.assertEqual(done["error"], runner.AUTH_REQUIRED_MESSAGE)
+                self.assertEqual(done["cost_usd"], cost)
+                self.assertNotIn("/login", done["error"])
+                self.assertNotIn("wrkspc_private", done["error"])
+                self.assertNotIn("supersecret", done["error"])
+                expected_total = 15 if usage else 0
+                self.assertEqual(done["usage"]["total_tokens"], expected_total)
+
+    async def test_non_auth_error_is_not_reclassified(self):
+        events = await self.result_events(
+            _ResultMessage(
+                is_error=True,
+                result="workspace wrkspc_private rejected the request",
+                subtype="error_during_execution",
+            )
+        )
+        done = events[-1]
+        self.assertIsNone(done["error_kind"])
+        self.assertIn("<redacted>", done["error"])
+        self.assertNotIn("wrkspc_private", done["error"])
+
+    def test_auth_classifier_requires_both_vendor_phrases(self):
+        self.assertTrue(
+            runner._is_auth_required("Not logged in · Please run /login")
+        )
+        self.assertFalse(runner._is_auth_required("Not logged in"))
+        self.assertFalse(runner._is_auth_required("Please run /login"))
+        self.assertFalse(runner._is_auth_required("unrelated provider failure"))
+
     async def test_top_level_assistant_emits_context_and_response_usage(self):
         events = []
 

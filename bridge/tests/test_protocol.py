@@ -75,6 +75,20 @@ class EncodeTests(unittest.TestCase):
         with self.assertRaises(protocol.ProtocolError):
             protocol.diagnostic("arbitrary_payload_event")
 
+    def test_error_event_carries_only_a_sanitized_kind(self):
+        event = protocol.error(
+            "authenticate externally", fatal=True, error_kind="auth required: secret"
+        )
+        self.assertEqual(
+            event,
+            {
+                "type": "error",
+                "message": "authenticate externally",
+                "fatal": True,
+                "error_kind": "authrequiredsecret",
+            },
+        )
+
 
 class TurnDoneTests(unittest.TestCase):
     def test_defaults_are_complete_usage(self):

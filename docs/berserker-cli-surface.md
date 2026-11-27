@@ -137,9 +137,16 @@ creation are included in input, and `--no-tools` leaves token traffic visible.
 Internal assessment/compaction calls remain in accounting and diagnostics but do
 not overwrite the work gauge, timer, or visible-turn metadata.
 
+The interactive command palette includes `/login`. It is a local, zero-provider-call
+note showing `claude auth login --console`; it clears the draft but adds no user turn or
+tool round. When Mythos reports an expired/rejected stored Console credential,
+interactive sessions return idle and remain resumable, while `run`, `loop`, `hunt`, and
+scheduled work stop before any automatic retry or follow-up model call.
+
 ## Other runtime behaviors
 
-- REPL slash commands: `/exit`, `/quit` (quit), `/reset` (clear history).
+- REPL slash commands: `/exit`, `/quit` (quit), `/reset` (clear history), and `/login`
+  (show external Mythos authentication guidance without a provider call).
 - Provider profiles and defaults (`src/provider/profile.rs`):
   `deepseek` → `https://api.deepseek.com` / `deepseek-flash`;
   `openrouter` → `https://openrouter.ai/api/v1` / `deepseek/deepseek-chat`;

@@ -366,11 +366,19 @@ pub enum ProviderError {
     QuotaExhausted { status: u16 },
     #[error("malformed response: {0}")]
     Decode(String),
+    #[error(
+        "Mythos authentication is required. Run `claude auth login --console` in another terminal, select the Anthropic Console account/workspace with Mythos access, then retry in Berserker."
+    )]
+    AuthRequired,
     #[error("stream error: {0}")]
     Stream(String),
 }
 
 impl ProviderError {
+    pub fn is_auth_required(&self) -> bool {
+        matches!(self, ProviderError::AuthRequired)
+    }
+
     /// Whether this looks like the provider rejecting the request for exceeding
     /// the model's context length (a 400 mentioning a context/length limit), so
     /// the loop can compact harder and retry instead of giving up.

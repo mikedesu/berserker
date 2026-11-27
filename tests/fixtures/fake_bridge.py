@@ -9,6 +9,7 @@ tests can assert the Rust side's history and tool handling:
 - "d4 write <path>"     -> write_file then edit_file, or reports read-only
 - "d9b cap wrap"        -> one allowed tool, then one forbidden wrap-up tool
 - "d9c timeout"         -> shell timeout must arrive as an SDK error, then recover
+- "auth-required"       -> a settled SDK auth error; Rust must discard this sidecar
 - "inspect project"     -> list the root, read src/main.rs, then echo the excerpt
 - "read fixture <path>" -> one scoped read, echoing the result or error
 - "inspect past project file limit" -> request enough reads to trigger wrap-up
@@ -284,6 +285,16 @@ def main() -> int:
                 error="Error: Exceeded USD budget during assessment",
                 error_kind="cost_cap",
             )
+        elif assessment and "autonomy auth assessment" in text:
+            turn_done(
+                cost=0.0,
+                error=(
+                    "Mythos authentication is required. Run `claude auth login "
+                    "--console` in another terminal, select the Anthropic Console "
+                    "account/workspace with Mythos access, then retry in Berserker."
+                ),
+                error_kind="auth_required",
+            )
         elif assessment and "autonomy refuse assessment" in text:
             emit("refusal", category="cyber")
             emit("text_delta", text="assessment refused")
@@ -333,6 +344,16 @@ def main() -> int:
                 cost=max_budget or 0.05,
                 error="Error: Exceeded USD budget during work",
                 error_kind="cost_cap",
+            )
+        elif "autonomy auth work" in text or text.startswith("auth-required"):
+            turn_done(
+                cost=0.0,
+                error=(
+                    "Mythos authentication is required. Run `claude auth login "
+                    "--console` in another terminal, select the Anthropic Console "
+                    "account/workspace with Mythos access, then retry in Berserker."
+                ),
+                error_kind="auth_required",
             )
         elif "autonomy refuse work" in text:
             emit("refusal", category="cyber")

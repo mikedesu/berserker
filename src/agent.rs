@@ -224,6 +224,9 @@ pub enum StopReason {
     CostCap,
     /// The model refused the request. Surfaced, never rerouted.
     Refused,
+    /// Mythos rejected the stored Claude Code Console credential. The operator
+    /// must authenticate externally before retrying; no follow-up call is safe.
+    AuthRequired,
 }
 
 /// The result of a completed run.
@@ -241,8 +244,8 @@ pub struct RunOutcome {
 /// The result of a one-off text-only provider turn.
 ///
 /// Unlike a compaction summary, an autonomy assessment is a paid turn whose
-/// provider control signals must reach the outer driver. `CostCap` and
-/// `Refused` are terminal even though no tool-bearing [`RunOutcome`] was made.
+/// provider control signals must reach the outer driver. `CostCap`, `Refused`,
+/// and `AuthRequired` are terminal even though no tool-bearing [`RunOutcome`] was made.
 pub struct TextOutcome {
     pub content: String,
     pub usage: Usage,
@@ -257,6 +260,12 @@ pub struct TextOutcome {
 pub enum AgentError {
     #[error(transparent)]
     Provider(#[from] crate::provider::ProviderError),
+}
+
+impl AgentError {
+    pub fn is_auth_required(&self) -> bool {
+        matches!(self, AgentError::Provider(error) if error.is_auth_required())
+    }
 }
 
 /// The resolution of a single tool call within a step.
@@ -360,6 +369,9 @@ pub struct FoldReport {
     pub cost_usd: Option<f64>,
     pub cost_cap_usd: Option<f64>,
     pub cost_warning_percent: Option<u32>,
+    /// The summary request found that Mythos needs external authentication.
+    /// Callers must surface recovery guidance and make no follow-up request.
+    pub auth_required: bool,
 }
 
 #[derive(Default)]
@@ -369,6 +381,7 @@ struct SummaryOutcome {
     cost_usd: Option<f64>,
     cost_cap_usd: Option<f64>,
     cost_warning_percent: Option<u32>,
+    auth_required: bool,
 }
 
 #[derive(Default)]
@@ -378,6 +391,7 @@ struct FoldAttempt {
     cost_usd: Option<f64>,
     cost_cap_usd: Option<f64>,
     cost_warning_percent: Option<u32>,
+    auth_required: bool,
 }
 
 impl<P: Provider> Agent<P> {
@@ -554,6 +568,7 @@ impl<P: Provider> Agent<P> {
             cost_usd: summary.cost_usd,
             cost_cap_usd: summary.cost_cap_usd,
             cost_warning_percent: summary.cost_warning_percent,
+            auth_required: summary.auth_required,
         }
     }
 
@@ -584,7 +599,10 @@ impl<P: Provider> Agent<P> {
             Err(e) => {
                 crate::diagnostics::emit_provider_error(provider_kind, &e);
                 tracing::warn!(error = %e, "compaction summary request failed");
-                return SummaryOutcome::default();
+                return SummaryOutcome {
+                    auth_required: e.is_auth_required(),
+                    ..SummaryOutcome::default()
+                };
             }
         };
         crate::diagnostics::emit(
@@ -655,6 +673,7 @@ impl<P: Provider> Agent<P> {
                         cost_usd,
                         cost_cap_usd,
                         cost_warning_percent,
+                        auth_required: e.is_auth_required(),
                     };
                 }
             }
@@ -666,6 +685,7 @@ impl<P: Provider> Agent<P> {
             cost_usd,
             cost_cap_usd,
             cost_warning_percent,
+            auth_required: false,
         }
     }
 
@@ -741,6 +761,7 @@ impl<P: Provider> Agent<P> {
                     cost_usd: attempt.cost_usd,
                     cost_cap_usd: attempt.cost_cap_usd,
                     cost_warning_percent: attempt.cost_warning_percent,
+                    auth_required: attempt.auth_required,
                 }
             }
             None => FoldReport {
@@ -751,6 +772,7 @@ impl<P: Provider> Agent<P> {
                 cost_usd: attempt.cost_usd,
                 cost_cap_usd: attempt.cost_cap_usd,
                 cost_warning_percent: attempt.cost_warning_percent,
+                auth_required: attempt.auth_required,
             },
         }
     }
@@ -895,6 +917,18 @@ impl<P: Provider> Agent<P> {
                             sink.on_cost_warning(spent, cap, percent);
                         }
                     }
+                    if attempt.auth_required {
+                        let outcome = RunOutcome {
+                            final_text: String::new(),
+                            steps,
+                            stop: StopReason::AuthRequired,
+                            usage,
+                            cost_usd,
+                            refusal: None,
+                        };
+                        diagnose_outcome(&outcome);
+                        return Ok(outcome);
+                    }
                     if let Some((text, b, n)) = attempt.folded {
                         self.recorder.on_digest(
                             (b - 1) as i64,
@@ -989,12 +1023,36 @@ impl<P: Provider> Agent<P> {
                         Ok(stream) => stream,
                         Err(error) => {
                             crate::diagnostics::emit_provider_error(provider_kind, &error);
+                            if error.is_auth_required() {
+                                let outcome = RunOutcome {
+                                    final_text: String::new(),
+                                    steps,
+                                    stop: StopReason::AuthRequired,
+                                    usage,
+                                    cost_usd,
+                                    refusal: None,
+                                };
+                                diagnose_outcome(&outcome);
+                                return Ok(outcome);
+                            }
                             return Err(error.into());
                         }
                     }
                 }
                 Err(error) => {
                     crate::diagnostics::emit_provider_error(provider_kind, &error);
+                    if error.is_auth_required() {
+                        let outcome = RunOutcome {
+                            final_text: String::new(),
+                            steps,
+                            stop: StopReason::AuthRequired,
+                            usage,
+                            cost_usd,
+                            refusal: None,
+                        };
+                        diagnose_outcome(&outcome);
+                        return Ok(outcome);
+                    }
                     return Err(error.into());
                 }
             };
@@ -1011,6 +1069,24 @@ impl<P: Provider> Agent<P> {
                     Ok(event) => event,
                     Err(error) => {
                         crate::diagnostics::emit_provider_error(provider_kind, &error);
+                        if error.is_auth_required() {
+                            let partial = builder.build();
+                            if let Some(reported) = partial.usage {
+                                usage = add_usage(usage, reported);
+                                visible_usage = add_usage(visible_usage, reported);
+                                sink.on_usage(&visible_usage);
+                            }
+                            let outcome = RunOutcome {
+                                final_text: String::new(),
+                                steps,
+                                stop: StopReason::AuthRequired,
+                                usage,
+                                cost_usd,
+                                refusal: None,
+                            };
+                            diagnose_outcome(&outcome);
+                            return Ok(outcome);
+                        }
                         return Err(error.into());
                     }
                 };
@@ -1413,6 +1489,11 @@ impl<P: Provider> Agent<P> {
             .with_counts(Some(full.len()), Some(0), None)
             .with_fingerprints(system.as_bytes(), b"[]"),
         );
+        let mut out = String::new();
+        let mut usage = Usage::default();
+        let mut finish = FinishReason::Stop;
+        let mut cost_usd = None;
+        let mut refusal = None;
         let mut stream = match self
             .provider
             .chat_stream(&full, &[], ToolChoice::None)
@@ -1421,6 +1502,22 @@ impl<P: Provider> Agent<P> {
             Ok(stream) => stream,
             Err(error) => {
                 crate::diagnostics::emit_provider_error(provider_kind, &error);
+                if error.is_auth_required() {
+                    let outcome = TextOutcome {
+                        content: out,
+                        usage,
+                        stop: StopReason::AuthRequired,
+                        cost_usd,
+                        refusal,
+                    };
+                    crate::diagnostics::emit(
+                        crate::diagnostics::EventKind::Finish,
+                        crate::diagnostics::Fields::new()
+                            .with_stop(diagnostic_stop(outcome.stop))
+                            .with_usage(Some(&outcome.usage)),
+                    );
+                    return Ok(outcome);
+                }
                 return Err(error.into());
             }
         };
@@ -1431,16 +1528,16 @@ impl<P: Provider> Agent<P> {
                 crate::diagnostics::ProviderState::Streaming,
             ),
         );
-        let mut out = String::new();
-        let mut usage = Usage::default();
-        let mut finish = FinishReason::Stop;
-        let mut cost_usd = None;
-        let mut refusal = None;
+        let mut auth_required = false;
         while let Some(event) = stream.next().await {
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
                     crate::diagnostics::emit_provider_error(provider_kind, &error);
+                    if error.is_auth_required() {
+                        auth_required = true;
+                        break;
+                    }
                     return Err(error.into());
                 }
             };
@@ -1486,7 +1583,9 @@ impl<P: Provider> Agent<P> {
                 _ => {}
             }
         }
-        let stop = if finish == FinishReason::CostCap {
+        let stop = if auth_required {
+            StopReason::AuthRequired
+        } else if finish == FinishReason::CostCap {
             StopReason::CostCap
         } else if refusal.is_some() {
             StopReason::Refused
@@ -1789,6 +1888,7 @@ fn diagnostic_stop(reason: StopReason) -> crate::diagnostics::StopKind {
         StopReason::MaxSteps => crate::diagnostics::StopKind::MaxToolRounds,
         StopReason::CostCap => crate::diagnostics::StopKind::CostCap,
         StopReason::Refused => crate::diagnostics::StopKind::Refused,
+        StopReason::AuthRequired => crate::diagnostics::StopKind::AuthRequired,
     }
 }
 
@@ -1926,6 +2026,35 @@ mod tests {
             Ok(Box::pin(futures_util::stream::iter(
                 script.into_iter().map(Ok::<_, ProviderError>),
             )))
+        }
+    }
+
+    struct AuthProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Provider for AuthProvider {
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _choice: ToolChoice,
+        ) -> Result<EventStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(StreamEvent::Cost {
+                    spent_usd: 0.0,
+                    cap_usd: Some(50.0),
+                    warning_percent: None,
+                }),
+                Ok(StreamEvent::Usage(crate::provider::Usage {
+                    prompt_tokens: 7,
+                    completion_tokens: 5,
+                    total_tokens: 12,
+                    ..Default::default()
+                })),
+                Err(ProviderError::AuthRequired),
+            ])))
         }
     }
 
@@ -2507,6 +2636,91 @@ mod tests {
             "a refusal must not run tools"
         );
         assert_eq!(messages.len(), 1, "no partial refused turn is recorded");
+    }
+
+    #[tokio::test]
+    async fn auth_required_is_a_clean_stop_with_accounting_and_no_follow_up() {
+        crate::diagnostics::begin_test_capture();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            AuthProvider {
+                calls: calls.clone(),
+            },
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("do work")];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::AuthRequired);
+        assert_eq!(outcome.usage.total_tokens, 12);
+        assert_eq!(outcome.cost_usd, Some(0.0));
+        assert_eq!(messages.len(), 1, "failed auth turn is not persisted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no automatic retry");
+
+        let diagnostics = crate::diagnostics::take_test_events();
+        assert!(diagnostics.iter().any(|(kind, fields)| {
+            *kind == crate::diagnostics::EventKind::Error && fields["error_kind"] == "auth_required"
+        }));
+        assert!(diagnostics.iter().any(|(kind, fields)| {
+            *kind == crate::diagnostics::EventKind::Finish
+                && fields["stop_reason"] == "auth_required"
+        }));
+        let serialized = serde_json::to_string(&diagnostics).unwrap();
+        assert!(!serialized.contains("/login"));
+        assert!(!serialized.contains("claude auth"));
+    }
+
+    #[tokio::test]
+    async fn auth_required_assessment_is_terminal_with_accounting() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            AuthProvider {
+                calls: calls.clone(),
+            },
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let outcome = agent
+            .complete_text(&[Message::user("assess")])
+            .await
+            .unwrap();
+        assert_eq!(outcome.stop, StopReason::AuthRequired);
+        assert_eq!(outcome.usage.total_tokens, 12);
+        assert_eq!(outcome.cost_usd, Some(0.0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn auth_required_during_compaction_never_sends_the_work_request() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signals = super::CompactSignals::default();
+        signals.requested.store(true, Ordering::Relaxed);
+        let agent = Agent::new(
+            AuthProvider {
+                calls: calls.clone(),
+            },
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_keep(1)
+        .with_compact_signals(signals);
+        let mut messages = vec![
+            Message::user("old question with enough text to fold"),
+            Message::assistant("old answer with enough text to fold"),
+            Message::user("current request"),
+        ];
+        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::AuthRequired);
+        assert_eq!(outcome.usage.total_tokens, 12);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no work request after fold auth"
+        );
+        assert_eq!(messages.len(), 3);
     }
 
     #[tokio::test]

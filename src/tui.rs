@@ -2562,6 +2562,12 @@ pub async fn run<P: Provider>(
                             ),
                         );
                     }
+                    if o.stop == StopReason::AuthRequired {
+                        app.note(
+                            Role::Error,
+                            "Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry",
+                        );
+                    }
                     app.log_turn_end(Some(&o.usage));
                 }
                 TurnEnd::Cancelled => {
@@ -2606,7 +2612,13 @@ pub async fn run<P: Provider>(
                     // ===== HUNT MODE: the code-owned stop engine decides =====
                     // If the previous turn was the forced settlement write-up, the
                     // budget already tripped — stop now with that hit.
-                    if let Some(hit) = hunt_settle_hit.take() {
+                    if matches!(
+                        &turn_end,
+                        TurnEnd::Done(outcome) if outcome.stop == StopReason::AuthRequired
+                    ) {
+                        hunt_settle_hit = None;
+                        summary.terminal = Some(LoopTerminal::AuthRequired);
+                    } else if let Some(hit) = hunt_settle_hit.take() {
                         summary.terminal = Some(LoopTerminal::Exhausted(hit));
                     } else {
                         match &turn_end {
@@ -2709,6 +2721,10 @@ pub async fn run<P: Provider>(
                                                                 .as_deref()
                                                                 .unwrap_or("unspecified")
                                                         ),
+                                                    ),
+                                                    StopReason::AuthRequired => app.note(
+                                                        Role::Error,
+                                                        "assessment stopped: Mythos authentication required",
                                                     ),
                                                     StopReason::Done | StopReason::MaxSteps => {}
                                                 }
@@ -2935,6 +2951,9 @@ pub async fn run<P: Provider>(
                 let reason = match summary.terminal.as_ref() {
                     Some(LoopTerminal::Done) => "goal met".to_string(),
                     Some(LoopTerminal::Exhausted(hit)) => hit.describe().to_string(),
+                    Some(LoopTerminal::AuthRequired) => {
+                        "Mythos authentication required".to_string()
+                    }
                     Some(LoopTerminal::Blocked(r)) => r.clone(),
                     _ => "finished".to_string(),
                 };
@@ -3141,7 +3160,14 @@ pub async fn run<P: Provider>(
                                                     });
                                                 }
                                             }
-                                            report_compaction_tui(&r, &mut app);
+                                            if r.auth_required {
+                                                app.note(
+                                                    Role::Error,
+                                                    "Mythos authentication required — run `claude auth login --console` in another terminal, then retry",
+                                                );
+                                            } else {
+                                                report_compaction_tui(&r, &mut app);
+                                            }
                                         }
                                         None => {
                                             app.note(Role::Dim, "compaction canceled".to_string())
@@ -3346,6 +3372,12 @@ pub async fn run_mythos_chat(
                     if outcome.stop == StopReason::CostCap {
                         app.note(Role::Usage, "cost cap reached");
                     }
+                    if outcome.stop == StopReason::AuthRequired {
+                        app.note(
+                            Role::Error,
+                            "Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry",
+                        );
+                    }
                     if outcome.stop == StopReason::Done {
                         last_answer = Some(outcome.final_text);
                     }
@@ -3459,7 +3491,7 @@ fn chat_commands() -> Vec<SlashCommand> {
     slash::build_commands(&[])
         .into_iter()
         .filter_map(|mut cmd| match cmd.name.as_str() {
-            "clear" | "help" | "quit" => Some(cmd),
+            "clear" | "help" | "login" | "quit" => Some(cmd),
             "compact" => {
                 cmd.summary = "show how Mythos manages context".into();
                 Some(cmd)
@@ -3477,7 +3509,7 @@ fn mythos_chat_palette_contains_only_text_session_commands() {
             .iter()
             .map(|command| command.name.as_str())
             .collect::<Vec<_>>(),
-        ["help", "compact", "clear", "quit"]
+        ["help", "login", "compact", "clear", "quit"]
     );
 }
 
@@ -3638,6 +3670,7 @@ fn provider_stop_terminal(stop: StopReason, refusal: Option<&str>) -> Option<Loo
             "model refusal: {}",
             refusal.unwrap_or("unspecified")
         ))),
+        StopReason::AuthRequired => Some(LoopTerminal::AuthRequired),
         StopReason::Done | StopReason::MaxSteps => None,
     }
 }
@@ -3677,6 +3710,7 @@ fn diagnostic_loop_stop(terminal: &LoopTerminal) -> crate::diagnostics::StopKind
         LoopTerminal::Done => crate::diagnostics::StopKind::Done,
         LoopTerminal::Exhausted(BudgetHit::Cost) => crate::diagnostics::StopKind::CostCap,
         LoopTerminal::Exhausted(_) => crate::diagnostics::StopKind::Budget,
+        LoopTerminal::AuthRequired => crate::diagnostics::StopKind::AuthRequired,
         LoopTerminal::Blocked(reason) if reason.starts_with("model refusal:") => {
             crate::diagnostics::StopKind::Refused
         }
@@ -5328,6 +5362,7 @@ mod tests {
                 cost_usd: None,
                 cost_cap_usd: None,
                 cost_warning_percent: None,
+                auth_required: false,
             },
             &mut app,
         );
@@ -5662,6 +5697,10 @@ mod tests {
             provider_stop_terminal(StopReason::Refused, Some("cyber")),
             Some(LoopTerminal::Blocked("model refusal: cyber".to_string()))
         );
+        assert_eq!(
+            provider_stop_terminal(StopReason::AuthRequired, None),
+            Some(LoopTerminal::AuthRequired)
+        );
         assert_eq!(provider_stop_terminal(StopReason::Done, None), None);
         assert_eq!(provider_stop_terminal(StopReason::MaxSteps, None), None);
         assert_eq!(
@@ -5671,6 +5710,10 @@ mod tests {
         assert_eq!(
             diagnostic_loop_stop(&LoopTerminal::Exhausted(BudgetHit::Cost)),
             crate::diagnostics::StopKind::CostCap
+        );
+        assert_eq!(
+            diagnostic_loop_stop(&LoopTerminal::AuthRequired),
+            crate::diagnostics::StopKind::AuthRequired
         );
         assert_eq!(
             diagnostic_loop_stop(&LoopTerminal::Blocked("interrupted by operator".into())),
@@ -5955,6 +5998,23 @@ mod tests {
             with_commands("/goal").palette_run(),
             PaletteRun::Handled
         ));
+    }
+
+    #[test]
+    fn palette_login_is_local_guidance_and_clears_input() {
+        let mut app = with_commands("/login");
+        let before = app.conversation.len();
+        assert!(matches!(app.palette_run(), PaletteRun::Handled));
+        assert!(app.input_empty());
+        assert_eq!(app.conversation.len(), before + 1);
+        let note = app.conversation.last().unwrap();
+        assert!(matches!(note.kind, ConvKind::Activity(Role::Prompt)));
+        assert!(note.text.contains("claude auth login --console"));
+        assert!(
+            !app.conversation
+                .iter()
+                .any(|block| matches!(block.kind, ConvKind::User))
+        );
     }
 
     #[test]

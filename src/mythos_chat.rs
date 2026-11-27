@@ -166,7 +166,6 @@ impl MythosChat {
         } else {
             ToolChoice::Auto
         };
-        let mut events = self.provider.chat_stream(&request, &tools, choice).await?;
         let mut content = String::new();
         let mut usage = Usage::default();
         let mut inspection_usage = Usage::default();
@@ -177,11 +176,29 @@ impl MythosChat {
         let mut evidence = Vec::new();
         let mut denied_at_limit = false;
         let mut separate_text = false;
+        let mut events = match self.provider.chat_stream(&request, &tools, choice).await {
+            Ok(events) => events,
+            Err(error) if error.is_auth_required() => {
+                return self.finish_auth_required_turn(usage, cost_usd, 0);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let finish = loop {
             let mut finish = None;
             let mut calls = TurnBuilder::new();
             while let Some(event) = events.next().await {
-                match event? {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) if error.is_auth_required() => {
+                        return self.finish_auth_required_turn(
+                            usage,
+                            cost_usd,
+                            self.max_project_tool_calls - calls_left,
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                match event {
                     StreamEvent::Reasoning(text) => sink.on_reasoning(&text),
                     StreamEvent::Content(text) => {
                         if separate_text {
@@ -261,10 +278,21 @@ impl MythosChat {
                 ))];
                 wrap_up.extend(self.messages.iter().cloned());
                 wrap_up.push(Message::user(summary.to_string()));
-                events = self
+                events = match self
                     .provider
                     .chat_stream(&wrap_up, &[], ToolChoice::None)
-                    .await?;
+                    .await
+                {
+                    Ok(events) => events,
+                    Err(error) if error.is_auth_required() => {
+                        return self.finish_auth_required_turn(
+                            usage,
+                            cost_usd,
+                            self.max_project_tool_calls - calls_left,
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 separate_text = !content.is_empty();
                 continue;
             }
@@ -324,7 +352,17 @@ impl MythosChat {
             if reached_limit {
                 sink.on_tool_result("project files", "call limit reached, wrapping up", true);
             }
-            events = self.provider.continue_saved_chat(&results).await?;
+            events = match self.provider.continue_saved_chat(&results).await {
+                Ok(events) => events,
+                Err(error) if error.is_auth_required() => {
+                    return self.finish_auth_required_turn(
+                        usage,
+                        cost_usd,
+                        self.max_project_tool_calls - calls_left,
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            };
             separate_text = !content.is_empty();
         };
         let (stop, status) = match finish {
@@ -382,6 +420,33 @@ impl MythosChat {
             usage,
             cost_usd,
             refusal,
+        })
+    }
+
+    fn finish_auth_required_turn(
+        &mut self,
+        usage: Usage,
+        cost_usd: Option<f64>,
+        steps: usize,
+    ) -> Result<RunOutcome> {
+        ensure!(
+            self.store.finish_mythos_chat_turn(
+                &self.id,
+                self.revision,
+                SessionStatus::AuthRequired,
+                None,
+            )?,
+            "this chat changed elsewhere; reopen it with `berserker --mythos resume {}`",
+            self.id
+        );
+        self.revision += 1;
+        Ok(RunOutcome {
+            final_text: String::new(),
+            steps,
+            stop: StopReason::AuthRequired,
+            usage,
+            cost_usd,
+            refusal: None,
         })
     }
 
@@ -481,6 +546,33 @@ mod tests {
             [0.0001, 0.0001]
         );
         resumed.close().await;
+    }
+
+    #[tokio::test]
+    async fn auth_required_turn_is_not_committed_and_recovers_in_place() {
+        let store = Store::open_memory().unwrap();
+        let mut chat = MythosChat::create(fixture(&store), store.clone()).unwrap();
+        let id = chat.id().to_string();
+        let outcome = chat.turn("auth-required", &mut Quiet).await.unwrap();
+        assert_eq!(outcome.stop, StopReason::AuthRequired);
+        assert_eq!(outcome.usage.total_tokens, 12);
+        assert_eq!(outcome.cost_usd, Some(0.0));
+        assert!(chat.messages().is_empty());
+        assert_eq!(store.message_count(&id).unwrap(), 0);
+        assert_eq!(
+            store.load_meta(&id).unwrap().unwrap().status,
+            SessionStatus::AuthRequired
+        );
+
+        let recovered = chat.turn("after-auth", &mut Quiet).await.unwrap();
+        assert_eq!(recovered.stop, StopReason::Done);
+        assert_eq!(recovered.final_text, "hello");
+        assert_eq!(store.message_count(&id).unwrap(), 2);
+        assert_eq!(
+            store.load_meta(&id).unwrap().unwrap().status,
+            SessionStatus::Done
+        );
+        chat.close().await;
     }
 
     #[tokio::test]
