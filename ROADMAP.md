@@ -1794,13 +1794,14 @@ SQLite spend ledger and offline `berserker spend`, 50/80 warnings (display + Tel
 `CostCap` stops with no settlement turn, surfaced refusals with no reroute, and `--effort`.
 The operator's live cap and ledger checks passed. Refusal handling has offline coverage.
 
-**★ STATUS 2026-11-19: Slice 7e-iv and its project-read follow-up are committed
-(`38247e3`, `9e893e1`); Slice 7e-v is built and uncommitted.** Saved Mythos chat,
+**★ STATUS 2026-11-27: Slice 7e-iv and its project-read follow-up are committed
+(`38247e3`, `9e893e1`); Slice 7e-v is committed (`ec791c9`); the Slice 7e-vi baseline is committed
+(`9a777a2`); and its D9 hardening line through D9k is committed and installed (`5b94861`).** Saved Mythos chat,
 resume, interruption, project source reads, and call-limit summarization passed live. Packaging now
 installs the locked bridge environment, the sidecar has a least-privilege secret-free process
 environment, and the Agent SDK exception/safety posture is documented. Full offline checks and a
-temporary-prefix install passed. Slice 7e-vi is the required next feature: enable and prove Mythos
-`hunt`/`loop`/`schedule run`, autonomy resume, then run a capped real-bounty acceptance session.
+real-prefix install passed. Mythos `hunt`/`loop`/`schedule run` and autonomy resume have offline
+coverage; the remaining Slice 7e-vi gate is the capped operator-run real-bounty acceptance session.
 
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
@@ -2349,8 +2350,10 @@ first; only the calls used in `repl.py` are verified.
         fmt, clippy `-D warnings`, deterministic fake-sidecar assessment smoke; no live call.)*
 
   **7e-vi-d — operator acceptance (live, operator-run).**
-  - [ ] Install/package the completed slice, then run a real authorized bug-bounty hunt with an
-        explicit per-run cost cap. Confirm useful tool-driven progress, PARK behavior where
+  - [x] Install/package the completed slice. D9h-D9k were committed as `5b94861` and installed on
+        2026-11-27; installed binary and auth-helper checksums matched their source artifacts.
+  - [ ] Run a real authorized bug-bounty hunt with an explicit per-run cost cap. Confirm useful
+        tool-driven progress, PARK behavior where
         applicable, Telegram end state, interruption, and `--mythos resume <id>` continuation;
         record the spend and outcome. This is the full setup test the operator intends to perform.
   - [ ] Run that acceptance hunt with a dedicated `CLAUDE_CONFIG_DIR` logged into the Console
@@ -2919,8 +2922,8 @@ first; only the calls used in `repl.py` are verified.
   Python bridge tests passed; fmt, all-target clippy `-D warnings`, release build, and diff checks
   are clean. No live or paid model call was performed during implementation.
 
-  **7e-vi-d9h - repeatable isolated Mythos credential refresh - ✅ DONE (uncommitted,
-  2026-11-27).** D9g correctly
+  **7e-vi-d9h - repeatable isolated Mythos credential refresh - ✅ DONE (committed as `5b94861`,
+  installed, 2026-11-27).** D9g correctly
   turns the SDK's logged-out response into a recoverable typed stop, but its recovery text assumed
   that `claude auth login --console` and Berserker read the same Claude profile. The operator's
   `bsk-mythos` launcher deliberately sets
@@ -2943,7 +2946,7 @@ first; only the calls used in `repl.py` are verified.
   refusal without destination mutation. 557 library + 35 binary + 46 Python bridge tests passed;
   helper syntax/integration, fmt, all-target clippy `-D warnings`, and diff checks are clean.
 
-  **7e-vi-d9i - `/skills` navigable TUI browser - ✅ DONE (uncommitted, installed,
+  **7e-vi-d9i - `/skills` navigable TUI browser - ✅ DONE (committed as `5b94861`, installed,
   2026-11-27).** Live acceptance found
   that loaded skills are discoverable, but submitting `/skills` renders the full catalog as local
   conversation notes. The general `/` autocomplete popup exists, yet `/skills` does not enter it,
@@ -2967,7 +2970,7 @@ first; only the calls used in `repl.py` are verified.
   checksum verification, and diff checks are clean. No live or paid model call was made.
 
   **7e-vi-d9j - truthful live context/I/O accounting and SDK-response deduplication - ✅ DONE
-  (uncommitted, 2026-11-27).** Live acceptance in diagnostic run
+  (committed as `5b94861`, installed, 2026-11-27).** Live acceptance in diagnostic run
   `00000000-0000-0000-0000-000000000006`, session
   `00000000-0000-0000-0000-000000000007`, showed a stable/rising context total beside an
   apparently random output count: for example, successive top-level Mythos responses reported
@@ -3013,7 +3016,7 @@ first; only the calls used in `repl.py` are verified.
   live or paid model call was performed.
 
   **7e-vi-d9k - command-scoped catastrophic-`rm` guard and visible blocked-command context - ✅ DONE
-  (uncommitted, 2026-11-27; release-built, not installed).** The same live run produced a policy refusal at tool round 29,
+  (committed as `5b94861`, installed, 2026-11-27).** The same live run produced a policy refusal at tool round 29,
   call fingerprint `sha256:1b6d364beb8c47f9`: `recursive force-remove of a root/home path`. The
   persisted shell call actually began
   `cd /tmp/rns-fix && rm -rf new-all && ./runall.sh ...`; its deletion target resolves under `/tmp`
