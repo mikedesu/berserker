@@ -1702,6 +1702,114 @@ of improvements that are real but not blocking v1.0 — most were deferred as ex
 focused, plan-first slice when it earns priority; keep this list the catch-all so
 nothing is lost. *(Added 2026-10-25.)*
 
+**NEXT — Slice 7f — pre-remote repository sanitization + clean publication history.**
+*(Plan recorded 2026-11-27; no sanitization or history rewrite has started.)* No remote exists yet.
+This slice is now the next unit of work and blocks creating or pushing a remote; the outstanding
+Slice 7e-vi-d live acceptance hunt remains open but is not part of this cleanup.
+
+**Goal:** produce a tree and reachable Git history that are safe to place on a potentially public
+remote without publishing credentials, personal identity dossiers, workstation-specific details,
+private hunt artifacts, account/billing observations, or operational session identifiers. Preserve
+runtime behavior and meaningful regression coverage; synthetic fixtures must retain the parser and
+redaction shapes that the original incidents exercised.
+
+**Read-only audit baseline (2026-11-27):**
+
+- 89 reachable commits, one branch (`master`), no tags/remotes/extra refs, and no unreachable
+  objects. `HANDOFF.md` is ignored and has never been tracked.
+- A no-verification TruffleHog pass over all reachable history found no live credential. Its only
+  candidate was a reserved-domain URI fixture. Independent format scans found only synthetic
+  API-key/JWT/workspace/email fixtures in tests; file emails use reserved example domains, and the
+  commit email is privacy-preserving. No candidate was sent to an external verifier.
+- Publication blockers remain: a tracked self-OSINT identity dossier; real workstation usernames
+  and checkout paths; verbatim captured hunt commands, program/artifact names, and seven real
+  diagnostic/session UUIDs; account-credit/entitlement observations; and an identifying author
+  name. Existing ignores cover normal runtime databases, sessions, evidence, captures, logs, local
+  config, and key/token files but do not cover every common credential/capture format.
+
+**Operator decisions at slice start (recommended defaults):**
+
+1. Treat the destination as **public-safe**, even if the first remote will be private.
+2. Keep intentional `berserker`/`evildojo` project branding and the public project link, but remove
+   the legal-name/location/account-linkage dossier and nonessential personal handles. Decide
+   explicitly whether the identifying Git author name is intentional attribution or should be
+   rewritten; the email does not currently need remediation.
+3. Keep Mythos functionality and generic setup documentation, but remove real account balances,
+   entitlement provenance, live credential observations, run identifiers, and discovery narrative.
+   Confirm separately whether closed-model codenames/auth-routing implementation details may be
+   public; do not silently decide that boundary during mechanical cleanup.
+4. Prefer a reviewed **fresh publication root** after making a private, mode-`0600` local Git bundle
+   outside the repository. This is simpler and more reliable than trying to replace sensitive text
+   across 89 evolving commits. If preserving public commit history is required, use a deliberate
+   `git filter-repo` plan instead. Do not rewrite history until the sanitized current tree is
+   reviewed and the operator approves the chosen strategy.
+
+**Current-tree sanitization:**
+
+- [ ] Remove `the removed personal dossier` from the publication tree. Keep any private archival
+      copy outside the repository only if the operator asks; do not move it into another tracked
+      folder.
+- [ ] Replace real workstation/user paths and personal fixture names with stable neutral paths
+      (`/home/alice`, `/work/project`, reserved domains, synthetic handles) across docs, comments,
+      source tests, and examples. Preserve path-boundary and redaction semantics.
+- [ ] Replace the D9f/D9k verbatim live-hunt parser fixtures with structurally equivalent synthetic
+      commands: retain quoting, heredocs, substitutions, redirects, delayed `/` text, wrappers,
+      option boundaries, and command length, while removing the operator username, bounty tree,
+      program name, artifact labels, and local skill checkout. Rename/update claims that the private
+      command remains verbatim.
+- [ ] Sanitize `ROADMAP.md`: remove or generalize real diagnostic/session UUIDs, private program and
+      PoC paths, exact account-credit balances, entitlement/account observations, and personal
+      checkout locations. Preserve engineering causes, decisions, test evidence, commit hashes, and
+      non-sensitive acceptance outcomes.
+- [ ] Generalize machine-derived documentation (`docs/berserker-cli-surface.md`, prior-art notes,
+      Telegram design notes) so examples use `$HOME`, repository-relative paths, or neutral fixtures.
+- [ ] Review credential-handling artifacts (`scripts/mythos-probe.sh`, `bsk-mythos-auth`, bridge
+      setup/docs) for publication necessity and safe behavior. Source that reads credentials is not
+      itself a leaked credential, but account-specific probes or obsolete discovery helpers should
+      not ship merely because their values are indirect.
+- [ ] Inventory every remaining intentional identity/vendor/program reference and record why it is
+      public-safe. Fail the slice on unexplained operator handles, legal/location data, real target
+      names, real run IDs, or local absolute paths.
+
+**Prevent recurrence:**
+
+- [ ] Harden `.gitignore` for specific credential and capture surfaces without hiding ordinary
+      source fixtures: Claude state directories/files, `.netrc`, `.npmrc`, `.pypirc`, `.envrc`,
+      `.direnv/`, service-account/credential JSON names, private keystores (`.p8`, `.p12`, `.pfx`,
+      `.jks`, `.keystore`), and HAR/PCAP captures. Keep the existing runtime-data exclusions.
+- [ ] Add a repeatable, value-redacting pre-publication audit command or documented checklist that
+      scans the tracked tree, every ref intended for publication, commit metadata/messages, and
+      suspicious filenames. It must never print raw candidates or perform online verification.
+- [ ] Document that a future remote is added only after the clean-history rescan; do not add a
+      remote, push, upload a bundle, or enable external CI as an incidental part of this slice.
+
+**History boundary and validation:**
+
+- [ ] After operator approval, create the private local backup, build the chosen clean publication
+      history, and prove that only intended refs would be pushed. Do not delete the original local
+      history until the new history is verified and the operator separately requests removal.
+- [ ] Rescan the final publication history with TruffleHog in no-verification mode plus independent
+      patterns for provider tokens, private keys/JWTs, workspace IDs, auth headers/userinfo URLs,
+      emails, UUIDs, absolute user paths, bounty-platform/program paths, and credential assignments.
+      Review every result; a scanner exit code alone is not acceptance.
+- [ ] Assert prohibited private markers are absent from every published blob and commit message;
+      inspect author/committer identity per the attribution decision; enumerate refs, large/binary
+      blobs, historical filenames, and reserved-domain fixtures; confirm ignored local state is not
+      tracked.
+- [ ] Run `git diff --check`, Rust fmt/clippy/full tests, Python bridge tests, auth-helper integration,
+      and shell syntax checks after fixture changes. Re-run the redaction/policy tests most directly
+      affected and confirm synthetic replacements still exercise the original security boundaries.
+- [ ] Review the final diff and sanitized history before any remote is configured. Record the clean
+      root/rewrite commit, scan commands and redacted result counts, intentional retained identity
+      surface, and any locally retained private archive in `ROADMAP.md` without recording its secret
+      contents or credential-bearing path.
+
+**Done when:** the reviewed publication tree and every ref intended for the future remote contain no
+live secret, identity dossier, real target/program artifact, account-specific balance/entitlement
+observation, operational UUID, or workstation-specific path; only explicitly approved branding and
+attribution remain; all affected tests and offline quality gates pass; a second full-history scan is
+clean or contains only documented synthetic fixtures; and no remote has yet been added or pushed.
+
 - **TUI / UX polish:** input **history** (↑/↓ recall); a Running **spinner**; a
   runtime "activate redaction now" **hotkey** (the sticky `activate()` seam already
   exists); markdown per-block caching for long answers; code syntax highlighting;
