@@ -115,8 +115,9 @@ impl Approver for DenyingApprover {
 /// * **write confinement** — `write_file`/`edit_file` inside the workspace root
 ///   run silently; outside the root they need an operator-approved whitelist
 ///   entry (per exact file, never a directory), otherwise `Ask`.
-/// * **catastrophic `shell` guard** — a coarse argv denylist refuses a handful
-///   of unrecoverable commands.
+/// * **catastrophic `shell` guard** — a command-scoped lexical denylist refuses a
+///   handful of unrecoverable commands without borrowing argv from inert data or
+///   another command in the script.
 ///
 /// **No scope gate on network access** (operator decision, 2026-10-23): the
 /// operator asserts authorization, and `shell` can already run `curl` to any
@@ -257,7 +258,8 @@ impl Authorizer for EngagementPolicy {
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if let Some(reason) = catastrophic(command) {
+                let shell = analyze_shell(command);
+                if let Some(reason) = shell.catastrophic {
                     return Decision::deny(format!("refused catastrophic command: {reason}"));
                 }
                 // Outward-action gate (unattended autonomy only): an autonomous
@@ -280,7 +282,7 @@ impl Authorizer for EngagementPolicy {
                 // unavailable — Landlock (Slice 5j) is the real, airtight enforcement. Coarse
                 // by design; the catastrophic floor applies here too.
                 let home = std::env::var_os("HOME").map(PathBuf::from);
-                for raw in shell_write_targets(command) {
+                for raw in shell.write_targets {
                     let expanded = match &home {
                         Some(h) => expand_home(&raw, h),
                         None => raw,
@@ -324,54 +326,12 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// A tiny, high-precision denylist of unrecoverable shell commands. Returns the
-/// reason if `command` matches. Coarse by design — it catches the classic
-/// footguns, not every possible phrasing.
+/// reason if `command` matches. Destructive programs are inspected one lexical
+/// command at a time by the quote/heredoc/substitution-aware shell scanner below,
+/// so flags or protected operands in unrelated commands and inert data cannot be
+/// combined into an invented denial.
 pub fn catastrophic(command: &str) -> Option<String> {
-    // Fork bomb, whitespace-insensitive.
-    if command.replace([' ', '\t'], "").contains(":(){:|:&};:") {
-        return Some("fork bomb".into());
-    }
-
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let first = tokens.first().copied().unwrap_or("");
-
-    // rm -rf of a root/home path.
-    if tokens.contains(&"rm") {
-        let flags: Vec<&str> = tokens
-            .iter()
-            .copied()
-            .filter(|t| t.starts_with('-'))
-            .collect();
-        let recursive = flags.iter().any(|t| t.contains('r') || *t == "--recursive");
-        let force = flags.iter().any(|t| t.contains('f') || *t == "--force");
-        const DANGER: &[&str] = &["/", "/*", "~", "~/", "$HOME", "$HOME/", "/root", "/home"];
-        if recursive && force && tokens.iter().any(|t| DANGER.contains(t)) {
-            return Some("recursive force-remove of a root/home path".into());
-        }
-    }
-
-    if first.starts_with("mkfs") {
-        return Some("filesystem format (mkfs)".into());
-    }
-    // dd writing to a real device node — the harmless pseudo-devices are fine.
-    if first == "dd" {
-        const SAFE_DEVS: &[&str] = &[
-            "null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "fd",
-            "pts", "ptmx",
-        ];
-        let to_real_device = tokens
-            .iter()
-            .filter_map(|t| t.strip_prefix("of=/dev/"))
-            .any(|dev| {
-                let name = dev.split('/').next().unwrap_or(dev);
-                !SAFE_DEVS.contains(&name)
-            });
-        if to_real_device {
-            return Some("dd to a device".into());
-        }
-    }
-
-    None
+    analyze_shell(command).catastrophic
 }
 
 /// A tiny, high-precision denylist of **catastrophic write targets**: system
@@ -483,15 +443,30 @@ pub fn outward_action(command: &str) -> Option<String> {
 /// parser: dynamically constructed targets and unmodelled tools remain the kernel
 /// sandbox's job. The caller resolves and normalizes each returned path.
 pub fn shell_write_targets(command: &str) -> Vec<String> {
-    let mut targets: Vec<String> = Vec::new();
-    scan_shell_write_targets(command, 0, &mut targets);
-    targets
+    analyze_shell(command).write_targets
 }
 
 /// Recursion and body-size limits keep adversarial nesting from turning the policy
 /// pass into unbounded work. Normal tool calls are far below these ceilings.
 const MAX_SHELL_LEX_DEPTH: usize = 16;
 const MAX_NESTED_SHELL_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct ShellAnalysis {
+    write_targets: Vec<String>,
+    catastrophic: Option<String>,
+}
+
+fn analyze_shell(script: &str) -> ShellAnalysis {
+    let mut analysis = ShellAnalysis::default();
+    // Fork bomb, whitespace-insensitive. Keep this legacy floor independent of
+    // ordinary command words; the scoped scanner below owns program/argv checks.
+    if script.replace([' ', '\t'], "").contains(":(){:|:&};:") {
+        analysis.catastrophic = Some("fork bomb".into());
+    }
+    scan_shell(script, 0, &mut analysis);
+    analysis
+}
 
 #[derive(Debug, Default)]
 struct LexicalCommand {
@@ -529,7 +504,7 @@ enum RedirectKind {
     Heredoc { strip_tabs: bool },
 }
 
-fn scan_shell_write_targets(script: &str, depth: usize, targets: &mut Vec<String>) {
+fn scan_shell(script: &str, depth: usize, analysis: &mut ShellAnalysis) {
     if depth > MAX_SHELL_LEX_DEPTH || (depth > 0 && script.len() > MAX_NESTED_SHELL_BYTES) {
         return;
     }
@@ -542,9 +517,9 @@ fn scan_shell_write_targets(script: &str, depth: usize, targets: &mut Vec<String
         match script.as_bytes()[index] {
             b' ' | b'\t' | b'\r' => index += 1,
             b'\n' => {
-                finish_lexical_command(&mut command, &mut line_heredocs, targets);
+                finish_lexical_command(&mut command, &mut line_heredocs, analysis);
                 index += 1;
-                consume_heredocs(script, &mut index, &mut line_heredocs, depth, targets);
+                consume_heredocs(script, &mut index, &mut line_heredocs, depth, analysis);
             }
             // At a word boundary `#` starts a shell comment. A `#` inside a word is
             // consumed by `parse_shell_word` and remains ordinary data.
@@ -556,20 +531,20 @@ fn scan_shell_write_targets(script: &str, depth: usize, targets: &mut Vec<String
             // Process substitutions are words, not redirects, and their bodies are
             // active shell programs.
             b'<' | b'>' if script[index + 1..].starts_with('(') => {
-                let word = parse_shell_word(script, &mut index, depth, targets);
+                let word = parse_shell_word(script, &mut index, depth, analysis);
                 if !word.text.is_empty() {
                     command.words.push(word.text);
                 }
             }
             b'<' | b'>' | b'&' if redirect_operator(script, index).is_some() => {
-                parse_redirection(script, &mut index, depth, &mut command, targets, None);
+                parse_redirection(script, &mut index, depth, &mut command, analysis, None);
             }
             b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' => {
-                finish_lexical_command(&mut command, &mut line_heredocs, targets);
+                finish_lexical_command(&mut command, &mut line_heredocs, analysis);
                 index += separator_len(script, index);
             }
             _ => {
-                let word = parse_shell_word(script, &mut index, depth, targets);
+                let word = parse_shell_word(script, &mut index, depth, analysis);
                 if word.text.is_empty() && !word.quoted {
                     // Defensive progress for malformed input.
                     index += char_len_at(script, index);
@@ -587,7 +562,7 @@ fn scan_shell_write_targets(script: &str, depth: usize, targets: &mut Vec<String
                         &mut index,
                         depth,
                         &mut command,
-                        targets,
+                        analysis,
                         Some(&word.text),
                     );
                 } else {
@@ -597,15 +572,18 @@ fn scan_shell_write_targets(script: &str, depth: usize, targets: &mut Vec<String
         }
     }
 
-    finish_lexical_command(&mut command, &mut line_heredocs, targets);
+    finish_lexical_command(&mut command, &mut line_heredocs, analysis);
 }
 
 fn finish_lexical_command(
     command: &mut LexicalCommand,
     line_heredocs: &mut Vec<QueuedHeredoc>,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
 ) {
-    collect_command_write_targets(&command.words, targets);
+    collect_command_write_targets(&command.words, &mut analysis.write_targets);
+    if analysis.catastrophic.is_none() {
+        analysis.catastrophic = catastrophic_lexical_command(&command.words);
+    }
     let shell_program = shell_interpreter_reads_stdin(&command.words);
     // Shells execute only the final heredoc redirected to stdin as their program.
     // Earlier stdin heredocs and heredocs for other fds are still read/expanded by
@@ -660,6 +638,192 @@ fn executable_word_index(words: &[String]) -> Option<usize> {
         .position(|word| !is_assignment_word(word.as_str()))
 }
 
+/// Find the program a lexical command will execute after the transparent wrappers
+/// the guard supports. Wrapper parsing is deliberately small and deterministic:
+/// unfamiliar/dynamic forms are left to the kernel sandbox rather than guessed.
+fn guarded_program_index(words: &[String]) -> Option<usize> {
+    let mut index = executable_word_index(words)?;
+    loop {
+        let bin = words[index].rsplit('/').next().unwrap_or(&words[index]);
+        match bin {
+            "command" => {
+                index += 1;
+                while let Some(word) = words.get(index) {
+                    if word == "--" {
+                        index += 1;
+                        break;
+                    }
+                    if matches!(word.as_str(), "-v" | "-V") {
+                        // `command -v/-V name` queries a name; it does not run it.
+                        return None;
+                    }
+                    if word.starts_with('-') {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "env" => {
+                index += 1;
+                while let Some(word) = words.get(index) {
+                    if word == "--" {
+                        index += 1;
+                        break;
+                    }
+                    if is_assignment_word(word) {
+                        index += 1;
+                        continue;
+                    }
+                    if matches!(
+                        word.as_str(),
+                        "-u" | "--unset"
+                            | "-C"
+                            | "--chdir"
+                            | "--block-signal"
+                            | "--default-signal"
+                            | "--ignore-signal"
+                    ) {
+                        index = index.saturating_add(2);
+                        continue;
+                    }
+                    if word == "-S" || word == "--split-string" {
+                        // This option constructs argv from a string. Do not pretend
+                        // the static wrapper parser can safely interpret it.
+                        return None;
+                    }
+                    if word.starts_with('-') || word.starts_with("--") {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "sudo" => {
+                index += 1;
+                while let Some(word) = words.get(index) {
+                    if word == "--" {
+                        index += 1;
+                        break;
+                    }
+                    if is_assignment_word(word) {
+                        index += 1;
+                        continue;
+                    }
+                    if matches!(
+                        word.as_str(),
+                        "-u" | "--user"
+                            | "-g"
+                            | "--group"
+                            | "-h"
+                            | "--host"
+                            | "-p"
+                            | "--prompt"
+                            | "-r"
+                            | "--role"
+                            | "-t"
+                            | "--type"
+                            | "-C"
+                            | "--chdir"
+                    ) {
+                        index = index.saturating_add(2);
+                        continue;
+                    }
+                    if word.starts_with('-') {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return Some(index),
+        }
+        if index >= words.len() {
+            return None;
+        }
+    }
+}
+
+fn catastrophic_lexical_command(words: &[String]) -> Option<String> {
+    let command_index = guarded_program_index(words)?;
+    let bin = words[command_index]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&words[command_index]);
+    let args = &words[command_index + 1..];
+
+    if bin == "rm" {
+        let mut options = true;
+        let mut recursive = false;
+        let mut force = false;
+        let mut dangerous_operand = false;
+
+        for word in args {
+            if options && word == "--" {
+                options = false;
+                continue;
+            }
+            if options && word == "--recursive" {
+                recursive = true;
+                continue;
+            }
+            if options && word == "--force" {
+                force = true;
+                continue;
+            }
+            if options
+                && let Some(flags) = word.strip_prefix('-')
+                && !flags.is_empty()
+                && !flags.starts_with('-')
+            {
+                recursive |= flags.contains('r');
+                force |= flags.contains('f');
+                continue;
+            }
+            dangerous_operand |= matches!(
+                word.as_str(),
+                "/" | "/*"
+                    | "~"
+                    | "~/"
+                    | "$HOME"
+                    | "$HOME/"
+                    | "/root"
+                    | "/root/"
+                    | "/home"
+                    | "/home/"
+            );
+        }
+
+        if recursive && force && dangerous_operand {
+            return Some("recursive force-remove of a root/home path".into());
+        }
+    }
+
+    if bin.starts_with("mkfs") {
+        return Some("filesystem format (mkfs)".into());
+    }
+
+    // dd writing to a real device node — the harmless pseudo-devices are fine.
+    if bin == "dd" {
+        const SAFE_DEVS: &[&str] = &[
+            "null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "fd",
+            "pts", "ptmx",
+        ];
+        let to_real_device = args
+            .iter()
+            .filter_map(|word| word.strip_prefix("of=/dev/"))
+            .any(|dev| {
+                let name = dev.split('/').next().unwrap_or(dev);
+                !SAFE_DEVS.contains(&name)
+            });
+        if to_real_device {
+            return Some("dd to a device".into());
+        }
+    }
+
+    None
+}
+
 fn is_assignment_word(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
@@ -680,7 +844,7 @@ fn parse_redirection(
     index: &mut usize,
     depth: usize,
     command: &mut LexicalCommand,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
     explicit_fd: Option<&str>,
 ) {
     let Some((kind, length)) = redirect_operator(script, *index) else {
@@ -692,16 +856,16 @@ fn parse_redirection(
     if *index >= script.len() || script.as_bytes()[*index] == b'\n' {
         return;
     }
-    let word = parse_shell_word(script, index, depth, targets);
+    let word = parse_shell_word(script, index, depth, analysis);
     if word.text.is_empty() {
         return;
     }
 
     match kind {
-        RedirectKind::Output | RedirectKind::ReadWrite => targets.push(word.text),
+        RedirectKind::Output | RedirectKind::ReadWrite => analysis.write_targets.push(word.text),
         RedirectKind::OutputOrDup => {
             if word.text != "-" && !word.text.bytes().all(|byte| byte.is_ascii_digit()) {
-                targets.push(word.text);
+                analysis.write_targets.push(word.text);
             }
         }
         RedirectKind::Input => {}
@@ -761,7 +925,7 @@ fn parse_shell_word(
     script: &str,
     index: &mut usize,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
 ) -> ParsedShellWord {
     let mut text = String::new();
     let mut quoted = false;
@@ -803,17 +967,17 @@ fn parse_shell_word(
             b'"' => {
                 quoted = true;
                 *index += 1;
-                parse_double_quoted(script, index, depth, targets, &mut text);
+                parse_double_quoted(script, index, depth, analysis, &mut text);
             }
-            b'`' => parse_backtick_substitution(script, index, depth, targets, &mut text),
+            b'`' => parse_backtick_substitution(script, index, depth, analysis, &mut text),
             b'$' if script[*index..].starts_with("$((") => {
-                parse_arithmetic_expansion(script, index, depth, targets, &mut text);
+                parse_arithmetic_expansion(script, index, depth, analysis, &mut text);
             }
             b'$' if script[*index..].starts_with("$(") => {
-                parse_command_substitution(script, index, depth, targets, &mut text);
+                parse_command_substitution(script, index, depth, analysis, &mut text);
             }
             b'<' | b'>' if script[*index + 1..].starts_with('(') => {
-                parse_process_substitution(script, index, depth, targets, &mut text);
+                parse_process_substitution(script, index, depth, analysis, &mut text);
             }
             _ => push_char_at(script, index, &mut text),
         }
@@ -826,7 +990,7 @@ fn parse_double_quoted(
     script: &str,
     index: &mut usize,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     while *index < script.len() {
@@ -845,12 +1009,12 @@ fn parse_double_quoted(
                     push_char_at(script, index, text);
                 }
             }
-            b'`' => parse_backtick_substitution(script, index, depth, targets, text),
+            b'`' => parse_backtick_substitution(script, index, depth, analysis, text),
             b'$' if script[*index..].starts_with("$((") => {
-                parse_arithmetic_expansion(script, index, depth, targets, text);
+                parse_arithmetic_expansion(script, index, depth, analysis, text);
             }
             b'$' if script[*index..].starts_with("$(") => {
-                parse_command_substitution(script, index, depth, targets, text);
+                parse_command_substitution(script, index, depth, analysis, text);
             }
             _ => push_char_at(script, index, text),
         }
@@ -861,12 +1025,12 @@ fn parse_command_substitution(
     script: &str,
     index: &mut usize,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let open = *index + 1;
     if let Some(close) = matching_paren(script, open) {
-        scan_shell_write_targets(&script[open + 1..close], depth + 1, targets);
+        scan_shell(&script[open + 1..close], depth + 1, analysis);
         text.push_str("$()");
         *index = close + 1;
     } else {
@@ -879,12 +1043,12 @@ fn parse_arithmetic_expansion(
     script: &str,
     index: &mut usize,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let open = *index + 1;
     if let Some(close) = matching_paren(script, open) {
-        scan_active_expansions(&script[open + 1..close], depth + 1, targets);
+        scan_active_expansions(&script[open + 1..close], depth + 1, analysis);
         text.push_str("$(())");
         *index = close + 1;
     } else {
@@ -897,13 +1061,13 @@ fn parse_process_substitution(
     script: &str,
     index: &mut usize,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let prefix = script.as_bytes()[*index] as char;
     let open = *index + 1;
     if let Some(close) = matching_paren(script, open) {
-        scan_shell_write_targets(&script[open + 1..close], depth + 1, targets);
+        scan_shell(&script[open + 1..close], depth + 1, analysis);
         text.push(prefix);
         text.push_str("()");
         *index = close + 1;
@@ -917,12 +1081,12 @@ fn parse_backtick_substitution(
     script: &str,
     index: &mut usize,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let start = *index + 1;
     if let Some(close) = matching_backtick(script, start) {
-        scan_shell_write_targets(&script[start..close], depth + 1, targets);
+        scan_shell(&script[start..close], depth + 1, analysis);
         text.push_str("``");
         *index = close + 1;
     } else {
@@ -1002,7 +1166,7 @@ fn matching_backtick(script: &str, mut index: usize) -> Option<usize> {
     None
 }
 
-fn scan_active_expansions(body: &str, depth: usize, targets: &mut Vec<String>) {
+fn scan_active_expansions(body: &str, depth: usize, analysis: &mut ShellAnalysis) {
     if depth > MAX_SHELL_LEX_DEPTH || body.len() > MAX_NESTED_SHELL_BYTES {
         return;
     }
@@ -1012,15 +1176,15 @@ fn scan_active_expansions(body: &str, depth: usize, targets: &mut Vec<String>) {
             b'\\' => index = skip_escaped_char(body, index),
             b'`' => {
                 let mut ignored = String::new();
-                parse_backtick_substitution(body, &mut index, depth, targets, &mut ignored);
+                parse_backtick_substitution(body, &mut index, depth, analysis, &mut ignored);
             }
             b'$' if body[index..].starts_with("$((") => {
                 let mut ignored = String::new();
-                parse_arithmetic_expansion(body, &mut index, depth, targets, &mut ignored);
+                parse_arithmetic_expansion(body, &mut index, depth, analysis, &mut ignored);
             }
             b'$' if body[index..].starts_with("$(") => {
                 let mut ignored = String::new();
-                parse_command_substitution(body, &mut index, depth, targets, &mut ignored);
+                parse_command_substitution(body, &mut index, depth, analysis, &mut ignored);
             }
             _ => index += char_len_at(body, index),
         }
@@ -1032,16 +1196,16 @@ fn consume_heredocs(
     index: &mut usize,
     line_heredocs: &mut Vec<QueuedHeredoc>,
     depth: usize,
-    targets: &mut Vec<String>,
+    analysis: &mut ShellAnalysis,
 ) {
     for heredoc in line_heredocs.drain(..) {
         let (body, after) = heredoc_body(script, *index, &heredoc.spec);
         if heredoc.shell_program {
-            scan_shell_write_targets(body, depth + 1, targets);
+            scan_shell(body, depth + 1, analysis);
         } else if !heredoc.spec.quoted {
             // Unquoted data heredocs still perform command substitution in the
             // outer shell. Bare `>` bytes remain data, but `$(cmd > target)` runs.
-            scan_active_expansions(body, depth + 1, targets);
+            scan_active_expansions(body, depth + 1, analysis);
         }
         *index = after;
     }
@@ -1604,6 +1768,90 @@ A=poc/case-01/probe.sh; Z=00000000-0000-0000-0000-000000000000
             args: &json!({ "command": command }),
         });
         assert_eq!(decision.effect, Effect::Allow);
+    }
+
+    #[test]
+    fn live_rm_false_positive_is_regressed_verbatim_without_execution() {
+        // Captured from the persisted assistant tool call that motivated D9k.
+        // This string is policy-parser input only; the test never dispatches it.
+        let command = r###"cd /tmp/rns-fix && rm -rf new-all && ./runall.sh new-all python3 /home/alice/tools/triage/scripts/rank.py; awk '{print $1}' new-all/_exit.txt | sort | uniq -c; cat new-all/*.err | sort | uniq -c; echo "--- candidate-kind counts: before -> after (all programs)"; for k in 'SUBMIT (verified live)' 'RE-VERIFY LIVE NOW' 'Shelved draft' 'Disclosure-shape draft' 'Resume in-progress (proven)' 'Resume in-progress:' 'Queued to-do' 'Operator-gated item' 'Blocked item' 'Re-hunt action item' 'Dead action item'; do printf '%-30s %5s -> %5s\n' "$k" "$(cat base-all/*.txt | grep -c "^\[.\] \[[ 0-9]*\] $k")" "$(cat new-all/*.txt | grep -c "^\[.\] \[[ 0-9]*\] $k")"; done; echo "--- 'Unblock:' / operator decision usage in open [ ]/[~] first lines, corpus-wide"; grep -rhoiE '^\s*[-*]\s*\[[ ~]\].*' /home/alice/engagements/*/action-items.md /home/alice/engagements/*/plan/action-items.md 2>/dev/null | grep -ioE 'unblock\s*:|operator[- ](decision|determination|gated|browser|unlock|console|run)\b|\(operator\)' | tr 'A-Z' 'a-z' | sort | uniq -c"###;
+
+        assert_eq!(catastrophic(command), None);
+        let decision = policy().authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": command }),
+        });
+        assert_eq!(decision.effect, Effect::Allow);
+    }
+
+    #[test]
+    fn catastrophic_rm_is_scoped_to_one_active_lexical_command() {
+        for allowed in [
+            "rm -rf new-all && echo '/'",
+            "rm -rf scratch; echo / ~ $HOME /root /home",
+            "rm -r scratch; rm -f /",
+            "rm -rf scratch && printf '%s' '/home'",
+            r#"echo 'rm -rf /'"#,
+            r#"printf '%s\n' "rm -rf /home""#,
+            r#"echo "$(printf '%s' 'rm -rf /')""#,
+            "command -v rm && echo -rf /",
+            "rm -rf",
+            "echo 'rm -rf /",
+            "rm -rf 'new-all",
+            r#"cat <<'EOF'
+rm -rf /
+EOF"#,
+        ] {
+            assert_eq!(catastrophic(allowed), None, "must allow: {allowed}");
+        }
+    }
+
+    #[test]
+    fn catastrophic_rm_keeps_true_floor_wrappers_and_active_nesting() {
+        for denied in [
+            "rm -rf /",
+            "rm -fr /*",
+            "rm -r -f /home",
+            "rm --recursive --force /root/",
+            r#"rm -rf "/""#,
+            "rm -rf -- $HOME",
+            "/usr/bin/rm -rf ~/",
+            "sudo -n rm -rf /",
+            "sudo -u root -- env MODE=test command -- rm -fr /home",
+            "env -i HOME=/tmp command rm --recursive --force /root",
+            r#"echo "$(rm -rf /)""#,
+            "cat <(rm -rf /home)",
+            "echo `rm -rf /root`",
+            r#"bash <<'EOF'
+rm -rf /
+EOF"#,
+        ] {
+            assert!(catastrophic(denied).is_some(), "must deny: {denied}");
+        }
+
+        let slayer = policy().slayer(true);
+        let decision = slayer.authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": "rm -rf /" }),
+        });
+        assert_eq!(decision.effect, Effect::Deny);
+    }
+
+    #[test]
+    fn other_catastrophic_programs_are_also_command_scoped() {
+        for allowed in [
+            r#"echo 'mkfs.ext4 /dev/sda'"#,
+            r#"printf '%s' 'dd if=x of=/dev/sda'"#,
+            "echo dd; printf of=/dev/sda",
+        ] {
+            assert_eq!(catastrophic(allowed), None, "must allow: {allowed}");
+        }
+        for denied in [
+            "echo ok && mkfs.ext4 /dev/sda",
+            "env LC_ALL=C dd if=x of=/dev/nvme0n1",
+        ] {
+            assert!(catastrophic(denied).is_some(), "must deny: {denied}");
+        }
     }
 
     #[test]

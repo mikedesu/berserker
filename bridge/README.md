@@ -30,11 +30,15 @@ The workspace id is configuration, never hardcoded: `init.workspace_id`, else
 `~/.config/anthropic/configs/default.json`.
 
 Authenticate the Claude Code credential against the Anthropic Console account whose
-workspace has Mythos access:
+workspace has Mythos access. For a shared/default profile:
 
 ```sh
 claude auth login --console
 ```
+
+For Berserker's standard isolated profile, use `bsk-mythos-auth`; it performs the
+Console login in the default profile and safely refreshes the isolated copy. If the
+login was already completed, use `bsk-mythos-auth --copy-only`.
 
 An ordinary Claude subscription login is a different route and does not restore the
 Console credential Mythos needs. The sidecar recognizes the SDK's explicit logged-out
@@ -118,7 +122,7 @@ arguments/results, workspace selectors, environment values, or SDK stderr. Rust
 one-way fingerprints call IDs before writing them. These frames are metadata only
 and are never forwarded to the model or displayed as conversation content.
 
-`context` is emitted from each top-level `AssistantMessage.usage`. `used` sums
+`context` is emitted once for each unique top-level `AssistantMessage.usage`. `used` sums
 the current input, cache-read, cache-creation, and output counters for that one
 model response; `input_tokens` carries the first three buckets and `output_tokens`
 carries the last, with `input_tokens + output_tokens == used`. Rust treats the
@@ -130,10 +134,14 @@ Claude Agent SDK.
 
 `response_usage` is emitted beside `context` from the same top-level response. It
 contains numeric-only uncached input, output, cache-read, total cache-creation,
-and five-minute/one-hour cache-write counters. Rust accumulates these provisional
-counters only for the footer's in-flight `~$…` estimate; they never enter final
-token accounting, transcript metadata, or spend-ledger rows. `turn_done` usage and
-`total_cost_usd` remain authoritative and reconcile the display at settlement.
+and five-minute/one-hour cache-write counters. The sidecar deduplicates repeated
+SDK envelopes by `message_id`, then `uuid`; equal numeric usage on distinct response
+ids remains distinct traffic. Identities stay inside the sidecar and never enter the
+protocol or journal. Rust accumulates the counters for the footer's in-flight
+`~$…` estimate and the active visible turn's I/O preview; they never enter final
+session accounting, transcript metadata, or spend-ledger rows. `turn_done` usage
+and `total_cost_usd` remain authoritative and replace both provisional displays at
+settlement.
 
 `stop_reason` is normalized to the OpenAI vocabulary berserker already parses:
 `stop`, `length`, `tool_calls`, `content_filter`, `interrupted`, or the raw SDK

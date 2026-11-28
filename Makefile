@@ -1,9 +1,10 @@
 BIN    := berserker
 ALIAS  := bsk
+AUTH_HELPER := bsk-mythos-auth
 PREFIX ?= $(HOME)/.local
 BRIDGE_DEST := $(PREFIX)/share/berserker/bridge
 
-.PHONY: build release run test lint fmt fmt-check check install install-bridge clean
+.PHONY: build release run test test-auth-helper lint fmt fmt-check check install install-bridge install-auth-helper clean
 
 build:
 	cargo build
@@ -18,6 +19,10 @@ run:
 test:
 	cargo test
 
+test-auth-helper:
+	bash -n scripts/bsk-mythos-auth scripts/test-bsk-mythos-auth.sh
+	bash scripts/test-bsk-mythos-auth.sh
+
 lint:
 	cargo clippy --all-targets -- -D warnings
 
@@ -28,7 +33,7 @@ fmt-check:
 	cargo fmt --check
 
 # Everything CI should enforce.
-check: fmt-check lint test
+check: fmt-check lint test test-auth-helper
 
 install-bridge:
 	@command -v uv >/dev/null 2>&1 || { \
@@ -40,7 +45,10 @@ install-bridge:
 	install -m644 bridge/src/berserker_bridge/*.py "$(BRIDGE_DEST)/src/berserker_bridge/"
 	uv sync --project "$(BRIDGE_DEST)" --frozen --no-dev
 
-install: release install-bridge
+install-auth-helper:
+	install -Dm755 scripts/$(AUTH_HELPER) "$(PREFIX)/bin/$(AUTH_HELPER)"
+
+install: release install-bridge install-auth-helper
 	install -Dm755 target/release/$(BIN) "$(PREFIX)/bin/$(BIN)"
 	ln -sf $(BIN) "$(PREFIX)/bin/$(ALIAS)"
 

@@ -22,7 +22,8 @@ Two capabilities are the reason this project exists:
 ## Install
 
 Requires a stable Rust toolchain (edition 2024), [`uv`](https://docs.astral.sh/uv/),
-and Python 3.10+. `ripgrep` (`rg`) is used by the
+and Python 3.10+. `jq` is used by the isolated Mythos credential-refresh helper.
+`ripgrep` (`rg`) is used by the
 `grep` tool. Optional: a Linux kernel with **Landlock** (6.1+) for kernel-enforced
 shell write-confinement — without it berserker falls back to a best-effort parser.
 
@@ -51,17 +52,43 @@ Log Claude Code into the Console account whose workspace has Mythos access befor
 starting berserker. Promotional-credit billing is account/workspace-specific;
 verify the selected workspace and charges in the Anthropic Console.
 
+If `berserker` and Claude Code use the same profile, log in directly:
+
 ```sh
 claude auth login --console
+```
+
+If you launch Mythos with the recommended isolated profile, refresh it with the
+installed helper instead:
+
+```sh
+bsk-mythos-auth
+```
+
+That command runs the Console login against Claude Code's default profile, validates
+that it produced a Console API key, backs up the previous isolated state, and copies
+the refreshed state atomically to
+`~/.config/berserker/claude-mythos/.claude.json`. Use
+`bsk-mythos-auth --copy-only` when the default-profile Console login is already
+complete. It never prints the key. You may log the default Claude Code profile back
+into your ordinary subscription after the copy; the isolated Mythos profile retains
+the Console credential.
+
+For zsh, the isolated launcher can be defined as:
+
+```zsh
+bsk-mythos() {
+  CLAUDE_CONFIG_DIR="$HOME/.config/berserker/claude-mythos" berserker --mythos "$@"
+}
 ```
 
 Use the Console login path, not an ordinary Claude subscription login. If that
 credential expires or is rejected while Berserker is open, the current turn stops
 without an automatic retry, assessment, continuation, or settlement call. Leave the
-TUI open, run the command above in another terminal, then retry. Berserker's `/login`
-command only shows this local guidance; it never sends `/login` to the model and does
-not embed Claude Code's login flow. `claude auth status` indicates local credential
-presence but is not used as a server-liveness check.
+TUI open, run the applicable command above in another terminal, then retry.
+Berserker's `/login` command only shows this local guidance; it never sends `/login`
+to the model and does not embed Claude Code's login flow. `claude auth status`
+indicates local credential presence but is not used as a server-liveness check.
 
 Supply the workspace selector in one of these locations, in precedence order:
 
@@ -127,33 +154,41 @@ berserker --redacted                  # interactive, redacted livestream mode
 ```
 
 In an interactive TUI session, type `/` for the command palette (`/help`, `/login`,
-`/skills`, `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Quit with a
-double Ctrl-C or `/quit`. The Mythos TUI exposes the same full command palette and tool
-registry as every other provider, including for a bare `berserker --mythos` launch.
+`/skills`, `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Submitting
+`/skills` opens a skills-only browser: type to filter, use Up/Down to navigate, Enter
+to invoke, Tab to complete, and Escape to close. Quit with a double Ctrl-C or `/quit`.
+The Mythos TUI exposes the same full command palette and tool registry as every other
+provider, including for a bare `berserker --mythos` launch.
 Conversation, thinking, tool progress, failures, and harness notices share one
 scrollable timeline. Routine calls collapse to one per-turn count such as
 `20 tools called`; the same stable line adds completed API traffic, for example
 `20 tools called · 1.17m input · 20.1k output`. Input includes cache creation and
 cache reads, so cumulative traffic across a tool-heavy exchange can exceed the
-model's context window. `--no-tools` hides only the call count and failures, not
-token traffic. Successful names, arguments, and result previews stay out of the
-frame. The bounded full exchange remains in model/session history, while `--log`
-retains its existing tool records.
+model's context window. `--no-tools` hides only the call count and routine failures,
+not token traffic or safety blocks. A blocked shell call includes a directly associated,
+single-line `command: …` preview (redacted before deterministic elision at 240
+characters), so the operator can diagnose the exact refusal without reopening the
+session. Successful names, arguments, and result previews stay out of the frame. The
+bounded full exchange remains in model/session history, while `--log` retains its
+existing tool records.
 
-The footer shows the active work context and latest response composition before
-cost, for example `ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05`. Input includes
-uncached input, cache reads, and cache creation; input plus output always equals the
-displayed context total. Providers without an authoritative split keep the total
-and percentage but omit the parenthetical. Internal assessment and compaction
-requests are still charged and diagnosed, but cannot replace that work-context
-gauge or the visible turn's token line. Mythos spend is exact when the SDK settles a
-result. While a query is in flight, each SDK response advances a two-decimal
-list-rate estimate; the exact cumulative SDK total replaces it at settlement. If
-the selected model/rate cannot be priced, the footer keeps the last exact total
-with `+pending`. While an operator-visible turn is active, the same line shows a
-monotonic timer such as `⠋ Working for 10m 11s`; it includes provider streaming,
-tools, and continuations, then resets at the turn boundary. A completed local fold
-immediately updates the gauge and leaves a `compacted …` marker in the timeline.
+The footer separates the latest provider-measured context occupancy from cumulative
+API traffic for the visible turn, for example
+`ctx 47.6k . 4.8% . turn I/O 1.42m in / 317 out . ~$1.05`. Context may rise or fall
+as the SDK manages its window. Turn I/O instead grows across unique top-level model
+responses and tool continuations; input includes uncached input, cache reads, and
+cache creation. The final provider usage replaces the provisional I/O aggregate,
+which remains visible while idle and resets when the next visible turn begins.
+Internal assessment and compaction requests are still charged and diagnosed, but
+cannot replace the work-context gauge or enter visible turn I/O. Mythos spend is
+exact when the SDK settles a result. While a query is in flight, each unique SDK
+response advances a two-decimal list-rate estimate; the exact cumulative SDK total
+replaces it at settlement. If the selected model/rate cannot be priced, the footer
+keeps the last exact total with `+pending`. While an operator-visible turn is active,
+the same line shows a monotonic timer such as `⠋ Working for 10m 11s`; it includes
+provider streaming, tools, and continuations, then resets at the turn boundary. A
+completed local fold immediately updates the context gauge, preserves the visible
+turn-I/O total, and leaves a `compacted …` marker in the timeline.
 
 `berserker --mythos` opens an automatically saved full-tool agent session. Find its
 ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.
@@ -182,7 +217,9 @@ target traffic, workspace selectors, environment values, credentials, tokens, or
 raw SDK stderr. Files are mode `0600` inside a mode `0700` automatic directory on
 Unix, rotate at 8 MiB (four parts per run), and automatic journals are retained for
 30 days with a 64-file ceiling. `--log <FILE>` remains the separate human-readable,
-redaction-aware transcript.
+redaction-aware transcript. A denied shell command's live preview is presentation-only:
+it is bound to that call, never copied into this journal, and is not reflected into the
+model-facing denial result.
 
 Each `shell` invocation runs in its own process group. At its wall-clock limit,
 Berserker sends TERM to the group, allows a short grace period, force-kills any
@@ -266,6 +303,10 @@ design** — ordinary local tool use runs without nagging. The load-bearing rule
   The shell fast-path lexes quotes, escapes, separators, redirects, active command/process
   substitutions, and heredocs: redirect-looking source text and data heredocs stay inert,
   while a heredoc executed by `sh`/`bash`/`zsh` (and equivalents) is checked recursively.
+  Destructive-program checks share that lexer and inspect one active command at a time:
+  `rm -rf` flags and a protected `/`, home operand, or glob must belong to the same `rm`
+  invocation (including supported `sudo`/`env`/`command` wrappers). Quoted source text or
+  a later `echo /` cannot turn a relative scratch deletion into a catastrophic match.
   This is intentionally not a complete shell evaluator—dynamically generated paths and
   unmodelled writer commands remain best-effort. Landlock supplies the definitive
   default-mode write boundary when the running Linux kernel supports it; `sandbox` reports

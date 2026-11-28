@@ -41,6 +41,10 @@ const MAX_WRAP_UP_TOOL_REQUESTS: usize = 2;
 
 const TOOL_ROUND_BUDGET_DENIAL: &str = "[tool denied: tool-round budget reached] No tool was executed. Do not request more tools; provide a final answer using existing results.";
 
+/// Maximum visible characters in the single-line shell command attached to a
+/// policy denial. Display sinks redact the full command before applying this cap.
+pub const BLOCKED_COMMAND_PREVIEW_CHARS: usize = 240;
+
 pub fn tool_round_budget_line(max_tool_rounds: usize) -> String {
     if max_tool_rounds == 0 {
         "tool rounds: unlimited per run (batches count as one round)".to_string()
@@ -60,6 +64,13 @@ pub trait EventSink {
     fn on_tool_call(&mut self, _name: &str, _args: &str) {}
     fn on_tool_result(&mut self, _name: &str, _result: &str, _ok: bool) {}
     fn on_blocked(&mut self, _name: &str, _reason: &str) {}
+    /// A policy block with the exact shell command that caused it. The command is
+    /// display-only context: sinks must redact it before truncation, and callers
+    /// must not add it to diagnostics or the model-facing denial. Older sinks keep
+    /// the safety signal through the generic callback.
+    fn on_blocked_command(&mut self, name: &str, reason: &str, _command: &str) {
+        self.on_blocked(name, reason);
+    }
     /// Cheap pre-request context estimate. Displays may use this as a fallback,
     /// but must not let it overwrite a provider-measured reading from the same
     /// visible exchange. The default preserves the pre-D8 sink contract.
@@ -81,8 +92,14 @@ pub trait EventSink {
     fn on_usage(&mut self, _usage: &Usage) {}
     /// One response's provisional counters inside a still-running provider
     /// turn. Displays may accumulate these for an approximate pending cost, but
-    /// authoritative token accounting must ignore them.
+    /// authoritative token accounting must ignore them. This callback belongs
+    /// to the active operator-visible exchange and may also drive its live I/O
+    /// counter.
     fn on_response_usage(&mut self, _usage: &ResponseUsage) {}
+    /// Provisional response counters from hidden assessment/compaction work.
+    /// They still drive spend estimation, but must not replace or accumulate
+    /// into the operator-visible exchange's context or I/O display.
+    fn on_internal_response_usage(&mut self, _usage: &ResponseUsage) {}
     /// Provider-reported cumulative spend for this run. Unlike [`Self::on_cost_warning`],
     /// this fires on every cost-bearing provider turn so a live display can show the
     /// authoritative value even below a warning threshold.
@@ -633,7 +650,7 @@ impl<P: Provider> Agent<P> {
                         crate::diagnostics::Fields::new().with_response_usage(&response_usage),
                     );
                     if let Some(sink) = sink.as_deref_mut() {
-                        sink.on_response_usage(&response_usage);
+                        sink.on_internal_response_usage(&response_usage);
                     }
                 }
                 Ok(StreamEvent::Cost {
@@ -1575,7 +1592,7 @@ impl<P: Provider> Agent<P> {
                         crate::diagnostics::Fields::new().with_response_usage(&response_usage),
                     );
                     if let Some(sink) = sink.as_deref_mut() {
-                        sink.on_response_usage(&response_usage);
+                        sink.on_internal_response_usage(&response_usage);
                     }
                 }
                 StreamEvent::Refusal { category } => refusal = Some(category),
@@ -1704,7 +1721,7 @@ impl<P: Provider> Agent<P> {
                 let reason = decision
                     .reason
                     .unwrap_or_else(|| "blocked by policy".into());
-                sink.on_blocked(&call.function.name, &reason);
+                announce_blocked_call(sink, call, &parsed, &reason);
                 Authz::Blocked(reason)
             }
             Effect::Ask => {
@@ -1718,7 +1735,7 @@ impl<P: Provider> Agent<P> {
                     Authz::Run
                 } else {
                     let msg = format!("operator did not approve: {reason}");
-                    sink.on_blocked(&call.function.name, &msg);
+                    announce_blocked_call(sink, call, &parsed, &msg);
                     Authz::Blocked(msg)
                 }
             }
@@ -1860,6 +1877,23 @@ impl<P: Provider> Agent<P> {
     }
 }
 
+fn announce_blocked_call(
+    sink: &mut dyn EventSink,
+    call: &ToolCall,
+    parsed_args: &serde_json::Value,
+    reason: &str,
+) {
+    if call.function.name == "shell"
+        && let Some(command) = parsed_args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+    {
+        sink.on_blocked_command(&call.function.name, reason, command);
+    } else {
+        sink.on_blocked(&call.function.name, reason);
+    }
+}
+
 fn diagnostic_finish(reason: &FinishReason) -> crate::diagnostics::FinishKind {
     match reason {
         FinishReason::Stop => crate::diagnostics::FinishKind::Stop,
@@ -1972,6 +2006,7 @@ mod tests {
         contexts: Vec<(u64, Option<u64>, u64, Option<ContextSplit>)>,
         usages: Vec<crate::provider::Usage>,
         response_usages: Vec<ResponseUsage>,
+        internal_response_usages: Vec<ResponseUsage>,
     }
     impl EventSink for CostSink {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
@@ -1994,6 +2029,9 @@ mod tests {
         }
         fn on_response_usage(&mut self, usage: &ResponseUsage) {
             self.response_usages.push(*usage);
+        }
+        fn on_internal_response_usage(&mut self, usage: &ResponseUsage) {
+            self.internal_response_usages.push(*usage);
         }
     }
 
@@ -2623,13 +2661,22 @@ mod tests {
                 category: "cyber".into(),
             },
             StreamEvent::Content("I cannot help with that.".into()),
+            StreamEvent::Usage(crate::provider::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                ..Default::default()
+            }),
             StreamEvent::Finish(FinishReason::ContentFilter),
         ]]);
         let agent = Agent::new(provider, registry, Box::new(AllowAll), test_ctx());
         let mut messages = vec![Message::user("do work")];
-        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        let mut sink = CostSink::default();
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
         assert_eq!(outcome.stop, StopReason::Refused);
         assert_eq!(outcome.refusal.as_deref(), Some("cyber"));
+        assert_eq!(sink.usages.len(), 1);
+        assert_eq!(sink.usages[0].total_tokens, 12);
         assert_eq!(
             ran.load(Ordering::SeqCst),
             0,
@@ -2651,10 +2698,13 @@ mod tests {
             test_ctx(),
         );
         let mut messages = vec![Message::user("do work")];
-        let outcome = agent.run(&mut messages, &mut NullSink).await.unwrap();
+        let mut sink = CostSink::default();
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
         assert_eq!(outcome.stop, StopReason::AuthRequired);
         assert_eq!(outcome.usage.total_tokens, 12);
         assert_eq!(outcome.cost_usd, Some(0.0));
+        assert_eq!(sink.usages.len(), 1);
+        assert_eq!(sink.usages[0].total_tokens, 12);
         assert_eq!(messages.len(), 1, "failed auth turn is not persisted");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no automatic retry");
 
@@ -2772,7 +2822,8 @@ mod tests {
             sink.contexts.is_empty(),
             "internal assessment context must not replace the visible work gauge"
         );
-        assert_eq!(sink.response_usages.len(), 1);
+        assert!(sink.response_usages.is_empty());
+        assert_eq!(sink.internal_response_usages.len(), 1);
         assert!(
             sink.usages.is_empty(),
             "internal assessment usage must not replace visible turn metadata"
@@ -2854,6 +2905,90 @@ mod tests {
         let tool_msg = messages[2].content.as_deref().unwrap();
         assert!(tool_msg.contains("[blocked by policy]"), "was: {tool_msg}");
         assert!(tool_msg.contains("out of scope"), "was: {tool_msg}");
+    }
+
+    #[tokio::test]
+    async fn blocked_shell_previews_stay_bound_to_their_parallel_calls() {
+        struct DenyByCommand;
+        impl Authorizer for DenyByCommand {
+            fn authorize(&self, call: &Invocation) -> Decision {
+                let command = call
+                    .args
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if command.contains("PRIVATE_ALPHA") {
+                    Decision::deny("alpha policy")
+                } else {
+                    Decision::deny("beta policy")
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct BlockSink(Vec<(String, String, String)>);
+        impl EventSink for BlockSink {
+            fn on_blocked_command(&mut self, name: &str, reason: &str, command: &str) {
+                self.0.push((name.into(), reason.into(), command.into()));
+            }
+        }
+
+        let alpha = "alpha-command --token PRIVATE_ALPHA";
+        let beta = "beta-command --token PRIVATE_BETA";
+        let first = format!(r#"{{"command":{}}}"#, serde_json::to_string(alpha).unwrap());
+        let second = format!(r#"{{"command":{}}}"#, serde_json::to_string(beta).unwrap());
+        let provider = FakeProvider::new(vec![
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("alpha-call".into()),
+                    name: Some("shell".into()),
+                    arguments: first,
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 1,
+                    id: Some("beta-call".into()),
+                    name: Some("shell".into()),
+                    arguments: second,
+                },
+                StreamEvent::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                StreamEvent::Content("pivoted".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(DenyByCommand),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("parallel block")];
+        let mut sink = BlockSink::default();
+        crate::diagnostics::begin_test_capture();
+
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(outcome.final_text, "pivoted");
+        assert_eq!(
+            sink.0,
+            [
+                ("shell".into(), "alpha policy".into(), alpha.into()),
+                ("shell".into(), "beta policy".into(), beta.into()),
+            ]
+        );
+
+        // The model-facing tool results explain the denial without reflecting its
+        // raw arguments. The assistant tool-call envelope remains the sole source.
+        for message in messages.iter().filter(|message| message.role == "tool") {
+            let text = message.content.as_deref().unwrap_or_default();
+            assert!(!text.contains("PRIVATE_ALPHA"), "{text}");
+            assert!(!text.contains("PRIVATE_BETA"), "{text}");
+        }
+
+        let journal = serde_json::to_string(&crate::diagnostics::take_test_events()).unwrap();
+        assert!(!journal.contains("PRIVATE_ALPHA"), "{journal}");
+        assert!(!journal.contains("PRIVATE_BETA"), "{journal}");
     }
 
     #[tokio::test]

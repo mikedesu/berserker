@@ -451,7 +451,11 @@ impl MythosChat {
     }
 
     pub async fn cancel(&self, sink: &mut dyn EventSink) {
-        self.close_and_report(sink).await;
+        let closed = self.close_and_report(sink).await;
+        // Cancellation still asks the SDK for a settled ResultMessage. Surface
+        // that authoritative aggregate so the TUI can replace (not add to) its
+        // provisional visible-turn I/O before returning idle.
+        sink.on_usage(&closed.usage);
     }
 
     async fn close_and_report(&self, sink: &mut dyn EventSink) -> ClosedChat {
@@ -488,6 +492,7 @@ mod tests {
     struct Costs {
         costs: Vec<(f64, Option<f64>)>,
         contexts: Vec<(u64, Option<u64>, u64)>,
+        usages: Vec<Usage>,
     }
     impl EventSink for Costs {
         fn on_cost(&mut self, spent_usd: f64, cap_usd: Option<f64>) {
@@ -501,6 +506,9 @@ mod tests {
             _split: Option<crate::provider::ContextSplit>,
         ) {
             self.contexts.push((used, threshold, window));
+        }
+        fn on_usage(&mut self, usage: &Usage) {
+            self.usages.push(*usage);
         }
     }
 
@@ -625,7 +633,11 @@ mod tests {
             outcome = chat.turn("wait for interrupt", &mut sink) => panic!("turn unexpectedly finished: {:?}", outcome.err()),
             ready = tokio::time::timeout(std::time::Duration::from_secs(2), received) => { ready.unwrap().unwrap(); }
         }
-        chat.cancel(&mut Quiet).await;
+        let mut cancellation = Costs::default();
+        chat.cancel(&mut cancellation).await;
+        assert_eq!(cancellation.usages.len(), 1);
+        assert_eq!(cancellation.usages[0].total_tokens, 12);
+        assert_eq!(cancellation.costs, [(0.02, Some(50.0))]);
         let saved = store.load_mythos_chat(&id).unwrap().unwrap();
         assert!(saved.checkpoint.is_none());
         assert_eq!(

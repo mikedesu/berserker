@@ -207,7 +207,8 @@ pub struct Usage {
 ///
 /// Mythos can produce several of these responses around tool pauses before its
 /// final [`Usage`] and exact cost arrive. These counters are display-only: they
-/// must never be folded into authoritative turn totals or spend-ledger rows.
+/// drive provisional cost and visible-turn I/O, but must never be folded into
+/// authoritative session totals or spend-ledger rows.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 pub struct ResponseUsage {
     #[serde(default)]
@@ -338,8 +339,9 @@ pub enum StreamEvent {
         split: Option<ContextSplit>,
     },
     /// Usage for one response inside an SDK-owned turn. Unlike [`Self::Usage`],
-    /// this may arrive repeatedly around tool pauses and exists only to drive a
-    /// live, approximate pending-cost display.
+    /// this may arrive repeatedly around tool pauses and drives live pending
+    /// cost plus provisional visible-turn I/O. The final [`Self::Usage`] event
+    /// replaces the I/O aggregate at settlement.
     ResponseUsage(ResponseUsage),
     /// The provider refused the request. `category` is the API's
     /// `stop_details.category` when available, else `"unspecified"`. Surfaced,
@@ -367,7 +369,7 @@ pub enum ProviderError {
     #[error("malformed response: {0}")]
     Decode(String),
     #[error(
-        "Mythos authentication is required. Run `claude auth login --console` in another terminal, select the Anthropic Console account/workspace with Mythos access, then retry in Berserker."
+        "Mythos authentication is required. Run `bsk-mythos-auth` for Berserker's isolated Claude profile, or run `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry in Berserker."
     )]
     AuthRequired,
     #[error("stream error: {0}")]

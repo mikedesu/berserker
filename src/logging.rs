@@ -285,6 +285,13 @@ impl EventSink for TeeSink<'_> {
         self.display.on_blocked(name, reason);
         self.log.on_blocked(name, reason);
     }
+    fn on_blocked_command(&mut self, name: &str, reason: &str, command: &str) {
+        // The live operator surface gets the directly associated command preview.
+        // The transcript already recorded the tool call through `on_tool_call`, so
+        // retain its ordinary generic block line instead of duplicating arguments.
+        self.display.on_blocked_command(name, reason, command);
+        self.log.on_blocked(name, reason);
+    }
     fn on_context(
         &mut self,
         used: u64,
@@ -299,6 +306,11 @@ impl EventSink for TeeSink<'_> {
         // Provisional usage is display state only; the transcript records the
         // authoritative turn total at its normal boundary.
         self.display.on_response_usage(usage);
+    }
+    fn on_internal_response_usage(&mut self, usage: &crate::provider::ResponseUsage) {
+        // Hidden assessment/compaction traffic may advance live spend, but the
+        // display keeps it out of the visible turn's I/O counters.
+        self.display.on_internal_response_usage(usage);
     }
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.display.on_compaction(folded, summary_tokens);
@@ -457,6 +469,40 @@ mod tests {
             "entity leaked: {out}"
         );
         assert!(out.contains("found "), "prose should survive: {out}");
+    }
+
+    #[test]
+    fn tee_keeps_blocked_command_on_live_surface_without_duplicating_it_in_log() {
+        #[derive(Default)]
+        struct Display(Vec<(String, String, String)>);
+        impl EventSink for Display {
+            fn on_blocked_command(&mut self, name: &str, reason: &str, command: &str) {
+                self.0.push((name.into(), reason.into(), command.into()));
+            }
+        }
+
+        let path = tmp("blocked-command");
+        let mut display = Display::default();
+        {
+            let mut log = LogSink::open(&path, channel(false, &[]), "fixture").unwrap();
+            let mut tee = TeeSink {
+                display: &mut display,
+                log: &mut log,
+            };
+            tee.on_blocked_command("shell", "catastrophic command", "PRIVATE_BLOCKED_COMMAND");
+        }
+
+        assert_eq!(
+            display.0,
+            [(
+                "shell".into(),
+                "catastrophic command".into(),
+                "PRIVATE_BLOCKED_COMMAND".into(),
+            )]
+        );
+        let out = read(&path);
+        assert!(out.contains("shell blocked  catastrophic command"), "{out}");
+        assert!(!out.contains("PRIVATE_BLOCKED_COMMAND"), "{out}");
     }
 
     #[test]

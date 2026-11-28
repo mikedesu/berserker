@@ -2919,6 +2919,146 @@ first; only the calls used in `repl.py` are verified.
   Python bridge tests passed; fmt, all-target clippy `-D warnings`, release build, and diff checks
   are clean. No live or paid model call was performed during implementation.
 
+  **7e-vi-d9h - repeatable isolated Mythos credential refresh - ✅ DONE (uncommitted,
+  2026-11-27).** D9g correctly
+  turns the SDK's logged-out response into a recoverable typed stop, but its recovery text assumed
+  that `claude auth login --console` and Berserker read the same Claude profile. The operator's
+  `bsk-mythos` launcher deliberately sets
+  `CLAUDE_CONFIG_DIR=~/.config/berserker/claude-mythos`, so a fresh Console key in the default
+  `~/.claude.json` does not replace the expired isolated copy.
+  - [x] Add an installed `bsk-mythos-auth` helper. By default it runs the Console login against the
+        default Claude profile and then copies the refreshed state into Berserker's isolated Mythos
+        profile; `--copy-only` handles an already-completed login.
+  - [x] Fail closed unless the source is valid JSON with a non-empty `primaryApiKey`. Back up the
+        old isolated state, copy atomically with mode `0600`, keep directories private, and never
+        print or log credential material.
+  - [x] Update `/login`, TUI/plain stop messages, and setup docs to distinguish direct same-profile
+        login from isolated-profile refresh. Keep the provider protocol's auth classification and
+        no-retry behavior unchanged.
+  - [x] Verify successful refresh, stale-state backup, invalid/subscription-only source refusal,
+        installed layout, shell syntax, Rust/Python regressions, formatting, lint, and diff hygiene.
+  The helper refreshed the operator's real isolated profile from the newly rotated default-profile
+  Console state and verified equality without printing either key; no model request was made. Its
+  integration test proves atomic replacement, `0600` mode, backup preservation, and fail-closed
+  refusal without destination mutation. 557 library + 35 binary + 46 Python bridge tests passed;
+  helper syntax/integration, fmt, all-target clippy `-D warnings`, and diff checks are clean.
+
+  **7e-vi-d9i - `/skills` navigable TUI browser - ✅ DONE (uncommitted, installed,
+  2026-11-27).** Live acceptance found
+  that loaded skills are discoverable, but submitting `/skills` renders the full catalog as local
+  conversation notes. The general `/` autocomplete popup exists, yet `/skills` does not enter it,
+  and its fixed first-eight-row renderer can let a selection move beyond the visible window.
+  - [x] Replace the `/skills` text-note outcome with an explicit skills-browser outcome. In the TUI,
+        open a skills-only popup without adding a conversation/user/model turn or spending tokens.
+        If no skills are loaded, retain the local configuration warning.
+  - [x] Reuse the existing palette controls: typing filters skill names, Up/Down wraps, Enter invokes
+        the selected skill through the existing steering path, Tab completes, and Escape dismisses.
+        Preserve the ordinary `/` all-commands palette unchanged.
+  - [x] Add a selection-following viewport so every loaded skill remains visible while navigating;
+        show above/below counts and a distinct `skills` popup title.
+  - [x] Pin open/filter/invoke/dismiss/no-skills behavior and a >8-skill scrolling frame in tests;
+        update the CLI docs, run full Rust/Python/helper regressions, fmt, clippy, release/install,
+        and diff checks without a live model call.
+  `/skills` now enters a skills-only palette scope without touching the timeline or model context;
+  empty-filter Enter invokes the highlighted skill, typed text filters, no-match Enter stays local,
+  and dismiss/invoke restores the ordinary all-command scope. The eight-row viewport follows the
+  selection and reports counts above/below. 561 library + 35 binary + 46 Python bridge tests and the
+  auth-helper integration test passed; fmt, all-target clippy `-D warnings`, release install, binary
+  checksum verification, and diff checks are clean. No live or paid model call was made.
+
+  **7e-vi-d9j - truthful live context/I/O accounting and SDK-response deduplication - ✅ DONE
+  (uncommitted, 2026-11-27).** Live acceptance in diagnostic run
+  `00000000-0000-0000-0000-000000000006`, session
+  `00000000-0000-0000-0000-000000000007`, showed a stable/rising context total beside an
+  apparently random output count: for example, successive top-level Mythos responses reported
+  `28 -> 3 -> 2 -> 7` output tokens while the provider-measured context reached `113234` tokens.
+  The arithmetic is valid for one API response, but the footer contract is not: an
+  `AssistantMessage.usage.output_tokens` value is the latest response's generated output, not a
+  cumulative partition of the live context. On the next tool continuation, earlier model output is
+  part of the new prompt, so the value legitimately resets. The same journal also contains repeated
+  identical context/response-usage frames within one tool round; blindly accumulating every frame
+  can temporarily overstate the provisional live cost until the authoritative result settles it.
+  - [x] Give each top-level SDK assistant response a stable internal identity, preferring
+        `message_id` and then `uuid`. Emit context and provisional response usage at most once per
+        identity. Bound/reset the deduplication state at the SDK-turn/session lifecycle boundaries,
+        never deduplicate merely because two distinct responses have equal numeric usage, and expose
+        only an opaque identity fingerprint in privacy-safe diagnostics if one is needed for proof.
+  - [x] Separate two different measurements in the footer. Keep `ctx N . P%` as the latest
+        provider-measured context occupancy. Replace the misleading context parenthetical with a
+        monotonic, explicitly labeled visible-turn counter, e.g.
+        `ctx 113.2k . 11.3% . turn I/O 1.42m in / 317 out . ~$1.05`. The live I/O count sums only
+        unique top-level responses; it is API traffic for the visible turn, not a claimed historical
+        composition of the context window.
+  - [x] Reconcile the provisional turn I/O atomically to authoritative `ResultMessage.usage` at
+        settlement, retain the settled value while idle, and reset it at the next visible turn.
+        Provider restart, cancellation, refusal, authentication failure, and compaction must have
+        explicit reset/retention rules. Internal assessment/compaction calls must remain accounted
+        and diagnosed without overwriting visible-work context or I/O.
+  - [x] Preserve D9d's exact provider-cost settlement while eliminating duplicate provisional cost
+        accumulation. Add Python fixtures with duplicate same-ID messages and distinct equal-usage
+        messages; Rust bridge/TUI tests for tool-continuation monotonicity, context decreases after
+        compaction, exact settlement, cancellation/restart, narrow-footer clipping, and diagnostic
+        privacy; then update the bridge/CLI docs and run every offline quality gate. No paid smoke
+        call during implementation; the operator's next hunt is acceptance.
+  The sidecar now suppresses repeated top-level SDK response envelopes with a bounded, turn-local
+  identity cache (`message_id`, then `uuid`, with object identity only for legacy objects); numeric
+  equality never deduplicates distinct responses, and no identity crosses the private process
+  boundary. The TUI renders latest occupancy separately from cumulative `turn I/O`; unique response
+  counters grow across tool pauses, final provider usage replaces them atomically, the settled value
+  remains visible while idle, and the next visible turn resets it. Hidden assessment/compaction
+  response usage has a distinct cost-only sink path, saved-chat cancellation forwards its settled
+  usage, and refusal/authentication/compaction/restart lifecycles are pinned without weakening exact
+  cost settlement. 562 library + 35 binary + 50 Python bridge tests and the auth-helper integration
+  test passed; fmt, all-target clippy `-D warnings`, release build, and diff checks are clean. No
+  live or paid model call was performed.
+
+  **7e-vi-d9k - command-scoped catastrophic-`rm` guard and visible blocked-command context - ✅ DONE
+  (uncommitted, 2026-11-27; release-built, not installed).** The same live run produced a policy refusal at tool round 29,
+  call fingerprint `sha256:1b6d364beb8c47f9`: `recursive force-remove of a root/home path`. The
+  persisted shell call actually began
+  `cd /tmp/rns-fix && rm -rf new-all && ./runall.sh ...`; its deletion target resolves under `/tmp`
+  and is benign. The current `catastrophic()` implementation whitespace-splits the entire compound
+  script and independently asks whether *any* token is `rm`, *any* option is recursive+force, and
+  *any* token is a protected root. Ninety-six whitespace tokens after `rm`, a quoted informational
+  `echo` contains a standalone `/`; the global scan combines that inert slash with the earlier
+  `rm -rf` and invents a destructive command. The default diagnostic journal correctly omits raw
+  tool arguments, but the live refusal also omits them, forcing the operator to recover the call
+  from the saved session manually.
+  - [x] Replace the global whitespace scan for destructive `rm` with a command-scoped pass over the
+        quote/heredoc/substitution-aware shell lexer introduced by D9f. Inspect only the executable,
+        options, and operands belonging to one active lexical command; quoted `echo`/printf/source
+        data and tokens in later commands cannot satisfy an earlier command's predicates. Follow
+        active command/process substitutions and shell-program heredocs within the existing strict
+        recursion/size bounds.
+  - [x] Preserve the catastrophic floor for genuine forms such as `rm -rf /`, `rm -fr /*`,
+        `rm --recursive --force /home`, quoted protected operands, `--` option termination, and
+        supported `sudo`/`env`/`command` wrappers. Relative scratch targets such as `new-all` must
+        remain allowed regardless of unrelated `/`, `~`, `$HOME`, `/root`, or `/home` text elsewhere
+        in the compound script. Keep slayer unable to override a real catastrophic match.
+  - [x] Carry a shell-specific, bounded single-line command preview alongside a policy denial to
+        operator-facing TUI and plain output, for example
+        `command: cd /tmp/rns-fix && rm -rf new-all && ...`. Associate it directly with the blocked
+        call so concurrent batches cannot show another invocation's arguments. Apply the existing
+        redaction chokepoint before display, keep safety blocks visible under `--no-tools`, elide long
+        commands deterministically, and do not add raw arguments to the privacy-safe diagnostic
+        journal or unnecessarily echo them back to the model.
+  - [x] Pin the exact persisted command as a regression plus a matrix of inert quoted/path text,
+        separate command segments, nested active shell programs, true protected deletions, wrappers,
+        malformed input, redaction, truncation, plain/TUI rendering, and parallel-call association.
+        Update safety/debugging docs and run full Rust/Python/helper tests, fmt, clippy
+        `-D warnings`, release build, and diff hygiene. No command from the captured hunt is to be
+        executed by the regression; it is parser input only.
+  The catastrophic program pass now shares D9f's bounded recursive lexer with shell write-target
+  detection and evaluates each active command independently, including supported wrappers,
+  substitutions, and shell-program heredocs. The captured `rm -rf new-all` call is parser-only test
+  data and clears policy; genuine root/home deletions still fail in default and slayer modes. A
+  structured blocked-shell event binds the raw command to its own call, while TUI/plain renderers
+  redact before producing a 240-character single-line preview that remains visible under
+  `--no-tools`; model errors, diagnostic journals, and duplicate human-log block lines remain
+  payload-free. 569 library + 36 binary + 50 Python bridge tests and the auth-helper integration
+  test passed; fmt, all-target clippy `-D warnings`, release build, shell syntax, and diff checks are
+  clean. No captured command, live hunt, or paid model call was executed.
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

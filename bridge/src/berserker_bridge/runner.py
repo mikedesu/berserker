@@ -17,15 +17,16 @@ from . import protocol
 DEFAULT_MODEL = "claude-mythos-5-2"
 DEFAULT_EFFORT = "high"
 DEFAULT_MAX_BUDGET_USD = 50.0
+MAX_RESPONSE_IDENTITIES = 4_096
 WORKSPACE_CONFIG = Path.home() / ".config" / "anthropic" / "configs" / "default.json"
 SECRET_KEY_RE = re.compile(r"(?i)\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}")
 SECRET_HEADER_RE = re.compile(
     r"(?im)\b(authorization|x-api-key|anthropic-workspace-id)\s*:\s*[^\r\n]+"
 )
 AUTH_REQUIRED_MESSAGE = (
-    "Mythos authentication is required. Run `claude auth login --console` in "
-    "another terminal, select the Anthropic Console account/workspace with Mythos "
-    "access, then retry in Berserker."
+    "Mythos authentication is required. Run `bsk-mythos-auth` for Berserker's "
+    "isolated Claude profile, or run `claude auth login --console` for the same "
+    "CLAUDE_CONFIG_DIR, then retry in Berserker."
 )
 
 
@@ -382,6 +383,12 @@ class Bridge:
         raw_stop_reason = None
         refusal_category = None
         saw_refusal = False
+        # The SDK can surface the same top-level AssistantMessage more than
+        # once around tool continuations.  Its usage is one API response, not a
+        # new charge each time it is observed.  Keep the identity set local to
+        # this SDK query so a later operator turn may legitimately reuse an id,
+        # and cap it so a malformed stream cannot grow the sidecar forever.
+        seen_response_identities: dict[tuple[str, str | int], None] = {}
 
         async for message in self._client.receive_response():
             if isinstance(message, StreamEvent):
@@ -430,11 +437,14 @@ class Bridge:
                     context = protocol.context_from_sdk(
                         message.usage, self.context_window
                     )
-                    if context is not None:
-                        await self._emit(context)
                     response_usage = protocol.response_usage_from_sdk(message.usage)
-                    if response_usage is not None:
-                        await self._emit(response_usage)
+                    if (context is not None or response_usage is not None) and (
+                        _mark_response_once(seen_response_identities, message)
+                    ):
+                        if context is not None:
+                            await self._emit(context)
+                        if response_usage is not None:
+                            await self._emit(response_usage)
             elif isinstance(message, ResultMessage):
                 if self._pending or self._unannounced:
                     raise BridgeError(
@@ -666,6 +676,36 @@ def main() -> int:
 
 def _string(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _assistant_response_identity(message: Any) -> tuple[str, str | int]:
+    """Return a turn-local identity without serializing SDK message data.
+
+    Current Agent SDK releases expose both fields.  ``message_id`` identifies
+    the provider response and therefore wins; ``uuid`` is the SDK envelope
+    fallback.  Older SDK/test objects get an in-process object identity so two
+    distinct equal-usage responses are never collapsed by their numbers.
+    """
+
+    for field in ("message_id", "uuid"):
+        value = getattr(message, field, None)
+        if isinstance(value, str) and value:
+            return (field, value)
+    return ("object", id(message))
+
+
+def _mark_response_once(
+    seen: dict[tuple[str, str | int], None], message: Any
+) -> bool:
+    identity = _assistant_response_identity(message)
+    if identity in seen:
+        return False
+    if len(seen) >= MAX_RESPONSE_IDENTITIES:
+        # dict preserves insertion order.  Eviction keeps memory bounded while
+        # retaining the identities most likely to be replayed near a tool pause.
+        seen.pop(next(iter(seen)))
+    seen[identity] = None
+    return True
 
 
 def _is_auth_required(message: str | None) -> bool:

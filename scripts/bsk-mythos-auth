@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Refresh Berserker's isolated Claude Console profile without exposing its key.
+
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: bsk-mythos-auth [--copy-only]
+
+Refresh the Console credential used by the standard bsk-mythos launcher.
+
+By default, this command first runs `claude auth login --console` against
+Claude Code's default profile, then copies the refreshed state into:
+
+  ~/.config/berserker/claude-mythos/.claude.json
+
+Use --copy-only after you have already completed the Console login.
+
+Environment overrides:
+  BERSERKER_CLAUDE_SOURCE_STATE       source state file (default: ~/.claude.json)
+  BERSERKER_MYTHOS_CLAUDE_CONFIG_DIR isolated profile directory
+EOF
+}
+
+copy_only=false
+case "${1:-}" in
+    "") ;;
+    --copy-only) copy_only=true ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
+if (( $# > 1 )); then
+    usage >&2
+    exit 2
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+    echo "error: jq is required to validate Claude's credential state" >&2
+    exit 1
+fi
+
+: "${HOME:?HOME must be set}"
+source_state="${BERSERKER_CLAUDE_SOURCE_STATE:-${HOME}/.claude.json}"
+profile_dir="${BERSERKER_MYTHOS_CLAUDE_CONFIG_DIR:-${HOME}/.config/berserker/claude-mythos}"
+target_state="${profile_dir}/.claude.json"
+
+if [[ "${copy_only}" == false ]]; then
+    if ! command -v claude >/dev/null 2>&1; then
+        echo "error: claude is required for Console login" >&2
+        exit 1
+    fi
+    echo "Starting Anthropic Console login in Claude Code's default profile..."
+    env -u CLAUDE_CONFIG_DIR claude auth login --console
+fi
+
+if [[ ! -f "${source_state}" ]]; then
+    echo "error: Claude state file not found: ${source_state}" >&2
+    echo "run 'claude auth login --console' first, then retry with --copy-only" >&2
+    exit 1
+fi
+
+if ! jq -e '(.primaryApiKey? // null) | type == "string" and length > 0' \
+    "${source_state}" >/dev/null 2>&1; then
+    echo "error: ${source_state} does not contain a Console API key" >&2
+    echo "select the Anthropic Console/API login, not a Claude subscription login" >&2
+    exit 1
+fi
+
+umask 077
+install -d -m 700 "${profile_dir}"
+
+backup_state=""
+if [[ -f "${target_state}" ]]; then
+    backup_dir="${profile_dir}/backups"
+    install -d -m 700 "${backup_dir}"
+    timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    backup_state="$(mktemp "${backup_dir}/.claude.json.before-bsk-sync.${timestamp}.XXXXXX")"
+    install -m 600 "${target_state}" "${backup_state}"
+fi
+
+temporary_state="$(mktemp "${profile_dir}/.claude.json.sync.XXXXXX")"
+cleanup() {
+    rm -f -- "${temporary_state}"
+}
+trap cleanup EXIT HUP INT TERM
+
+install -m 600 "${source_state}" "${temporary_state}"
+mv -f -- "${temporary_state}" "${target_state}"
+trap - EXIT HUP INT TERM
+
+if ! jq -e '(.primaryApiKey? // null) | type == "string" and length > 0' \
+    "${target_state}" >/dev/null 2>&1; then
+    echo "error: refreshed isolated state failed validation" >&2
+    exit 1
+fi
+
+echo "Refreshed Berserker's isolated Mythos credential: ${target_state}"
+if [[ -n "${backup_state}" ]]; then
+    echo "Previous isolated state backup: ${backup_state}"
+fi
+echo "Retry your turn with bsk-mythos."

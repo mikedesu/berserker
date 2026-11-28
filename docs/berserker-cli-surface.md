@@ -60,7 +60,7 @@ Verified offline:
 | `--no-stream` | buffer whole reply instead of streaming tokens |
 | `-q`, `--quiet` | suppress activity log; only final answer |
 | `--no-thinking` | hide `[thinking]` reasoning blocks |
-| `--no-tools` | hide tool activity (compact TUI count; plain call/result lines) |
+| `--no-tools` | hide routine tool activity (compact TUI count; plain call/result lines); safety blocks remain visible |
 | `--scope <HOST>` | in-scope host for networked tools (repeatable) |
 | `--bb-handle <HANDLE>` | sent as `X-Bug-Bounty` self-ID header |
 | `--rate <F64>` | `http_fetch` pacing req/s per host (default 6; 0 = unlimited) |
@@ -95,7 +95,8 @@ scheduled jobs all use `Agent` plus the standard registry built in `build_agent`
 (`src/main.rs`):
 
 - `shell` — always; isolated process group, whole-group timeout cleanup, bounded
-  partial output returned to the model
+  partial output returned to the model; catastrophic commands are checked per active
+  lexical command rather than by combining tokens across a compound script
 - `read_file` — always
 - `grep` — always
 - `http_fetch` — always (paced, scope-checked, attaches `X-Bug-Bounty`)
@@ -121,27 +122,56 @@ unknown call emits a metadata-only `tool_result` row before the exact
 name, outcome/error category, elapsed/timeout milliseconds, and optional numeric
 exit/signal status—never arguments, commands, paths, stdout/stderr, or result text.
 Mythos `response_usage` rows likewise contain numeric token/cache buckets only.
+The SDK `message_id`/`uuid` values used to suppress duplicate response frames stay
+inside the sidecar and never enter the bridge protocol or journal.
 
-The TUI footer renders active work occupancy as
-`ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05`. The split is the latest
-provider response, replaces rather than accumulates across tool pauses, and is
-omitted when unavailable or inconsistent; the total and percentage remain. During
-an in-flight Mythos query, top-level SDK responses separately accumulate an
-approximate two-decimal list-rate total (`~$…`) across tool pauses; the exact
-cumulative SDK result replaces it at settlement. Unknown/managed pricing retains
-the last exact total with `+pending`. An active visible turn adds a monotonic
-`Working for …` timer covering streaming, tool execution, and provider
-continuations. The unified timeline's per-exchange metadata combines individual
-tool-call count with cumulative API input/output traffic; cache reads and cache
-creation are included in input, and `--no-tools` leaves token traffic visible.
-Internal assessment/compaction calls remain in accounting and diagnostics but do
-not overwrite the work gauge, timer, or visible-turn metadata.
+When policy denies a shell call, the plain and TUI operator surfaces add the exact
+call's bounded `command: …` preview even under `--no-tools`. The full command passes
+through the active redaction channel before whitespace flattening and 240-character
+elision. It remains structured with its own blocked event so a concurrent batch cannot
+pair it with another call. The preview is not added to the diagnostic journal or
+reflected into the model-facing tool error; `--quiet` still suppresses activity output.
+
+The catastrophic shell floor uses the quote/heredoc/substitution-aware lexer shared
+with write-target detection. It evaluates `rm` executable/options/operands within one
+active lexical command, follows active command/process substitutions and shell-program
+heredocs within the existing bounds, and understands supported `sudo`, `env`, and
+`command` wrappers. Thus `rm -rf new-all && echo /` is allowed, while `rm -fr /*`,
+quoted protected operands, and `rm --recursive --force -- /home` remain blocked in
+default and `--slayer` modes.
+
+The TUI footer renders separate context and API-traffic measurements as
+`ctx 47.6k . 4.8% . turn I/O 1.42m in / 317 out . ~$1.05`. Context is the latest
+provider response's occupancy and can decrease after compaction. Turn I/O is the
+monotonic sum of unique top-level responses in the visible exchange; cache reads
+and cache creation are included in input. Final `ResultMessage.usage` replaces the
+provisional turn aggregate atomically, remains visible while idle, and resets at
+the next visible turn. During an in-flight Mythos query, the same deduplicated
+responses separately accumulate an approximate two-decimal list-rate total
+(`~$…`) across tool pauses; the exact cumulative SDK result replaces it at
+settlement. Unknown/managed pricing retains the last exact total with `+pending`.
+An active visible turn adds a monotonic `Working for …` timer covering streaming,
+tool execution, and provider continuations. The unified timeline's per-exchange
+metadata combines individual tool-call count with the settled API input/output
+traffic, and `--no-tools` leaves token traffic visible. Internal
+assessment/compaction calls remain in accounting and diagnostics but do not
+overwrite the work gauge, timer, turn I/O, or visible-turn metadata.
+Sidecar restarts inside one visible exchange do not reset accumulated traffic;
+settled cancellation, refusal, and authentication stops use their final provider
+usage, while an un-settled transport failure leaves the observed provisional I/O
+visible until the next turn starts.
 
 The interactive command palette includes `/login`. It is a local, zero-provider-call
-note showing `claude auth login --console`; it clears the draft but adds no user turn or
-tool round. When Mythos reports an expired/rejected stored Console credential,
+note showing `bsk-mythos-auth` for the standard isolated profile and
+`claude auth login --console` for a same-profile setup; it clears the draft but adds no
+user turn or tool round. When Mythos reports an expired/rejected stored Console credential,
 interactive sessions return idle and remain resumable, while `run`, `loop`, `hunt`, and
 scheduled work stop before any automatic retry or follow-up model call.
+
+`/skills` opens a skills-only popup rather than writing the catalog into the timeline.
+The existing palette keys filter, navigate, invoke, complete, and dismiss it; its viewport
+follows the highlighted row across catalogs larger than eight skills. Opening and browsing
+the popup makes no provider call and adds no model-context turn.
 
 ## Other runtime behaviors
 

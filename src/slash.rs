@@ -56,15 +56,20 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "schedule jobs: /schedule list | add <when> <hunt|loop|run> <text> | rm <id>",
     ),
     ("clear", "clear the conversation (reset context)"),
-    ("skills", "list the loaded hunt-skills"),
+    ("skills", "browse the loaded hunt-skills"),
     ("quit", "exit berserker"),
 ];
 
 pub const LOGIN_GUIDANCE: &str = concat!(
-    "Berserker cannot perform Claude Code authentication. Leave this TUI open and run ",
-    "`claude auth login --console` in another terminal. Select the Anthropic Console ",
-    "account/workspace with Mythos access, then retry your turn here."
+    "Berserker cannot perform Claude Code authentication inside this session. Leave this ",
+    "Berserker session open and ",
+    "run `bsk-mythos-auth` in another terminal for Berserker's standard isolated Claude profile. ",
+    "For a same-profile setup, run `claude auth login --console` with the same ",
+    "CLAUDE_CONFIG_DIR. Select the Console account/workspace with Mythos access, then retry here."
 );
+
+pub const NO_SKILLS_GUIDANCE: &str =
+    "no hunt-skills loaded (configure --skills-dir / [skills].dirs / $BERSERKER_SKILLS_DIR)";
 
 /// Build the command registry: the built-ins, then one `/<skill-name>` per discovered
 /// skill (its summary condensed from the skill description).
@@ -155,6 +160,8 @@ pub enum SlashOutcome {
     ClearContext,
     /// Quit the TUI.
     Quit,
+    /// Open the TUI's skills-only navigable palette (`/skills`). No user/model turn.
+    BrowseSkills,
     /// Submit this text to the model as a user turn (a skill's steering prompt).
     Steer(String),
     /// Start a goal-driven hunt in the current session (`/goal <text>`). The string is
@@ -209,7 +216,7 @@ pub fn run_command(cmd: &SlashCommand, args: &str, cmds: &[SlashCommand]) -> Sla
             "quit" => SlashOutcome::Quit,
             "help" => SlashOutcome::Note(help_text(cmds)),
             "login" => SlashOutcome::Note(LOGIN_GUIDANCE.to_string()),
-            "skills" => SlashOutcome::Note(skills_text(cmds)),
+            "skills" => SlashOutcome::BrowseSkills,
             "compact" => SlashOutcome::Compact,
             "goal" => {
                 let goal = args.trim();
@@ -306,18 +313,6 @@ fn help_text(cmds: &[SlashCommand]) -> String {
     s
 }
 
-fn skills_text(cmds: &[SlashCommand]) -> String {
-    let skills: Vec<&SlashCommand> = cmds.iter().filter(|c| c.kind == SlashKind::Skill).collect();
-    if skills.is_empty() {
-        return "no hunt-skills loaded (configure --skills-dir / [skills].dirs / $BERSERKER_SKILLS_DIR)".to_string();
-    }
-    let mut s = format!("{} skill(s):", skills.len());
-    for c in skills {
-        s.push_str(&format!("\n  /{}  —  {}", c.name, c.summary));
-    }
-    s
-}
-
 /// What a key does while the palette is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -409,8 +404,9 @@ mod tests {
         match dispatch("/login", &cmds) {
             SlashOutcome::Note(n) => {
                 assert_eq!(n, LOGIN_GUIDANCE);
+                assert!(n.contains("bsk-mythos-auth"));
                 assert!(n.contains("claude auth login --console"));
-                assert!(n.contains("Leave this TUI open"));
+                assert!(n.contains("Leave this Berserker session open"));
             }
             other => panic!("expected login Note, got {other:?}"),
         }
@@ -422,13 +418,7 @@ mod tests {
             }
             other => panic!("expected Note, got {other:?}"),
         }
-        match dispatch("/skills", &cmds) {
-            SlashOutcome::Note(n) => {
-                assert!(n.contains("/xss-hunt"));
-                assert!(!n.contains("/help")); // only skills listed
-            }
-            other => panic!("expected Note, got {other:?}"),
-        }
+        assert_eq!(dispatch("/skills", &cmds), SlashOutcome::BrowseSkills);
     }
 
     #[test]

@@ -476,10 +476,19 @@ class ToolBatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _AssistantMessage:
-    def __init__(self, content, usage=None, parent_tool_use_id=None):
+    def __init__(
+        self,
+        content,
+        usage=None,
+        parent_tool_use_id=None,
+        message_id=None,
+        uuid=None,
+    ):
         self.content = content
         self.parent_tool_use_id = parent_tool_use_id
         self.usage = usage
+        self.message_id = message_id
+        self.uuid = uuid
 
 
 class _ResultMessage:
@@ -575,6 +584,7 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(done["error_kind"], "auth_required")
                 self.assertEqual(done["error"], runner.AUTH_REQUIRED_MESSAGE)
                 self.assertEqual(done["cost_usd"], cost)
+                self.assertIn("bsk-mythos-auth", done["error"])
                 self.assertNotIn("/login", done["error"])
                 self.assertNotIn("wrkspc_private", done["error"])
                 self.assertNotIn("supersecret", done["error"])
@@ -655,6 +665,141 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[1]["input_tokens"], 160)
         self.assertEqual(events[1]["output_tokens"], 7)
         self.assertEqual(events[2]["usage"]["cache_creation_1h_input_tokens"], 20)
+
+    async def test_duplicate_response_identity_is_emitted_once(self):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        usage = {"input_tokens": 10, "output_tokens": 7}
+
+        async def messages():
+            # message_id wins over a changing SDK-envelope uuid.
+            yield _AssistantMessage(
+                [], usage=usage, message_id="msg-1", uuid="envelope-1"
+            )
+            yield _AssistantMessage(
+                [], usage=usage, message_id="msg-1", uuid="envelope-2"
+            )
+            # Equal numeric usage on another response is real traffic.
+            yield _AssistantMessage([], usage=usage, message_id="msg-2")
+            # uuid is the fallback when the provider id is absent.
+            yield _AssistantMessage([], usage=usage, uuid="envelope-3")
+            yield _AssistantMessage([], usage=usage, uuid="envelope-3")
+            # A shell with no usage does not consume the identity; a later
+            # populated envelope for that response still emits once.
+            yield _AssistantMessage([], message_id="late-usage")
+            yield _AssistantMessage([], usage=usage, message_id="late-usage")
+            yield _ResultMessage(usage={"input_tokens": 40, "output_tokens": 28})
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(side_effect=messages),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        bridge.context_window = 1_000_000
+
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            await bridge.turn("deduplicate responses")
+
+        contexts = [event for event in events if event["type"] == "context"]
+        response_usages = [
+            event for event in events if event["type"] == "response_usage"
+        ]
+        self.assertEqual(len(contexts), 4)
+        self.assertEqual(len(response_usages), 4)
+        self.assertEqual(
+            sum(event["usage"]["output_tokens"] for event in response_usages),
+            28,
+        )
+        encoded = "\n".join(str(event) for event in events)
+        for private_identity in (
+            "msg-1",
+            "msg-2",
+            "envelope-1",
+            "envelope-3",
+            "late-usage",
+        ):
+            self.assertNotIn(private_identity, encoded)
+
+    async def test_response_identity_scope_resets_for_the_next_sdk_turn(self):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        async def first_messages():
+            yield _AssistantMessage(
+                [], usage={"input_tokens": 3}, message_id="reused-id"
+            )
+            yield _ResultMessage()
+
+        async def second_messages():
+            yield _AssistantMessage(
+                [], usage={"input_tokens": 4}, message_id="reused-id"
+            )
+            yield _ResultMessage()
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(
+                side_effect=[first_messages(), second_messages()]
+            ),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        bridge.context_window = 1_000_000
+
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            await bridge.turn("first")
+            await bridge.turn("second")
+
+        response_usages = [
+            event for event in events if event["type"] == "response_usage"
+        ]
+        self.assertEqual(len(response_usages), 2)
+        self.assertEqual(
+            [event["usage"]["uncached_input_tokens"] for event in response_usages],
+            [3, 4],
+        )
+
+    def test_response_identity_prefers_message_id_then_uuid(self):
+        message = _AssistantMessage([], message_id="provider", uuid="sdk")
+        self.assertEqual(
+            runner._assistant_response_identity(message),
+            ("message_id", "provider"),
+        )
+        message.message_id = None
+        self.assertEqual(
+            runner._assistant_response_identity(message), ("uuid", "sdk")
+        )
+
+    def test_response_identity_cache_is_bounded(self):
+        seen = {}
+        with mock.patch.object(runner, "MAX_RESPONSE_IDENTITIES", 2):
+            for message_id in ("one", "two", "three"):
+                self.assertTrue(
+                    runner._mark_response_once(
+                        seen, _AssistantMessage([], message_id=message_id)
+                    )
+                )
+        self.assertEqual(list(seen), [("message_id", "two"), ("message_id", "three")])
 
     async def test_sdk_owned_tool_block_without_handler_completes(self):
         events = []

@@ -1022,7 +1022,7 @@ async fn report_agent_stop(outcome: &RunOutcome, cost_cap_usd: Option<f64>, noti
                 .await;
         }
         StopReason::AuthRequired => eprintln!(
-            "[stopped] Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry"
+            "[stopped] Mythos authentication required — run `bsk-mythos-auth` for the isolated profile, or `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry"
         ),
         StopReason::Done => {}
     }
@@ -1237,7 +1237,7 @@ async fn run_agent(
         }
         if summary.last_stop == Some(StopReason::AuthRequired) {
             eprintln!(
-                "[stopped] Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry"
+                "[stopped] Mythos authentication required — run `bsk-mythos-auth` for the isolated profile, or `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry"
             );
         }
         report_usage(cfg, Some(summary.usage));
@@ -3955,6 +3955,14 @@ impl TtySink {
     fn red(&self, s: &str) -> String {
         self.channel.render(s)
     }
+    fn blocked_command_bodies(&self, name: &str, reason: &str, command: &str) -> (String, String) {
+        let blocked = format!("{name} blocked  {}", self.red(reason));
+        // The complete command crosses the redaction chokepoint before the
+        // deterministic display cap is applied.
+        let command = self.red(command);
+        let preview = one_line(&command, berserker::agent::BLOCKED_COMMAND_PREVIEW_CHARS);
+        (blocked, format!("command: {preview}"))
+    }
     fn open_tag(&self) -> String {
         style::paint(Role::Dim, "[thinking]", self.color)
     }
@@ -4059,6 +4067,17 @@ impl EventSink for TtySink {
         }
         let body = format!("{name} blocked  {}", self.red(reason));
         eprintln!("{}", style::line(Role::Blocked, &body, self.color));
+    }
+    fn on_blocked_command(&mut self, name: &str, reason: &str, command: &str) {
+        self.end_reasoning();
+        // Safety blocks and their directly associated command remain visible
+        // under --no-tools. Fully quiet output stays fully quiet.
+        if self.quiet {
+            return;
+        }
+        let (blocked, command) = self.blocked_command_bodies(name, reason, command);
+        eprintln!("{}", style::line(Role::Blocked, &blocked, self.color));
+        eprintln!("{}", style::line(Role::Blocked, &command, self.color));
     }
     fn on_context(
         &mut self,
@@ -5202,5 +5221,35 @@ mod tests {
 
         let off = TtySink::new(opts(false, false, false), chan(false));
         assert_eq!(off.red("https://acme.com"), "https://acme.com");
+    }
+
+    #[test]
+    fn plain_blocked_command_preview_ignores_no_tools_and_redacts_before_eliding() {
+        let sink = TtySink::new(opts(false, false, true), chan(true));
+        assert!(!sink.show_tools && !sink.quiet);
+        let raw = format!("cd /tmp/work\n&& curl https://acme.com/{}", "x".repeat(400));
+        let (blocked, command) = sink.blocked_command_bodies("shell", "blocked for acme.com", &raw);
+
+        assert!(!blocked.contains("acme.com"), "{blocked}");
+        assert!(!command.contains("acme.com"), "{command}");
+        assert!(command.starts_with("command: "), "{command}");
+        assert!(!command.contains('\n'), "{command}");
+        assert!(command.ends_with('…'), "{command}");
+        assert!(
+            command.strip_prefix("command: ").unwrap().chars().count()
+                <= berserker::agent::BLOCKED_COMMAND_PREVIEW_CHARS + 1,
+            "{command}"
+        );
+
+        let off = TtySink::new(opts(false, false, true), chan(false));
+        let (_, command) = off.blocked_command_bodies(
+            "shell",
+            "policy",
+            "cd /tmp/work\n&& rm -rf scratch && echo done",
+        );
+        assert_eq!(
+            command,
+            "command: cd /tmp/work && rm -rf scratch && echo done"
+        );
     }
 }

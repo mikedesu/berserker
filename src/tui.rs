@@ -97,6 +97,13 @@ pub enum UiEvent {
         name: String,
         reason: String,
     },
+    /// A shell policy denial with the exact command bound to that call. The raw
+    /// command stays structured until render so redaction precedes truncation.
+    BlockedCommand {
+        name: String,
+        reason: String,
+        command: String,
+    },
     /// Cheap Rust pre-request estimate. It is a fallback only: once a provider
     /// measurement arrives in this visible exchange, later estimates are ignored.
     ContextEstimate {
@@ -114,8 +121,12 @@ pub enum UiEvent {
     /// The current turn's running token usage (for the live footer cost).
     Usage(Usage),
     /// One SDK response's provisional pricing counters. These accumulate only
-    /// into the in-flight cost estimate, never the authoritative token line.
+    /// into the in-flight cost estimate and visible turn-I/O preview, never
+    /// authoritative session accounting.
     ResponseUsage(ResponseUsage),
+    /// Hidden assessment/compaction response usage. It advances pending cost
+    /// only and must not touch the visible turn's I/O counter.
+    InternalResponseUsage(ResponseUsage),
     /// Provider-reported cumulative run spend. This is authoritative (Mythos),
     /// unlike the static token-rate estimate used for supported HTTP models.
     ProviderCost {
@@ -179,6 +190,13 @@ impl EventSink for TuiSink {
             reason: reason.to_string(),
         });
     }
+    fn on_blocked_command(&mut self, name: &str, reason: &str, command: &str) {
+        self.send(UiEvent::BlockedCommand {
+            name: name.to_string(),
+            reason: reason.to_string(),
+            command: command.to_string(),
+        });
+    }
     fn on_context_estimate(&mut self, used: u64, threshold: Option<u64>, window: u64) {
         self.send(UiEvent::ContextEstimate {
             used,
@@ -233,6 +251,9 @@ impl EventSink for TuiSink {
     fn on_response_usage(&mut self, usage: &ResponseUsage) {
         self.send(UiEvent::ResponseUsage(*usage));
     }
+    fn on_internal_response_usage(&mut self, usage: &ResponseUsage) {
+        self.send(UiEvent::InternalResponseUsage(*usage));
+    }
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.send(UiEvent::Compaction {
             folded,
@@ -276,6 +297,9 @@ enum ConvKind {
 struct ConvBlock {
     kind: ConvKind,
     text: String,
+    /// Raw shell command associated with a blocked activity. It remains separate
+    /// so every frame redacts the full value before making the visible preview.
+    blocked_command: Option<String>,
     /// Generated paste-capsule labels that are safe to show in redacted mode. Only
     /// user blocks populated from [`InputSubmission`] carry these; authored text that
     /// merely resembles a capsule remains masked.
@@ -378,13 +402,21 @@ impl Approver for TuiProjectApprover {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PaletteScope {
+    #[default]
+    AllCommands,
+    SkillsOnly,
+}
+
 /// The render model. `apply` folds loop events in; the editor + scroll are driven
 /// by [`Action`]s. The interesting logic is testable without a terminal.
 pub struct App {
     conversation: Vec<ConvBlock>,
     context: Option<(u64, Option<u64>, u64)>,
-    /// Authoritative input/output composition of the latest provider context
-    /// reading. Estimates and local folds clear it instead of fabricating a split.
+    /// Validated input/output composition of the latest provider context reading.
+    /// Kept for typed reducer compatibility and validation; the footer deliberately
+    /// uses cumulative `turn_io` instead of presenting this one-response split.
     context_split: Option<ContextSplit>,
     /// A provider measurement has won context precedence in the current visible
     /// assistant exchange. Reset at a new exchange or a real local fold.
@@ -436,6 +468,12 @@ pub struct App {
     /// Kept separate from `turn_usage` so provisional counters cannot enter
     /// token metadata or authoritative session accounting.
     pending_response_usage: ResponseUsage,
+    /// API input/output traffic for the current (or most recently settled)
+    /// operator-visible turn. Provisional unique SDK responses accumulate here
+    /// while work is live; final provider [`Usage`] replaces them atomically.
+    /// It survives the idle boundary and resets only when the next visible turn
+    /// begins. Hidden assessment/compaction traffic never enters this field.
+    turn_io: Usage,
     /// Optional session-log tee (`--log`). Every applied event is mirrored here
     /// (redacted inside the sink); typed turns + per-turn token totals are logged
     /// explicitly. `None` ⇒ no logging.
@@ -456,6 +494,9 @@ pub struct App {
     /// The slash-command registry (built-ins + one per discovered skill). Empty ⇒ the
     /// palette never opens (e.g. `App::default`/tests). Set by [`run`] from the config.
     commands: Vec<SlashCommand>,
+    /// `/` browses every command; `/skills` switches the same popup into a skills-only
+    /// view until it is invoked or dismissed.
+    palette_scope: PaletteScope,
     /// The highlighted row in the open palette (into the filtered matches).
     palette_sel: usize,
     /// The current turn's running token usage (updated live via `on_usage`), shown
@@ -526,11 +567,13 @@ impl Default for App {
             provider_cost_usd: None,
             provider_cost_pending: false,
             pending_response_usage: ResponseUsage::default(),
+            turn_io: Usage::default(),
             log: None,
             auto: false,
             hunt: false,
             status: None,
             commands: Vec::new(),
+            palette_scope: PaletteScope::AllCommands,
             palette_sel: 0,
             turn_usage: Usage::default(),
             quit_armed: false,
@@ -629,6 +672,7 @@ impl App {
                 UiEvent::ToolCall { name, args } => l.on_tool_call(name, args),
                 UiEvent::ToolResult { name, result, ok } => l.on_tool_result(name, result, *ok),
                 UiEvent::Blocked { name, reason } => l.on_blocked(name, reason),
+                UiEvent::BlockedCommand { name, reason, .. } => l.on_blocked(name, reason),
                 UiEvent::ContextEstimate {
                     used,
                     threshold,
@@ -650,7 +694,9 @@ impl App {
                 | UiEvent::ProviderCost { .. } => {}
                 // Token totals are logged at the authoritative turn boundary;
                 // provisional usage is display-only.
-                UiEvent::Usage(_) | UiEvent::ResponseUsage(_) => {}
+                UiEvent::Usage(_)
+                | UiEvent::ResponseUsage(_)
+                | UiEvent::InternalResponseUsage(_) => {}
             }
         }
         match ev {
@@ -674,6 +720,11 @@ impl App {
             UiEvent::Blocked { name, reason } => {
                 self.act(Role::Blocked, format!("{name} blocked  {reason}"))
             }
+            UiEvent::BlockedCommand {
+                name,
+                reason,
+                command,
+            } => self.blocked_command(name, reason, command),
             UiEvent::ContextEstimate {
                 used,
                 threshold,
@@ -731,9 +782,15 @@ impl App {
             // when final usage arrives after streamed content.
             UiEvent::Usage(u) => {
                 self.turn_usage = u;
+                self.turn_io = u;
                 self.record_turn_usage(u);
             }
             UiEvent::ResponseUsage(u) => {
+                add_response_usage(&mut self.pending_response_usage, &u);
+                add_response_io(&mut self.turn_io, &u);
+                self.provider_cost_pending = self.provider_cost_usd.is_some();
+            }
+            UiEvent::InternalResponseUsage(u) => {
                 add_response_usage(&mut self.pending_response_usage, &u);
                 self.provider_cost_pending = self.provider_cost_usd.is_some();
             }
@@ -753,6 +810,7 @@ impl App {
         self.turn_metadata = None;
         self.turn_answer = None;
         self.provider_context_for_turn = false;
+        self.turn_io = Usage::default();
         self.conv_scroll = 0;
     }
 
@@ -794,6 +852,7 @@ impl App {
             ConvBlock {
                 kind,
                 text,
+                blocked_command: None,
                 safe_labels: Vec::new(),
             },
         );
@@ -810,6 +869,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Answer,
             text: text.to_string(),
+            blocked_command: None,
             safe_labels: Vec::new(),
         });
         self.turn_answer = Some(self.conversation.len() - 1);
@@ -881,6 +941,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind,
             text: text.to_string(),
+            blocked_command: None,
             safe_labels: Vec::new(),
         });
     }
@@ -897,6 +958,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::User,
             text: text.to_string(),
+            blocked_command: None,
             safe_labels,
         });
         self.conv_scroll = 0; // jump to the bottom on a new turn
@@ -913,6 +975,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Banner,
             text: art.to_string(),
+            blocked_command: None,
             safe_labels: Vec::new(),
         });
     }
@@ -926,6 +989,7 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Note,
             text: text.to_string(),
+            blocked_command: None,
             safe_labels: Vec::new(),
         });
     }
@@ -935,6 +999,16 @@ impl App {
         self.conversation.push(ConvBlock {
             kind: ConvKind::Activity(role),
             text: body,
+            blocked_command: None,
+            safe_labels: Vec::new(),
+        });
+    }
+
+    fn blocked_command(&mut self, name: String, reason: String, command: String) {
+        self.conversation.push(ConvBlock {
+            kind: ConvKind::Activity(Role::Blocked),
+            text: format!("{name} blocked  {reason}"),
+            blocked_command: Some(command),
             safe_labels: Vec::new(),
         });
     }
@@ -1076,12 +1150,14 @@ impl App {
         let submission = self.input_submission();
         self.input = fresh_input();
         self.paste_capsules.clear();
+        self.palette_scope = PaletteScope::AllCommands;
         submission
     }
 
     fn clear_input(&mut self) {
         self.input = fresh_input();
         self.paste_capsules.clear();
+        self.palette_scope = PaletteScope::AllCommands;
         self.history_pos = None; // stop browsing history on a clear
         self.history_draft.clear();
     }
@@ -1138,6 +1214,7 @@ impl App {
     fn set_input(&mut self, text: &str) {
         self.input = fresh_input();
         self.paste_capsules.clear();
+        self.palette_scope = PaletteScope::AllCommands;
         if text.chars().count() < PASTE_CAPSULE_MIN_CHARS {
             self.input.insert_str(text);
             return;
@@ -1288,12 +1365,25 @@ impl App {
     fn palette_query(&self) -> String {
         let line = self.input.lines().first().cloned().unwrap_or_default();
         let after = line.strip_prefix('/').unwrap_or("");
+        if self.palette_scope == PaletteScope::SkillsOnly {
+            return after
+                .strip_prefix("skills")
+                .unwrap_or(after)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+        }
         after.split_whitespace().next().unwrap_or("").to_string()
     }
 
     /// The commands matching the current query (prefix then substring).
     fn palette_matches(&self) -> Vec<&SlashCommand> {
-        slash::filter_commands(&self.commands, &self.palette_query())
+        let mut matches = slash::filter_commands(&self.commands, &self.palette_query());
+        if self.palette_scope == PaletteScope::SkillsOnly {
+            matches.retain(|command| command.kind == SlashKind::Skill);
+        }
+        matches
     }
 
     /// Move the palette selection (wrapping), clamped to the match count.
@@ -1309,6 +1399,31 @@ impl App {
 
     /// Reset the selection to the top (after the filter changes on an edit).
     fn palette_reset(&mut self) {
+        self.palette_sel = 0;
+        if !self
+            .input
+            .lines()
+            .first()
+            .is_some_and(|line| line.starts_with('/'))
+        {
+            self.palette_scope = PaletteScope::AllCommands;
+        }
+    }
+
+    /// Replace `/skills` with the skills-only browser. With no discovered skills,
+    /// retain the old local warning instead of opening an empty popup.
+    fn open_skills_palette(&mut self) {
+        self.clear_input();
+        if !self
+            .commands
+            .iter()
+            .any(|command| command.kind == SlashKind::Skill)
+        {
+            self.note(Role::Prompt, slash::NO_SKILLS_GUIDANCE.to_string());
+            return;
+        }
+        self.input.insert_str("/skills ");
+        self.palette_scope = PaletteScope::SkillsOnly;
         self.palette_sel = 0;
     }
 
@@ -1338,24 +1453,32 @@ impl App {
                 None
             } else {
                 let cmd = matches[self.palette_sel.min(matches.len() - 1)].clone();
-                let after = line.strip_prefix('/').unwrap_or("");
-                let display_args = after
-                    .split_once(char::is_whitespace)
-                    .map(|x| x.1)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let full_after = draft.full.strip_prefix('/').unwrap_or("");
-                let full_args = full_after
-                    .split_once(char::is_whitespace)
-                    .map(|x| x.1)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let (display_args, full_args) = if self.palette_scope == PaletteScope::SkillsOnly {
+                    (String::new(), String::new())
+                } else {
+                    let after = line.strip_prefix('/').unwrap_or("");
+                    let display_args = after
+                        .split_once(char::is_whitespace)
+                        .map(|x| x.1)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let full_after = draft.full.strip_prefix('/').unwrap_or("");
+                    let full_args = full_after
+                        .split_once(char::is_whitespace)
+                        .map(|x| x.1)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    (display_args, full_args)
+                };
                 Some((cmd, display_args, full_args))
             }
         };
         let Some((cmd, display_args, full_args)) = resolved else {
+            if self.palette_scope == PaletteScope::SkillsOnly {
+                return PaletteRun::Handled;
+            }
             // No match ⇒ the typed `/`-line is not a command; send it verbatim.
             return PaletteRun::Submit(self.take_input());
         };
@@ -1363,6 +1486,10 @@ impl App {
         let full_outcome = slash::run_command(&cmd, &full_args, &self.commands);
         match full_outcome {
             SlashOutcome::Quit => PaletteRun::Quit,
+            SlashOutcome::BrowseSkills => {
+                self.open_skills_palette();
+                PaletteRun::Handled
+            }
             SlashOutcome::ClearContext => {
                 // Input is cleared as part of the context reset (handled in the run loop,
                 // which also owns `messages`).
@@ -1656,6 +1783,17 @@ fn conversation_text(app: &App) -> Text<'static> {
                     Span::styled(format!("{} ", role.glyph()), role_style(role)),
                     Span::styled(line_of(&block.text), role_style(role)),
                 ]));
+                if let Some(command) = &block.blocked_command {
+                    // Redact the complete command first, then flatten and elide it.
+                    // This order prevents a secret clipped at the preview boundary
+                    // from escaping the presentation chokepoint.
+                    let command = app.channel.render(command);
+                    let preview = one_line(&command, crate::agent::BLOCKED_COMMAND_PREVIEW_CHARS);
+                    lines.push(Line::styled(
+                        format!("  command: {preview}"),
+                        role_style(role),
+                    ));
+                }
             }
             ConvKind::Answer => {
                 if redacted {
@@ -1744,18 +1882,23 @@ fn footer_line_at(app: &App, now: Instant) -> Line<'static> {
     let mut has_metric = false;
     if let Some((used, _, window)) = app.context {
         let mut ctx = format!(" ctx {}", fmt_context_tokens(used));
-        if let Some(split) = app.context_split {
-            ctx.push_str(&format!(
-                " ({} in / {} out)",
-                fmt_context_tokens(split.input_tokens),
-                fmt_context_tokens(split.output_tokens)
-            ));
-        }
         if window > 0 {
             let pct = used as f64 * 100.0 / window as f64;
             ctx.push_str(&format!(" . {pct:.1}%"));
         }
         spans.push(Span::styled(ctx, Style::default().fg(Color::DarkGray)));
+        has_metric = true;
+    }
+    if app.turn_io.prompt_tokens > 0 || app.turn_io.completion_tokens > 0 {
+        spans.push(Span::styled(
+            format!(
+                "{}turn I/O {} in / {} out",
+                if has_metric { " . " } else { " " },
+                fmt_tokens(app.turn_io.prompt_tokens),
+                fmt_tokens(app.turn_io.completion_tokens)
+            ),
+            Style::default().fg(Color::DarkGray),
+        ));
         has_metric = true;
     }
     // Prefer real cumulative provider spend (Mythos) over a static token-rate
@@ -1940,17 +2083,23 @@ fn render_palette(frame: &mut ratatui::Frame, app: &App, input_area: Rect) {
     let area = frame.area();
     let matches = app.palette_matches();
     const MAX_ROWS: usize = 8;
-    let more = matches.len().saturating_sub(MAX_ROWS);
 
     let mut lines: Vec<Line> = Vec::new();
     if matches.is_empty() {
-        lines.push(Line::styled(
-            "no matching command — Enter sends as a message",
-            Style::default().fg(Color::DarkGray),
-        ));
+        let empty = if app.palette_scope == PaletteScope::SkillsOnly {
+            "no matching skill — keep typing or Esc"
+        } else {
+            "no matching command — Enter sends as a message"
+        };
+        lines.push(Line::styled(empty, Style::default().fg(Color::DarkGray)));
     } else {
         let sel = app.palette_sel.min(matches.len() - 1);
-        for (i, c) in matches.iter().take(MAX_ROWS).enumerate() {
+        let start = sel
+            .saturating_sub(MAX_ROWS - 1)
+            .min(matches.len().saturating_sub(MAX_ROWS));
+        let end = (start + MAX_ROWS).min(matches.len());
+        for (offset, c) in matches[start..end].iter().enumerate() {
+            let i = start + offset;
             let selected = i == sel;
             let marker = if selected { "▸ " } else { "  " };
             let name_style = if selected {
@@ -1974,9 +2123,11 @@ fn render_palette(frame: &mut ratatui::Frame, app: &App, input_area: Rect) {
                 ),
             ]));
         }
-        if more > 0 {
+        let above = start;
+        let below = matches.len().saturating_sub(end);
+        if above > 0 || below > 0 {
             lines.push(Line::styled(
-                format!("  … +{more} more"),
+                format!("  ↑ {above} above · ↓ {below} below"),
                 Style::default().fg(Color::DarkGray),
             ));
         }
@@ -1996,7 +2147,11 @@ fn render_palette(frame: &mut ratatui::Frame, app: &App, input_area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(" / commands ");
+        .title(if app.palette_scope == PaletteScope::SkillsOnly {
+            " / skills "
+        } else {
+            " / commands "
+        });
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
@@ -2242,6 +2397,16 @@ fn add_response_usage(acc: &mut ResponseUsage, u: &ResponseUsage) {
     acc.cache_creation_1h_input_tokens = acc
         .cache_creation_1h_input_tokens
         .saturating_add(u.cache_creation_1h_input_tokens);
+}
+
+fn add_response_io(acc: &mut Usage, u: &ResponseUsage) {
+    let input = u
+        .uncached_input_tokens
+        .saturating_add(u.cache_read_input_tokens)
+        .saturating_add(u.cache_creation_input_tokens);
+    acc.prompt_tokens = acc.prompt_tokens.saturating_add(input);
+    acc.completion_tokens = acc.completion_tokens.saturating_add(u.output_tokens);
+    acc.total_tokens = acc.prompt_tokens.saturating_add(acc.completion_tokens);
 }
 
 /// Record a typed operator submission for Up/Down recall: add it to the in-memory ring
@@ -2565,7 +2730,7 @@ pub async fn run<P: Provider>(
                     if o.stop == StopReason::AuthRequired {
                         app.note(
                             Role::Error,
-                            "Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry",
+                            "Mythos authentication required — run `bsk-mythos-auth` for the isolated profile, or `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry",
                         );
                     }
                     app.log_turn_end(Some(&o.usage));
@@ -3163,7 +3328,7 @@ pub async fn run<P: Provider>(
                                             if r.auth_required {
                                                 app.note(
                                                     Role::Error,
-                                                    "Mythos authentication required — run `claude auth login --console` in another terminal, then retry",
+                                                    "Mythos authentication required — run `bsk-mythos-auth` for the isolated profile, or `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry",
                                                 );
                                             } else {
                                                 report_compaction_tui(&r, &mut app);
@@ -3375,7 +3540,7 @@ pub async fn run_mythos_chat(
                     if outcome.stop == StopReason::AuthRequired {
                         app.note(
                             Role::Error,
-                            "Mythos authentication required — run `claude auth login --console` in another terminal, select the Console account/workspace with Mythos access, then retry",
+                            "Mythos authentication required — run `bsk-mythos-auth` for the isolated profile, or `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry",
                         );
                     }
                     if outcome.stop == StopReason::Done {
@@ -3961,8 +4126,7 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// Footer context counters keep one decimal place so the input/output split is
-/// visually comparable (`40.0k`, not `40k`) and matches the live gauge contract.
+/// Footer context occupancy keeps one decimal place (`47.6k`, not `47.6 k`).
 fn fmt_context_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}m", n as f64 / 1_000_000.0)
@@ -4235,6 +4399,47 @@ mod tests {
         assert!(
             shown.contains("approval required"),
             "safety block hidden: {shown}"
+        );
+    }
+
+    #[test]
+    fn blocked_shell_command_stays_visible_redacted_and_bounded_under_no_tools() {
+        let mut app = App::new();
+        app.show_tools = false;
+        app.channel = chan(false, &["private.example"]);
+        let command = format!(
+            "cd /tmp/work\n&& curl https://private.example/{}",
+            "x".repeat(400)
+        );
+        app.apply(UiEvent::BlockedCommand {
+            name: "shell".into(),
+            reason: "catastrophic command".into(),
+            command: command.clone(),
+        });
+
+        let plain = flatten(&conversation_text(&app));
+        assert!(plain.contains("shell blocked"), "{plain}");
+        assert!(plain.contains("command: cd /tmp/work && curl"), "{plain}");
+        assert!(plain.contains('…'), "long preview was not elided: {plain}");
+        let command_line = plain
+            .lines()
+            .find(|line| line.contains("command:"))
+            .expect("command preview");
+        assert!(
+            command_line.chars().count()
+                <= "  command: ".chars().count() + crate::agent::BLOCKED_COMMAND_PREVIEW_CHARS + 1,
+            "preview exceeded cap: {command_line}"
+        );
+
+        // Activating redaction later must still process the full raw command before
+        // truncation; the conversation block does not retain a pre-truncated leak.
+        app.channel.activate();
+        let redacted = flatten(&conversation_text(&app));
+        assert!(!redacted.contains("private.example"), "{redacted}");
+        assert!(redacted.contains("command:"), "{redacted}");
+        assert_eq!(
+            app.conversation[0].blocked_command.as_deref(),
+            Some(command.as_str())
         );
     }
 
@@ -4827,7 +5032,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_matches_context_split_cost_and_working_contract() {
+    fn footer_matches_context_turn_io_cost_and_working_contract() {
         let now = Instant::now();
         let mut app = App::new();
         app.mode = Mode::Running;
@@ -4850,7 +5055,7 @@ mod tests {
         let footer = footer_str_at(&app, now);
         assert!(
             footer.contains(
-                "ctx 47.6k (40.0k in / 7.6k out) . 4.8% . ~$1.05 . ⠋ Working for 10m 11s"
+                "ctx 47.6k . 4.8% . turn I/O 125k in / 0 out . ~$1.05 . ⠋ Working for 10m 11s"
             ),
             "{footer}"
         );
@@ -4977,21 +5182,26 @@ mod tests {
         app.begin_provider_cost_pending();
         assert!(footer_str(&app).contains("$1.00 +pending"));
 
-        // The same SDK response updates context and provisional pricing. Live
-        // usage must not enter the authoritative turn token metadata.
+        // The same SDK response updates context, visible turn I/O, and
+        // provisional pricing. It still must not enter authoritative session
+        // accounting or the stable transcript metadata before settlement.
         app.apply(UiEvent::Context {
             used: 350_000,
             threshold: None,
             window: 1_000_000,
             split: ContextSplit::checked(350_000, 300_000, 50_000),
         });
+        assert!(
+            !footer_str(&app).contains("turn I/O"),
+            "a one-response context split must not masquerade as cumulative turn traffic"
+        );
         app.apply(UiEvent::ResponseUsage(ResponseUsage {
             uncached_input_tokens: 1_000_000,
             ..Default::default()
         }));
         let first = footer_str(&app);
         assert!(
-            first.contains("ctx 350.0k (300.0k in / 50.0k out) . 35.0%"),
+            first.contains("ctx 350.0k . 35.0% . turn I/O 1m in / 0 out"),
             "{first}"
         );
         assert!(first.contains("~$17.00"), "{first}");
@@ -5000,8 +5210,8 @@ mod tests {
 
         // A later response after a tool pause accumulates rather than replacing
         // the first response's pricing counters or touching final token
-        // accounting. Context composition, however, replaces with the latest
-        // individual response.
+        // accounting. Context occupancy replaces with the latest individual
+        // response while turn I/O remains monotonic.
         app.apply(UiEvent::Context {
             used: 360_000,
             threshold: None,
@@ -5014,7 +5224,7 @@ mod tests {
         }));
         let second = footer_str(&app);
         assert!(
-            second.contains("ctx 360.0k (340.0k in / 20.0k out) . 36.0%"),
+            second.contains("ctx 360.0k . 36.0% . turn I/O 1m in / 1m out"),
             "{second}"
         );
         assert!(second.contains("~$97.00"), "{second}");
@@ -5022,10 +5232,25 @@ mod tests {
         assert_eq!(app.pending_response_usage.output_tokens, 1_000_000);
         assert_eq!(app.usage.total_tokens, 0);
         assert_eq!(app.turn_usage.total_tokens, 0);
+        assert_eq!(app.turn_io.prompt_tokens, 1_000_000);
+        assert_eq!(app.turn_io.completion_tokens, 1_000_000);
 
-        // ResultMessage's SDK total is authoritative and replaces the estimate.
+        // ResultMessage's SDK spend and usage are authoritative. Cost replaces
+        // its estimate, and final aggregate usage atomically replaces the
+        // provisional turn-I/O counters instead of being added to them.
         app.apply(UiEvent::ProviderCost { spent_usd: 94.25 });
+        app.apply(UiEvent::Usage(Usage {
+            prompt_tokens: 1_250_000,
+            completion_tokens: 750_000,
+            total_tokens: 2_000_000,
+            ..Default::default()
+        }));
+        app.mode = Mode::Idle;
         let settled = footer_str(&app);
+        assert!(
+            settled.contains("turn I/O 1.25m in / 750k out"),
+            "{settled}"
+        );
         assert!(settled.contains("$94.25"), "{settled}");
         assert!(!settled.contains('~'), "{settled}");
         assert!(!settled.contains("+pending"), "{settled}");
@@ -5046,13 +5271,48 @@ mod tests {
         assert!(pending.contains("$2.00 +pending"), "{pending}");
         assert!(!pending.contains("~$"), "{pending}");
 
-        // Failure/cancellation drops the unresolved estimate instead of letting
-        // stale counters leak into the next request.
+        // Failure/cancellation drops the unresolved cost estimate but retains
+        // the actual response traffic for this now-idle visible turn.
         app.end_provider_cost_pending();
         let failed = footer_str(&app);
         assert!(failed.contains("$2.00"), "{failed}");
         assert!(!failed.contains("+pending"), "{failed}");
+        assert!(failed.contains("turn I/O 0 in / 100 out"), "{failed}");
         assert!(app.pending_response_usage.is_empty());
+
+        // The next visible turn, not the idle boundary, resets the display.
+        app.begin_assistant_turn();
+        assert!(!footer_str(&app).contains("turn I/O"));
+    }
+
+    #[test]
+    fn internal_response_usage_advances_cost_without_touching_visible_turn_io() {
+        let mut app = App::new();
+        app.model = "claude-mythos-5-2".to_string();
+        app.provider_cost_usd = Some(1.0);
+        app.begin_provider_cost_pending();
+
+        app.apply(UiEvent::InternalResponseUsage(ResponseUsage {
+            uncached_input_tokens: 1_000_000,
+            output_tokens: 10,
+            ..Default::default()
+        }));
+        let internal = footer_str(&app);
+        assert!(internal.contains("~$"), "{internal}");
+        assert!(!internal.contains("turn I/O"), "{internal}");
+
+        app.apply(UiEvent::ResponseUsage(ResponseUsage {
+            cache_read_input_tokens: 125_000,
+            output_tokens: 7,
+            ..Default::default()
+        }));
+        assert_eq!(app.turn_io.prompt_tokens, 125_000);
+        assert_eq!(app.turn_io.completion_tokens, 7);
+        assert!(
+            footer_str(&app).contains("turn I/O 125k in / 7 out"),
+            "{}",
+            footer_str(&app)
+        );
     }
 
     #[test]
@@ -5079,24 +5339,32 @@ mod tests {
             threshold: None,
             window: 1_000_000,
         });
+        app.apply(UiEvent::ResponseUsage(ResponseUsage {
+            uncached_input_tokens: 300_000,
+            output_tokens: 50_000,
+            ..Default::default()
+        }));
         assert_eq!(app.context, Some((350_000, None, 1_000_000)));
 
         let footer = footer_str(&app);
         let context_at = footer
-            .find("ctx 350.0k (300.0k in / 50.0k out) . 35.0%")
+            .find("ctx 350.0k . 35.0%")
             .expect("context calculation");
+        let io_at = footer.find("turn I/O 300k in / 50k out");
+        let io_at = io_at.expect("visible turn I/O");
         let cost_at = footer.find("$1.25").expect("provider cost");
         let hint_at = footer.find("Enter send").expect("keyboard hint");
         assert!(
-            context_at < cost_at && cost_at < hint_at,
+            context_at < io_at && io_at < cost_at && cost_at < hint_at,
             "wrong order: {footer}"
         );
 
         // Forty columns is the supported minimum. Metrics render first, so the
-        // context split remains first and later cost/control text may clip.
+        // context occupancy and turn-I/O label remain first; later values and
+        // control text may clip.
         let screen = frame_string(&app, MIN_WIDTH, MIN_HEIGHT);
         assert!(
-            screen.contains("ctx 350.0k (300.0k in / 50.0k"),
+            screen.contains("ctx 350.0k . 35.0% . turn I/O"),
             "context clipped: {screen}"
         );
 
@@ -5109,6 +5377,7 @@ mod tests {
         });
         assert_eq!(app.context, Some((125_000, None, 1_000_000)));
         assert_eq!(app.context_split, None);
+        assert_eq!(app.turn_io.total_tokens, 0);
     }
 
     #[test]
@@ -5353,6 +5622,12 @@ mod tests {
             window: 1_000_000,
             split: ContextSplit::checked(800_000, 750_000, 50_000),
         });
+        app.apply(UiEvent::Usage(Usage {
+            prompt_tokens: 1_420_000,
+            completion_tokens: 317,
+            total_tokens: 1_420_317,
+            ..Default::default()
+        }));
         report_compaction_tui(
             &FoldReport {
                 folded: 42,
@@ -5370,7 +5645,7 @@ mod tests {
         assert_eq!(app.context, Some((37_000, None, 1_000_000)));
         assert!(!app.provider_context_for_turn);
         assert!(
-            footer_str(&app).contains("ctx 37.0k . 3.7%"),
+            footer_str(&app).contains("ctx 37.0k . 3.7% . turn I/O 1.42m in / 317 out"),
             "post-fold gauge was not updated: {}",
             footer_str(&app)
         );
@@ -5907,6 +6182,24 @@ mod tests {
         app
     }
 
+    fn with_many_skills(input: &str, count: usize) -> App {
+        let skills: Vec<_> = (0..count)
+            .map(|index| {
+                a_skill(
+                    &format!("skill-{index:02}"),
+                    &format!("Exercise skill number {index:02}"),
+                )
+            })
+            .collect();
+        let mut app = App::new();
+        app.commands = slash::build_commands(&skills);
+        app.mode = Mode::Idle;
+        if !input.is_empty() {
+            app.input.insert_str(input);
+        }
+        app
+    }
+
     #[test]
     fn palette_open_requires_slash_single_line_and_idle() {
         assert!(!with_commands("").palette_open()); // empty input
@@ -5942,6 +6235,72 @@ mod tests {
             }
             _ => panic!("expected a steering submit"),
         }
+    }
+
+    #[test]
+    fn palette_skills_opens_browser_then_invokes_without_a_timeline_dump() {
+        let mut app = with_commands("/skills");
+        let conversation_before = app.conversation.len();
+
+        assert!(matches!(app.palette_run(), PaletteRun::Handled));
+        assert_eq!(app.conversation.len(), conversation_before);
+        assert_eq!(app.visible_input(), "/skills ");
+        assert_eq!(app.palette_scope, PaletteScope::SkillsOnly);
+        assert!(app.palette_open());
+        assert_eq!(
+            app.palette_matches()
+                .iter()
+                .map(|command| command.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["xss-hunt"]
+        );
+
+        match app.palette_run() {
+            PaletteRun::Submit(submission) => {
+                assert_eq!(submission.full, "Use the \"xss-hunt\" skill now.");
+            }
+            _ => panic!("expected the selected skill to submit a steering turn"),
+        }
+        assert_eq!(app.palette_scope, PaletteScope::AllCommands);
+    }
+
+    #[test]
+    fn palette_skills_without_loaded_skills_keeps_local_warning() {
+        let mut app = App::new();
+        app.commands = slash::build_commands(&[]);
+        app.mode = Mode::Idle;
+        app.input.insert_str("/skills");
+        let conversation_before = app.conversation.len();
+
+        assert!(matches!(app.palette_run(), PaletteRun::Handled));
+        assert!(app.input_empty());
+        assert_eq!(app.palette_scope, PaletteScope::AllCommands);
+        assert_eq!(app.conversation.len(), conversation_before + 1);
+        assert_eq!(
+            app.conversation.last().unwrap().text,
+            slash::NO_SKILLS_GUIDANCE
+        );
+    }
+
+    #[test]
+    fn skills_palette_filters_dismisses_and_keeps_no_match_local() {
+        let mut app = with_many_skills("/skills", 12);
+        assert!(matches!(app.palette_run(), PaletteRun::Handled));
+
+        app.input.insert_str("09");
+        assert_eq!(app.palette_matches().len(), 1);
+        assert_eq!(app.palette_matches()[0].name, "skill-09");
+
+        app.input = fresh_input();
+        app.input.insert_str("/skills does-not-exist");
+        let conversation_before = app.conversation.len();
+        assert!(matches!(app.palette_run(), PaletteRun::Handled));
+        assert_eq!(app.conversation.len(), conversation_before);
+        assert_eq!(app.palette_scope, PaletteScope::SkillsOnly);
+
+        app.clear_input();
+        assert!(app.input_empty());
+        assert_eq!(app.palette_scope, PaletteScope::AllCommands);
     }
 
     #[test]
@@ -6010,6 +6369,7 @@ mod tests {
         let note = app.conversation.last().unwrap();
         assert!(matches!(note.kind, ConvKind::Activity(Role::Prompt)));
         assert!(note.text.contains("claude auth login --console"));
+        assert!(note.text.contains("bsk-mythos-auth"));
         assert!(
             !app.conversation
                 .iter()
@@ -6119,5 +6479,26 @@ mod tests {
         // Ordinary text ⇒ no popup.
         let off = frame_string(&with_commands("hello"), 80, 24);
         assert!(!off.contains("commands"), "palette showed without a slash");
+    }
+
+    #[test]
+    fn skills_palette_viewport_follows_selection_beyond_eight_rows() {
+        let mut app = with_many_skills("/skills", 12);
+        assert!(matches!(app.palette_run(), PaletteRun::Handled));
+        for _ in 0..9 {
+            app.palette_move(1);
+        }
+        assert_eq!(app.palette_sel, 9);
+
+        let frame = frame_string(&app, 100, 24);
+        assert!(frame.contains("/ skills"), "skills title missing: {frame}");
+        assert!(
+            frame.contains("skill-09"),
+            "selected off-screen skill missing: {frame}"
+        );
+        assert!(
+            frame.contains("↑ 2 above · ↓ 2 below"),
+            "viewport counts missing: {frame}"
+        );
     }
 }
