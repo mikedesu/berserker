@@ -1526,6 +1526,7 @@ fn build_agent(
         );
         None
     };
+    let shell_sandbox_active = shell_sandbox.is_some();
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ShellTool::new(shell_sandbox)));
     registry.register(Arc::new(ReadFileTool));
@@ -1630,7 +1631,8 @@ fn build_agent(
     let policy = EngagementPolicy::new(workdir)
         .blocking_outward(block_outward)
         .allow_roots(allow_roots)
-        .slayer(cfg.slayer);
+        .slayer(cfg.slayer)
+        .shell_sandbox_active(shell_sandbox_active);
     // `Ask` decisions (e.g. an out-of-workspace write) need an operator answer. The
     // stdin approver only works with the plain sink; in the TUI a raw-mode prompt
     // corrupts the frame — and in an unattended loop there is nobody to answer — so

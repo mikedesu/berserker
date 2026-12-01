@@ -303,6 +303,11 @@ design** — ordinary local tool use runs without nagging. The load-bearing rule
   The shell fast-path lexes quotes, escapes, separators, redirects, active command/process
   substitutions, and heredocs: redirect-looking source text and data heredocs stay inert,
   while a heredoc executed by `sh`/`bash`/`zsh` (and equivalents) is checked recursively.
+  Relative write targets are resolved against cwd states carried through literal `cd`
+  commands and conservative `&&`/`||`/sequence flow; subshells, pipelines, substitutions,
+  and nested interpreter heredocs keep isolated cwd scopes. If cwd is dynamic, the
+  no-Landlock fallback asks instead of guessing; an active Landlock boundary may arbitrate
+  the ordinary write while the parser still denies every statically resolvable protected path.
   Destructive-program checks share that lexer and inspect one active command at a time:
   `rm -rf` flags and a protected `/`, home operand, or glob must belong to the same `rm`
   invocation (including supported `sudo`/`env`/`command` wrappers). Quoted source text or

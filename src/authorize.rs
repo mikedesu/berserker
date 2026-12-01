@@ -86,6 +86,13 @@ pub trait Authorizer: Send + Sync {
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, prompt: &str) -> bool;
+
+    /// Whether a human/operator decision can actually be requested in this mode.
+    /// The unattended/TUI fallback overrides this so a fail-closed automatic
+    /// decline is not misreported as a human rejection.
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 /// Allow everything (used in tests and as a trivial baseline).
@@ -104,6 +111,10 @@ pub struct DenyingApprover;
 #[async_trait]
 impl Approver for DenyingApprover {
     async fn approve(&self, _prompt: &str) -> bool {
+        false
+    }
+
+    fn is_available(&self) -> bool {
         false
     }
 }
@@ -146,6 +157,10 @@ pub struct EngagementPolicy {
     /// anywhere, no prompt, whatever the tool (file tools *or* `shell`). Only the
     /// catastrophic-write floor still applies (and the outward/VPN gate, separately).
     slayer: bool,
+    /// The shell child has an active kernel write boundary. When true, an ordinary
+    /// relative write whose cwd is genuinely dynamic may defer to Landlock; when
+    /// false, the lexical policy is the only boundary and must ask instead.
+    shell_sandbox_active: bool,
 }
 
 impl EngagementPolicy {
@@ -165,6 +180,7 @@ impl EngagementPolicy {
             write_whitelist: Mutex::new(HashSet::new()),
             block_outward: false,
             slayer: false,
+            shell_sandbox_active: false,
         }
     }
 
@@ -189,6 +205,15 @@ impl EngagementPolicy {
     /// write anywhere, no prompt, by any tool). The catastrophic-write floor still applies.
     pub fn slayer(mut self, on: bool) -> Self {
         self.slayer = on;
+        self
+    }
+
+    /// Tell the authorizer that this agent's shell child is actually confined by
+    /// the kernel write sandbox. Kept explicit rather than probing globally so the
+    /// policy and the exact `ShellTool` instance cannot disagree (notably in tests
+    /// and under `--slayer`).
+    pub fn shell_sandbox_active(mut self, active: bool) -> Self {
+        self.shell_sandbox_active = active;
         self
     }
 
@@ -258,7 +283,8 @@ impl Authorizer for EngagementPolicy {
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let shell = analyze_shell(command);
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let shell = analyze_shell_at(command, &self.workspace_root, home.as_deref());
                 if let Some(reason) = shell.catastrophic {
                     return Decision::deny(format!("refused catastrophic command: {reason}"));
                 }
@@ -275,25 +301,67 @@ impl Authorizer for EngagementPolicy {
                     ));
                 }
                 // Write confinement for shell writes: each path the command would write
-                // (cp/mv/tee/dd/install destinations, `>`/`>>` redirects, across `;`/`&&`/`|`
-                // statements, `~`/`$HOME` expanded) runs through the same `decide_write` as
-                // the file tools. This is the pre-exec **fast-path** (a clean "blocked, pivot"
+                // (cp/mv/tee/dd/install destinations and redirects) carries the possible
+                // cwd states at that command through `cd` and shell control flow, then runs
+                // through the same `decide_write` as the file tools. This is the pre-exec
+                // **fast-path** (a clean "blocked, pivot"
                 // before the command runs) and the **fallback** when kernel Landlock is
                 // unavailable — Landlock (Slice 5j) is the real, airtight enforcement. Coarse
                 // by design; the catastrophic floor applies here too.
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                for raw in shell.write_targets {
+                let mut strongest = Decision::allow();
+                for write in shell.write_targets {
+                    let raw = write.path;
                     let expanded = match &home {
                         Some(h) => expand_home(&raw, h),
                         None => raw,
                     };
-                    let target = normalize(&resolve(&self.workspace_root, &expanded));
-                    let decision = self.decide_write(&target);
-                    if decision.effect != Effect::Allow {
-                        return decision;
+                    let expanded_path = Path::new(&expanded);
+                    if expanded_path.is_absolute() {
+                        strongest = stronger_decision(
+                            strongest,
+                            self.decide_write(&normalize(expanded_path)),
+                        );
+                        continue;
+                    }
+
+                    for cwd in write.cwds {
+                        let decision = match cwd {
+                            ShellCwd::Known(cwd) => {
+                                self.decide_write(&normalize(&resolve(&cwd, &expanded)))
+                            }
+                            ShellCwd::Conditional(cwd) => {
+                                let decision =
+                                    self.decide_write(&normalize(&resolve(&cwd, &expanded)));
+                                if decision.effect == Effect::Ask && self.shell_sandbox_active {
+                                    // This resolution exists only if an earlier
+                                    // literal `cd` failed. Keep the branch for the
+                                    // catastrophic floor and fallback, but let the
+                                    // active kernel boundary arbitrate an ordinary
+                                    // out-of-area write rather than false-positive.
+                                    Decision::allow()
+                                } else {
+                                    decision
+                                }
+                            }
+                            ShellCwd::Unknown if self.slayer || self.shell_sandbox_active => {
+                                // In default mode Landlock owns this genuinely dynamic
+                                // case. Slayer intentionally has no area boundary; its
+                                // catastrophic floor remains best-effort for dynamic paths.
+                                Decision::allow()
+                            }
+                            ShellCwd::Unknown => Decision {
+                                effect: Effect::Ask,
+                                reason: Some(format!(
+                                    "the model wants to write a relative path ({expanded}) but the shell current directory cannot be determined safely"
+                                )),
+                                // There is no honest exact path to remember.
+                                remember: None,
+                            },
+                        };
+                        strongest = stronger_decision(strongest, decision);
                     }
                 }
-                Decision::allow()
+                strongest
             }
             // `http_fetch` is intentionally un-gated — it falls through to allow,
             // like `curl` in `shell`. The tool paces per host and self-IDs.
@@ -306,6 +374,24 @@ impl Authorizer for EngagementPolicy {
             .lock()
             .unwrap()
             .insert(PathBuf::from(key));
+    }
+}
+
+/// Keep evaluating every reachable cwd/target pair so an early `Ask` cannot mask
+/// a later catastrophic `Deny`. For equal effects the first reason/key remains
+/// stable, which keeps operator output deterministic.
+fn stronger_decision(current: Decision, candidate: Decision) -> Decision {
+    fn rank(effect: Effect) -> u8 {
+        match effect {
+            Effect::Allow => 0,
+            Effect::Ask => 1,
+            Effect::Deny => 2,
+        }
+    }
+    if rank(candidate.effect) > rank(current.effect) {
+        candidate
+    } else {
+        current
     }
 }
 
@@ -441,37 +527,85 @@ pub fn outward_action(command: &str) -> Option<String> {
 /// quoted argument or a data heredoc are inert; heredocs used as a shell
 /// interpreter's program are scanned recursively. It is still not a full shell
 /// parser: dynamically constructed targets and unmodelled tools remain the kernel
-/// sandbox's job. The caller resolves and normalizes each returned path.
+/// sandbox's job. This compatibility helper returns only the raw extracted paths;
+/// authorization uses the richer internal analysis that also carries cwd states.
 pub fn shell_write_targets(command: &str) -> Vec<String> {
-    analyze_shell(command).write_targets
+    analyze_shell(command)
+        .write_targets
+        .into_iter()
+        .map(|target| target.path)
+        .collect()
 }
 
 /// Recursion and body-size limits keep adversarial nesting from turning the policy
 /// pass into unbounded work. Normal tool calls are far below these ceilings.
 const MAX_SHELL_LEX_DEPTH: usize = 16;
 const MAX_NESTED_SHELL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SHELL_CWD_STATES: usize = 32;
 
 #[derive(Debug, Default)]
 struct ShellAnalysis {
-    write_targets: Vec<String>,
+    write_targets: Vec<ShellWriteTarget>,
     catastrophic: Option<String>,
 }
 
+#[derive(Debug)]
+struct ShellWriteTarget {
+    path: String,
+    cwds: Vec<ShellCwd>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ShellCwd {
+    Known(PathBuf),
+    /// The path is statically known but reachable only if a preceding `cd`
+    /// failed. Landlock may arbitrate ordinary writes on this uncertain branch;
+    /// the parser still resolves it for fallback and catastrophic enforcement.
+    Conditional(PathBuf),
+    Unknown,
+}
+
 fn analyze_shell(script: &str) -> ShellAnalysis {
+    analyze_shell_from(script, vec![ShellCwd::Unknown], None)
+}
+
+fn analyze_shell_at(script: &str, cwd: &Path, home: Option<&Path>) -> ShellAnalysis {
+    analyze_shell_from(script, vec![ShellCwd::Known(normalize(cwd))], home)
+}
+
+fn analyze_shell_from(
+    script: &str,
+    initial_cwds: Vec<ShellCwd>,
+    home: Option<&Path>,
+) -> ShellAnalysis {
     let mut analysis = ShellAnalysis::default();
     // Fork bomb, whitespace-insensitive. Keep this legacy floor independent of
     // ordinary command words; the scoped scanner below owns program/argv checks.
     if script.replace([' ', '\t'], "").contains(":(){:|:&};:") {
         analysis.catastrophic = Some("fork bomb".into());
     }
-    scan_shell(script, 0, &mut analysis);
+    scan_shell(script, 0, initial_cwds, home, &mut analysis);
     analysis
 }
 
 #[derive(Debug, Default)]
 struct LexicalCommand {
     words: Vec<String>,
+    write_targets: Vec<String>,
     heredocs: Vec<HeredocSpec>,
+    /// A parenthesized compound command. Its body is scanned in an isolated cwd
+    /// scope as soon as it is parsed; this marker keeps the compound command's
+    /// redirects and exit status attached to the surrounding control flow.
+    isolated: bool,
+}
+
+impl LexicalCommand {
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+            && self.write_targets.is_empty()
+            && self.heredocs.is_empty()
+            && !self.isolated
+    }
 }
 
 #[derive(Debug)]
@@ -486,6 +620,7 @@ struct HeredocSpec {
 struct QueuedHeredoc {
     spec: HeredocSpec,
     shell_program: bool,
+    cwds: Vec<ShellCwd>,
 }
 
 #[derive(Debug)]
@@ -504,7 +639,51 @@ enum RedirectKind {
     Heredoc { strip_tabs: bool },
 }
 
-fn scan_shell(script: &str, depth: usize, analysis: &mut ShellAnalysis) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellStatus {
+    Success,
+    Failure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowPath {
+    cwd: ShellCwd,
+    status: ShellStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connector {
+    Always,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Terminator {
+    End,
+    Sequence,
+    And,
+    Or,
+    Pipe,
+    Background,
+}
+
+#[derive(Debug)]
+struct PipelineState {
+    /// Every pipeline member starts in the parent cwd at pipeline entry. A `cd`
+    /// in any member is process-local and never changes these states.
+    active_cwds: Vec<ShellCwd>,
+    /// Conditional paths on which the pipeline was skipped.
+    skipped: Vec<FlowPath>,
+}
+
+fn scan_shell(
+    script: &str,
+    depth: usize,
+    initial_cwds: Vec<ShellCwd>,
+    home: Option<&Path>,
+    analysis: &mut ShellAnalysis,
+) {
     if depth > MAX_SHELL_LEX_DEPTH || (depth > 0 && script.len() > MAX_NESTED_SHELL_BYTES) {
         return;
     }
@@ -512,14 +691,41 @@ fn scan_shell(script: &str, depth: usize, analysis: &mut ShellAnalysis) {
     let mut index = 0;
     let mut command = LexicalCommand::default();
     let mut line_heredocs: Vec<QueuedHeredoc> = Vec::new();
+    let mut flow = dedup_flow_paths(
+        initial_cwds
+            .into_iter()
+            .map(|cwd| FlowPath {
+                cwd,
+                status: ShellStatus::Success,
+            })
+            .collect(),
+    );
+    let mut connector = Connector::Always;
+    let mut pipeline = None;
 
     while index < script.len() {
         match script.as_bytes()[index] {
             b' ' | b'\t' | b'\r' => index += 1,
             b'\n' => {
-                finish_lexical_command(&mut command, &mut line_heredocs, analysis);
+                finish_lexical_command(
+                    &mut command,
+                    &mut line_heredocs,
+                    analysis,
+                    &mut flow,
+                    &mut connector,
+                    &mut pipeline,
+                    Terminator::Sequence,
+                    home,
+                );
                 index += 1;
-                consume_heredocs(script, &mut index, &mut line_heredocs, depth, analysis);
+                consume_heredocs(
+                    script,
+                    &mut index,
+                    &mut line_heredocs,
+                    depth,
+                    home,
+                    analysis,
+                );
             }
             // At a word boundary `#` starts a shell comment. A `#` inside a word is
             // consumed by `parse_shell_word` and remains ordinary data.
@@ -531,20 +737,61 @@ fn scan_shell(script: &str, depth: usize, analysis: &mut ShellAnalysis) {
             // Process substitutions are words, not redirects, and their bodies are
             // active shell programs.
             b'<' | b'>' if script[index + 1..].starts_with('(') => {
-                let word = parse_shell_word(script, &mut index, depth, analysis);
+                let cwds = current_command_cwds(&flow, connector, pipeline.as_ref());
+                let word = parse_shell_word(script, &mut index, depth, &cwds, home, analysis);
                 if !word.text.is_empty() {
                     command.words.push(word.text);
                 }
             }
             b'<' | b'>' | b'&' if redirect_operator(script, index).is_some() => {
-                parse_redirection(script, &mut index, depth, &mut command, analysis, None);
+                let cwds = current_command_cwds(&flow, connector, pipeline.as_ref());
+                parse_redirection(
+                    script,
+                    &mut index,
+                    depth,
+                    &cwds,
+                    home,
+                    &mut command,
+                    analysis,
+                    None,
+                );
             }
-            b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' => {
-                finish_lexical_command(&mut command, &mut line_heredocs, analysis);
-                index += separator_len(script, index);
+            b'(' if command.is_empty() => {
+                if let Some(close) = matching_paren(script, index) {
+                    let cwds = current_command_cwds(&flow, connector, pipeline.as_ref());
+                    scan_shell(&script[index + 1..close], depth + 1, cwds, home, analysis);
+                    command.isolated = true;
+                    index = close + 1;
+                } else {
+                    // Malformed input: retain the old bounded/progress behavior.
+                    index += 1;
+                }
+            }
+            b'&' | b'|' | b';' | b')' | b'{' | b'}' => {
+                let (terminator, length) = match script.as_bytes()[index] {
+                    b'&' if script[index..].starts_with("&&") => (Terminator::And, 2),
+                    b'&' => (Terminator::Background, 1),
+                    b'|' if script[index..].starts_with("||") => (Terminator::Or, 2),
+                    b'|' if script[index..].starts_with("|&") => (Terminator::Pipe, 2),
+                    b'|' => (Terminator::Pipe, 1),
+                    b';' => (Terminator::Sequence, separator_len(script, index)),
+                    _ => (Terminator::Sequence, 1),
+                };
+                finish_lexical_command(
+                    &mut command,
+                    &mut line_heredocs,
+                    analysis,
+                    &mut flow,
+                    &mut connector,
+                    &mut pipeline,
+                    terminator,
+                    home,
+                );
+                index += length;
             }
             _ => {
-                let word = parse_shell_word(script, &mut index, depth, analysis);
+                let cwds = current_command_cwds(&flow, connector, pipeline.as_ref());
+                let word = parse_shell_word(script, &mut index, depth, &cwds, home, analysis);
                 if word.text.is_empty() && !word.quoted {
                     // Defensive progress for malformed input.
                     index += char_len_at(script, index);
@@ -561,6 +808,8 @@ fn scan_shell(script: &str, depth: usize, analysis: &mut ShellAnalysis) {
                         script,
                         &mut index,
                         depth,
+                        &cwds,
+                        home,
                         &mut command,
                         analysis,
                         Some(&word.text),
@@ -572,15 +821,61 @@ fn scan_shell(script: &str, depth: usize, analysis: &mut ShellAnalysis) {
         }
     }
 
-    finish_lexical_command(&mut command, &mut line_heredocs, analysis);
+    finish_lexical_command(
+        &mut command,
+        &mut line_heredocs,
+        analysis,
+        &mut flow,
+        &mut connector,
+        &mut pipeline,
+        Terminator::End,
+        home,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_lexical_command(
     command: &mut LexicalCommand,
     line_heredocs: &mut Vec<QueuedHeredoc>,
     analysis: &mut ShellAnalysis,
+    flow: &mut Vec<FlowPath>,
+    connector: &mut Connector,
+    pipeline: &mut Option<PipelineState>,
+    terminator: Terminator,
+    home: Option<&Path>,
 ) {
-    collect_command_write_targets(&command.words, &mut analysis.write_targets);
+    if command.is_empty() {
+        *connector = connector_after(terminator);
+        return;
+    }
+
+    let command = std::mem::take(command);
+    let (incoming, skipped) = if let Some(active) = pipeline.as_ref() {
+        (
+            active
+                .active_cwds
+                .iter()
+                .cloned()
+                .map(|cwd| FlowPath {
+                    cwd,
+                    status: ShellStatus::Success,
+                })
+                .collect(),
+            Vec::new(),
+        )
+    } else {
+        select_flow_paths(flow, *connector)
+    };
+    let incoming_cwds = dedup_cwds(incoming.iter().map(|path| path.cwd.clone()).collect());
+
+    let mut write_targets = command.write_targets;
+    collect_command_write_targets(&command.words, &mut write_targets);
+    analysis
+        .write_targets
+        .extend(write_targets.into_iter().map(|path| ShellWriteTarget {
+            path,
+            cwds: incoming_cwds.clone(),
+        }));
     if analysis.catastrophic.is_none() {
         analysis.catastrophic = catastrophic_lexical_command(&command.words);
     }
@@ -591,13 +886,279 @@ fn finish_lexical_command(
     let program_heredoc = shell_program
         .then(|| command.heredocs.iter().rposition(|spec| spec.stdin))
         .flatten();
-    line_heredocs.extend(command.heredocs.drain(..).enumerate().map(|(index, spec)| {
-        QueuedHeredoc {
-            spec,
-            shell_program: program_heredoc == Some(index),
+    line_heredocs.extend(
+        command
+            .heredocs
+            .into_iter()
+            .enumerate()
+            .map(|(index, spec)| QueuedHeredoc {
+                spec,
+                shell_program: program_heredoc == Some(index),
+                cwds: incoming_cwds.clone(),
+            }),
+    );
+
+    let outcomes = command_flow_outcomes(&command.words, &incoming, command.isolated, home);
+    match terminator {
+        Terminator::Pipe => {
+            if pipeline.is_none() {
+                *pipeline = Some(PipelineState {
+                    active_cwds: incoming_cwds,
+                    skipped,
+                });
+            }
+            // An existing pipeline retains the cwd captured at its entry.
         }
-    }));
-    command.words.clear();
+        Terminator::Background => {
+            if let Some(active) = pipeline.take() {
+                *flow = pipeline_parent_outcomes(active);
+            } else {
+                let mut paths = skipped;
+                paths.extend(parent_cwd_outcomes(&incoming_cwds));
+                *flow = dedup_flow_paths(paths);
+            }
+        }
+        Terminator::End | Terminator::Sequence | Terminator::And | Terminator::Or => {
+            if let Some(active) = pipeline.take() {
+                *flow = pipeline_parent_outcomes(active);
+            } else {
+                let mut paths = skipped;
+                paths.extend(outcomes);
+                *flow = dedup_flow_paths(paths);
+            }
+        }
+    }
+    *connector = connector_after(terminator);
+}
+
+fn connector_after(terminator: Terminator) -> Connector {
+    match terminator {
+        Terminator::And => Connector::And,
+        Terminator::Or => Connector::Or,
+        _ => Connector::Always,
+    }
+}
+
+fn select_flow_paths(flow: &[FlowPath], connector: Connector) -> (Vec<FlowPath>, Vec<FlowPath>) {
+    let mut selected = Vec::new();
+    let mut skipped = Vec::new();
+    for path in flow {
+        let runs = match connector {
+            Connector::Always => true,
+            Connector::And => path.status == ShellStatus::Success,
+            Connector::Or => path.status == ShellStatus::Failure,
+        };
+        if runs {
+            selected.push(path.clone());
+        } else {
+            skipped.push(path.clone());
+        }
+    }
+    (selected, skipped)
+}
+
+fn current_command_cwds(
+    flow: &[FlowPath],
+    connector: Connector,
+    pipeline: Option<&PipelineState>,
+) -> Vec<ShellCwd> {
+    if let Some(active) = pipeline {
+        return active.active_cwds.clone();
+    }
+    let (selected, _) = select_flow_paths(flow, connector);
+    dedup_cwds(selected.into_iter().map(|path| path.cwd).collect())
+}
+
+fn parent_cwd_outcomes(cwds: &[ShellCwd]) -> Vec<FlowPath> {
+    cwds.iter()
+        .flat_map(|cwd| {
+            [ShellStatus::Success, ShellStatus::Failure]
+                .into_iter()
+                .map(move |status| FlowPath {
+                    cwd: cwd.clone(),
+                    status,
+                })
+        })
+        .collect()
+}
+
+fn pipeline_parent_outcomes(pipeline: PipelineState) -> Vec<FlowPath> {
+    let mut paths = pipeline.skipped;
+    paths.extend(parent_cwd_outcomes(&pipeline.active_cwds));
+    dedup_flow_paths(paths)
+}
+
+fn command_flow_outcomes(
+    words: &[String],
+    incoming: &[FlowPath],
+    isolated: bool,
+    home: Option<&Path>,
+) -> Vec<FlowPath> {
+    if isolated {
+        return dedup_flow_paths(parent_cwd_outcomes(
+            &incoming
+                .iter()
+                .map(|path| path.cwd.clone())
+                .collect::<Vec<_>>(),
+        ));
+    }
+
+    let Some(cd) = cd_operand(words) else {
+        return dedup_flow_paths(parent_cwd_outcomes(
+            &incoming
+                .iter()
+                .map(|path| path.cwd.clone())
+                .collect::<Vec<_>>(),
+        ));
+    };
+
+    let mut outcomes = Vec::new();
+    for path in incoming {
+        outcomes.push(FlowPath {
+            cwd: resolve_cd(&path.cwd, &cd, home),
+            status: ShellStatus::Success,
+        });
+        // A literal `cd` can fail (missing path, permissions, etc.); retain the
+        // unchanged cwd for `;`/`||` and other reachable failure paths.
+        outcomes.push(FlowPath {
+            cwd: conditional_cwd(&path.cwd),
+            status: ShellStatus::Failure,
+        });
+    }
+    dedup_flow_paths(outcomes)
+}
+
+#[derive(Debug)]
+enum CdOperand {
+    Home,
+    Path(String),
+    Dynamic,
+}
+
+fn cd_operand(words: &[String]) -> Option<CdOperand> {
+    let mut index = executable_word_index(words)?;
+    let mut bin = words[index].rsplit('/').next().unwrap_or(&words[index]);
+    if matches!(bin, "command" | "builtin") {
+        index += 1;
+        while let Some(word) = words.get(index) {
+            if word == "--" {
+                index += 1;
+                break;
+            }
+            if word.starts_with('-') {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        bin = words
+            .get(index)?
+            .rsplit('/')
+            .next()
+            .unwrap_or(&words[index]);
+    }
+    if bin != "cd" {
+        return None;
+    }
+
+    let mut args = words[index + 1..].iter();
+    let mut operand = None;
+    for word in args.by_ref() {
+        if word == "--" || matches!(word.as_str(), "-L" | "-P" | "-e") {
+            continue;
+        }
+        operand = Some(word.clone());
+        break;
+    }
+    if args.next().is_some() {
+        return Some(CdOperand::Dynamic);
+    }
+    match operand {
+        None => Some(CdOperand::Home),
+        Some(path) if path == "-" || shell_path_is_dynamic(&path) => Some(CdOperand::Dynamic),
+        Some(path) => Some(CdOperand::Path(path)),
+    }
+}
+
+fn shell_path_is_dynamic(path: &str) -> bool {
+    let home_only = path == "$HOME" || path.starts_with("$HOME/");
+    (!home_only && path.contains('$'))
+        || path.contains('`')
+        || path.contains("$()")
+        || path.contains(['*', '?', '['])
+        || (path.starts_with('~') && path != "~" && !path.starts_with("~/"))
+}
+
+fn resolve_cd(cwd: &ShellCwd, operand: &CdOperand, home: Option<&Path>) -> ShellCwd {
+    let path = match operand {
+        CdOperand::Dynamic => return ShellCwd::Unknown,
+        CdOperand::Home => {
+            return home.map_or(ShellCwd::Unknown, |path| ShellCwd::Known(normalize(path)));
+        }
+        CdOperand::Path(path) => match home {
+            Some(home) => expand_home(path, home),
+            None if path == "~"
+                || path == "$HOME"
+                || path.starts_with("~/")
+                || path.starts_with("$HOME/") =>
+            {
+                return ShellCwd::Unknown;
+            }
+            None => path.clone(),
+        },
+    };
+    let path = Path::new(&path);
+    if path.is_absolute() {
+        ShellCwd::Known(normalize(path))
+    } else {
+        match cwd {
+            ShellCwd::Known(cwd) => ShellCwd::Known(normalize(&cwd.join(path))),
+            ShellCwd::Conditional(cwd) => ShellCwd::Conditional(normalize(&cwd.join(path))),
+            ShellCwd::Unknown => ShellCwd::Unknown,
+        }
+    }
+}
+
+fn conditional_cwd(cwd: &ShellCwd) -> ShellCwd {
+    match cwd {
+        ShellCwd::Known(path) | ShellCwd::Conditional(path) => ShellCwd::Conditional(path.clone()),
+        ShellCwd::Unknown => ShellCwd::Unknown,
+    }
+}
+
+fn dedup_cwds(cwds: Vec<ShellCwd>) -> Vec<ShellCwd> {
+    let mut unique = Vec::new();
+    for cwd in cwds {
+        if !unique.contains(&cwd) {
+            unique.push(cwd);
+        }
+        if unique.len() > MAX_SHELL_CWD_STATES {
+            return vec![ShellCwd::Unknown];
+        }
+    }
+    unique
+}
+
+fn dedup_flow_paths(paths: Vec<FlowPath>) -> Vec<FlowPath> {
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.contains(&path) {
+            unique.push(path);
+        }
+        if unique.len() > MAX_SHELL_CWD_STATES * 2 {
+            return vec![
+                FlowPath {
+                    cwd: ShellCwd::Unknown,
+                    status: ShellStatus::Success,
+                },
+                FlowPath {
+                    cwd: ShellCwd::Unknown,
+                    status: ShellStatus::Failure,
+                },
+            ];
+        }
+    }
+    unique
 }
 
 fn collect_command_write_targets(words: &[String], targets: &mut Vec<String>) {
@@ -839,10 +1400,13 @@ fn is_assignment_word(word: &str) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_redirection(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     command: &mut LexicalCommand,
     analysis: &mut ShellAnalysis,
     explicit_fd: Option<&str>,
@@ -856,16 +1420,16 @@ fn parse_redirection(
     if *index >= script.len() || script.as_bytes()[*index] == b'\n' {
         return;
     }
-    let word = parse_shell_word(script, index, depth, analysis);
+    let word = parse_shell_word(script, index, depth, cwds, home, analysis);
     if word.text.is_empty() {
         return;
     }
 
     match kind {
-        RedirectKind::Output | RedirectKind::ReadWrite => analysis.write_targets.push(word.text),
+        RedirectKind::Output | RedirectKind::ReadWrite => command.write_targets.push(word.text),
         RedirectKind::OutputOrDup => {
             if word.text != "-" && !word.text.bytes().all(|byte| byte.is_ascii_digit()) {
-                analysis.write_targets.push(word.text);
+                command.write_targets.push(word.text);
             }
         }
         RedirectKind::Input => {}
@@ -925,6 +1489,8 @@ fn parse_shell_word(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
 ) -> ParsedShellWord {
     let mut text = String::new();
@@ -967,17 +1533,19 @@ fn parse_shell_word(
             b'"' => {
                 quoted = true;
                 *index += 1;
-                parse_double_quoted(script, index, depth, analysis, &mut text);
+                parse_double_quoted(script, index, depth, cwds, home, analysis, &mut text);
             }
-            b'`' => parse_backtick_substitution(script, index, depth, analysis, &mut text),
+            b'`' => {
+                parse_backtick_substitution(script, index, depth, cwds, home, analysis, &mut text)
+            }
             b'$' if script[*index..].starts_with("$((") => {
-                parse_arithmetic_expansion(script, index, depth, analysis, &mut text);
+                parse_arithmetic_expansion(script, index, depth, cwds, home, analysis, &mut text);
             }
             b'$' if script[*index..].starts_with("$(") => {
-                parse_command_substitution(script, index, depth, analysis, &mut text);
+                parse_command_substitution(script, index, depth, cwds, home, analysis, &mut text);
             }
             b'<' | b'>' if script[*index + 1..].starts_with('(') => {
-                parse_process_substitution(script, index, depth, analysis, &mut text);
+                parse_process_substitution(script, index, depth, cwds, home, analysis, &mut text);
             }
             _ => push_char_at(script, index, &mut text),
         }
@@ -990,6 +1558,8 @@ fn parse_double_quoted(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
@@ -1009,12 +1579,12 @@ fn parse_double_quoted(
                     push_char_at(script, index, text);
                 }
             }
-            b'`' => parse_backtick_substitution(script, index, depth, analysis, text),
+            b'`' => parse_backtick_substitution(script, index, depth, cwds, home, analysis, text),
             b'$' if script[*index..].starts_with("$((") => {
-                parse_arithmetic_expansion(script, index, depth, analysis, text);
+                parse_arithmetic_expansion(script, index, depth, cwds, home, analysis, text);
             }
             b'$' if script[*index..].starts_with("$(") => {
-                parse_command_substitution(script, index, depth, analysis, text);
+                parse_command_substitution(script, index, depth, cwds, home, analysis, text);
             }
             _ => push_char_at(script, index, text),
         }
@@ -1025,12 +1595,20 @@ fn parse_command_substitution(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let open = *index + 1;
     if let Some(close) = matching_paren(script, open) {
-        scan_shell(&script[open + 1..close], depth + 1, analysis);
+        scan_shell(
+            &script[open + 1..close],
+            depth + 1,
+            cwds.to_vec(),
+            home,
+            analysis,
+        );
         text.push_str("$()");
         *index = close + 1;
     } else {
@@ -1043,12 +1621,14 @@ fn parse_arithmetic_expansion(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let open = *index + 1;
     if let Some(close) = matching_paren(script, open) {
-        scan_active_expansions(&script[open + 1..close], depth + 1, analysis);
+        scan_active_expansions(&script[open + 1..close], depth + 1, cwds, home, analysis);
         text.push_str("$(())");
         *index = close + 1;
     } else {
@@ -1061,13 +1641,21 @@ fn parse_process_substitution(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let prefix = script.as_bytes()[*index] as char;
     let open = *index + 1;
     if let Some(close) = matching_paren(script, open) {
-        scan_shell(&script[open + 1..close], depth + 1, analysis);
+        scan_shell(
+            &script[open + 1..close],
+            depth + 1,
+            cwds.to_vec(),
+            home,
+            analysis,
+        );
         text.push(prefix);
         text.push_str("()");
         *index = close + 1;
@@ -1081,12 +1669,20 @@ fn parse_backtick_substitution(
     script: &str,
     index: &mut usize,
     depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
     text: &mut String,
 ) {
     let start = *index + 1;
     if let Some(close) = matching_backtick(script, start) {
-        scan_shell(&script[start..close], depth + 1, analysis);
+        scan_shell(
+            &script[start..close],
+            depth + 1,
+            cwds.to_vec(),
+            home,
+            analysis,
+        );
         text.push_str("``");
         *index = close + 1;
     } else {
@@ -1166,7 +1762,13 @@ fn matching_backtick(script: &str, mut index: usize) -> Option<usize> {
     None
 }
 
-fn scan_active_expansions(body: &str, depth: usize, analysis: &mut ShellAnalysis) {
+fn scan_active_expansions(
+    body: &str,
+    depth: usize,
+    cwds: &[ShellCwd],
+    home: Option<&Path>,
+    analysis: &mut ShellAnalysis,
+) {
     if depth > MAX_SHELL_LEX_DEPTH || body.len() > MAX_NESTED_SHELL_BYTES {
         return;
     }
@@ -1176,15 +1778,39 @@ fn scan_active_expansions(body: &str, depth: usize, analysis: &mut ShellAnalysis
             b'\\' => index = skip_escaped_char(body, index),
             b'`' => {
                 let mut ignored = String::new();
-                parse_backtick_substitution(body, &mut index, depth, analysis, &mut ignored);
+                parse_backtick_substitution(
+                    body,
+                    &mut index,
+                    depth,
+                    cwds,
+                    home,
+                    analysis,
+                    &mut ignored,
+                );
             }
             b'$' if body[index..].starts_with("$((") => {
                 let mut ignored = String::new();
-                parse_arithmetic_expansion(body, &mut index, depth, analysis, &mut ignored);
+                parse_arithmetic_expansion(
+                    body,
+                    &mut index,
+                    depth,
+                    cwds,
+                    home,
+                    analysis,
+                    &mut ignored,
+                );
             }
             b'$' if body[index..].starts_with("$(") => {
                 let mut ignored = String::new();
-                parse_command_substitution(body, &mut index, depth, analysis, &mut ignored);
+                parse_command_substitution(
+                    body,
+                    &mut index,
+                    depth,
+                    cwds,
+                    home,
+                    analysis,
+                    &mut ignored,
+                );
             }
             _ => index += char_len_at(body, index),
         }
@@ -1196,16 +1822,17 @@ fn consume_heredocs(
     index: &mut usize,
     line_heredocs: &mut Vec<QueuedHeredoc>,
     depth: usize,
+    home: Option<&Path>,
     analysis: &mut ShellAnalysis,
 ) {
     for heredoc in line_heredocs.drain(..) {
         let (body, after) = heredoc_body(script, *index, &heredoc.spec);
         if heredoc.shell_program {
-            scan_shell(body, depth + 1, analysis);
+            scan_shell(body, depth + 1, heredoc.cwds, home, analysis);
         } else if !heredoc.spec.quoted {
             // Unquoted data heredocs still perform command substitution in the
             // outer shell. Bare `>` bytes remain data, but `$(cmd > target)` runs.
-            scan_active_expansions(body, depth + 1, analysis);
+            scan_active_expansions(body, depth + 1, &heredoc.cwds, home, analysis);
         }
         *index = after;
     }
@@ -1763,11 +2390,161 @@ A=poc/case-01/probe.sh; Z=00000000-0000-0000-0000-000000000000
             shell_write_targets(command),
             vec!["poc/case-01/resp/01-get-matrix.txt".to_string()]
         );
-        let decision = policy().authorize(&Invocation {
+        let decision = EngagementPolicy::new(PathBuf::from(
+            "/home/alice/engagements/acme",
+        ))
+        .authorize(&Invocation {
             tool: "shell",
             args: &json!({ "command": command }),
         });
         assert_eq!(decision.effect, Effect::Allow);
+    }
+
+    fn known_shell_write_paths(command: &str, workspace: &str) -> Vec<PathBuf> {
+        let home = Path::new("/home/alice");
+        analyze_shell_at(command, Path::new(workspace), Some(home))
+            .write_targets
+            .into_iter()
+            .flat_map(|write| {
+                let expanded = expand_home(&write.path, home);
+                write.cwds.into_iter().filter_map(move |cwd| match cwd {
+                    ShellCwd::Known(cwd) | ShellCwd::Conditional(cwd) => {
+                        Some(normalize(&resolve(&cwd, &expanded)))
+                    }
+                    ShellCwd::Unknown => None,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn live_cwd_redirect_false_positive_is_regressed_without_execution() {
+        // Exact persisted D9l tool input. It is parser-only test data: no shell,
+        // `gh`, Python, filesystem probe, or network request is ever dispatched.
+        let command = r###"cd /home/alice/engagements/acme/poc/case-02/repo-audit && umask 077 && gh api 'repos/example-org/sample-repo/git/trees/main?recursive=1' > tree.json 2>../gh.err; python3 -I - <<'EOF'
+import json
+d=json.load(open("tree.json"))
+print("truncated:",d.get("truncated"),"entries:",len(d["tree"]))
+for t in d["tree"]:
+    if t["type"]=="blob": print(f"  {t.get('size',0):>9d}  {t['path']}")
+EOF
+echo "=== commit history ==="; gh api 'repos/example-org/sample-repo/commits?per_page=100' > commits.json 2>../gh.err; python3 -I - <<'EOF'
+import json
+d=json.load(open("commits.json")); print("commits:",len(d))
+for c in d: print("  ",c["sha"][:10],c["commit"]["author"]["date"]," ".join(c["commit"]["message"].split())[:110])
+EOF"###;
+        let workspace = "/home/alice/engagements/acme";
+        let paths = known_shell_write_paths(command, workspace);
+        let gh_dir = PathBuf::from(
+            "/home/alice/engagements/acme/poc/case-02/repo-audit",
+        );
+        let session_dir =
+            PathBuf::from("/home/alice/engagements/acme/poc/case-02");
+        assert!(
+            paths.contains(&gh_dir.join("tree.json")),
+            "paths: {paths:?}"
+        );
+        assert!(
+            paths.contains(&session_dir.join("gh.err")),
+            "paths: {paths:?}"
+        );
+
+        let decision = EngagementPolicy::new(PathBuf::from(workspace))
+            .shell_sandbox_active(true)
+            .authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": command }),
+            });
+        assert_eq!(decision.effect, Effect::Allow, "{decision:?}");
+
+        // If the opening `cd` failed, the later semicolon-separated redirect
+        // could run from the original workspace. Without a kernel boundary the
+        // parser retains that conditional path and asks rather than guessing.
+        let fallback = EngagementPolicy::new(PathBuf::from(workspace)).authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": command }),
+        });
+        assert_eq!(fallback.effect, Effect::Ask);
+    }
+
+    #[test]
+    fn shell_cwd_flow_gates_every_reachable_resolution() {
+        let p = policy();
+
+        for allowed in [
+            "cd /work/proj/a && echo x > ../inside.txt",
+            "cd -- /work/proj/a && cd b && echo x > ../../inside.txt",
+            "cd /srv/out || echo x > still-inside.txt",
+            "cd /work/proj/a; (cd /srv/out); echo x > still-inside.txt",
+            "cd /srv/out | cat; echo x > still-inside.txt",
+            "echo $(cd /srv/out); echo x > still-inside.txt",
+            "cat <(cd /srv/out); echo x > still-inside.txt",
+            "bash <<'EOF'\ncd /srv/out\nEOF\necho x > still-inside.txt",
+            "cd /srv/out && echo x > /tmp/absolute-ignores-cwd",
+        ] {
+            let decision = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": allowed }),
+            });
+            assert_eq!(decision.effect, Effect::Allow, "must allow: {allowed}");
+        }
+
+        for asks in [
+            "cd /srv/out && echo x > relative.txt",
+            "cd /srv/out; echo x > relative.txt",
+            "echo $(cd /srv/out && echo x > relative.txt)",
+            "bash <<'EOF'\ncd /srv/out && echo x > relative.txt\nEOF",
+        ] {
+            let decision = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": asks }),
+            });
+            assert_eq!(decision.effect, Effect::Ask, "must ask: {asks}");
+        }
+    }
+
+    #[test]
+    fn dynamic_cwd_defers_only_to_an_active_kernel_sandbox() {
+        let command = r#"cd "$DEST" && echo x > relative.txt"#;
+        let fallback = policy().authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": command }),
+        });
+        assert_eq!(fallback.effect, Effect::Ask);
+        assert_eq!(fallback.remember, None);
+        assert!(
+            fallback
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("cannot be determined safely"))
+        );
+
+        let sandboxed = policy().shell_sandbox_active(true).authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": command }),
+        });
+        assert_eq!(sandboxed.effect, Effect::Allow);
+    }
+
+    #[test]
+    fn relative_protected_write_after_cd_is_denied_even_in_slayer() {
+        for p in [policy(), policy().slayer(true)] {
+            let decision = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": "cd /etc && echo x > passwd" }),
+            });
+            assert_eq!(decision.effect, Effect::Deny);
+        }
+
+        // Even with Landlock active, a protected resolution on the conditional
+        // `cd`-failure branch is parser-denied rather than deferred to the kernel.
+        let conditional = policy().shell_sandbox_active(true).authorize(&Invocation {
+            tool: "shell",
+            args: &json!({
+                "command": "cd /tmp/deep/a && true; echo x > ../../etc/passwd"
+            }),
+        });
+        assert_eq!(conditional.effect, Effect::Deny);
     }
 
     #[test]

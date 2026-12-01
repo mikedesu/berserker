@@ -140,9 +140,14 @@ impl ShellTool {
                         });
                     }
                 }
-                // Landlock vanished since the startup probe (rare): proceed unconfined;
-                // the authorization parser remains the fallback.
-                Ok(None) => {}
+                // The policy may have deferred a genuinely dynamic cwd to this
+                // configured kernel boundary. If Landlock vanished after startup,
+                // fail closed rather than silently running without that boundary.
+                Ok(None) => {
+                    return Err(ToolError::Exec(
+                        "shell sandbox became unavailable after startup".into(),
+                    ));
+                }
                 Err(e) => {
                     return Err(ToolError::Exec(format!("shell sandbox setup failed: {e}")));
                 }

@@ -3170,6 +3170,93 @@ first; only the calls used in `repl.py` are verified.
   test passed; fmt, all-target clippy `-D warnings`, release build, shell syntax, and diff checks are
   clean. No captured command, live hunt, or paid model call was executed.
 
+  **7e-vi-d9l - cwd-aware shell write-target authorization - ✅ COMPLETE
+  (2026-11-28; live acceptance pending).** Live acceptance found another shell-policy false positive in
+  diagnostic run `00000000-0000-0000-0000-000000000008`, session
+  `00000000-0000-0000-0000-000000000009`, correlation
+  `00000000-0000-0000-0000-00000000000a`, tool round 30, call fingerprint
+  `sha256:0000000000000000`. The journal recorded a policy block in 0 ms, before the shell or
+  Landlock child ran. The persisted call began by changing directory to
+  `/home/alice/engagements/acme/poc/case-02/repo-audit`, then ran
+  `gh api ... > tree.json 2>../gh.err` (and a second equivalent redirect later in the compound
+  command). The shell would resolve that stderr target to
+  ` .../acme/poc/case-02/gh.err`, inside the workspace. The policy instead reported
+  `/home/alice/engagements/gh.err`, outside the workspace.
+
+  Root cause at failure time: D9f/D9k's lexer correctly recognized `../gh.err` as a real redirect,
+  but `ShellAnalysis` stored only the raw target string. `EngagementPolicy::authorize` subsequently
+  resolved every relative shell target against the original `workspace_root`; it carried no shell
+  current-directory state and did not account for an earlier active `cd`. The same mistake was
+  silent for `tree.json`/`commits.json` because their incorrectly inferred paths still happened to
+  be inside the workspace; `../gh.err` crossed the false boundary. The model's next message called
+  this a "sloppy relative path," but the path was valid and the guard was wrong. The displayed
+  `operator did not approve` wording also did not represent a human rejection: in the TUI an
+  `Ask` is automatically declined by `DenyingApprover`, then formatted that way by the agent.
+
+  This defect is bidirectional, so the repair is safety-relevant rather than a one-case allowlist:
+  `cd /outside && echo x > relative-file` was pre-resolved as
+  `<workspace>/relative-file` and could be falsely allowed by the parser. Landlock is available on
+  the operator's Linux host and remains the definitive default-mode boundary, so it would deny the
+  real syscall; however, the Landlock-unavailable fallback could miss the escape. The same cwd
+  blindness could hide a statically obvious protected target from the slayer-independent
+  catastrophic floor (for example, a literal `cd /etc` followed by `> passwd`). Do not fix this by
+  broadly allowing `..`, by teaching the model a workaround, or by weakening the kernel sandbox.
+  Before this repair, an absolute in-workspace redirect path was the reliable workaround.
+
+  Implementation plan (operator approved 2026-11-28):
+  - [x] Refactor extracted shell writes from bare strings into targets carrying the shell cwd/scope
+        known at the point of the redirect or writer command. Track statically resolvable active
+        `cd` builtins (absolute and relative operands, `--`) from the real starting workdir; preserve
+        cwd isolation across subshells, pipelines, command/process substitutions, and nested
+        shell-program heredocs. Do not execute or filesystem-probe a captured hunt command during
+        policy analysis.
+  - [x] Model control flow conservatively. A successful `cd X && write` uses `X`; `;`, `||`, failed
+        or conditional changes, and multiple possible paths must retain every reachable cwd (or an
+        explicit unknown state). A relative target may silently pass only when every statically
+        reachable resolution has the required policy outcome. Absolute targets keep their existing
+        behavior.
+  - [x] Define the unknown-cwd boundary without weakening enforcement: with active default-mode
+        Landlock, ambiguous ordinary relative writes may defer to the kernel boundary; where
+        Landlock is unavailable, ambiguity that could leave the writable area must `Ask`/pivot.
+        Slayer still permits ordinary out-of-area writes but must retain the catastrophic floor for
+        every statically resolvable cwd/target pair. Keep genuinely dynamic shell construction
+        explicitly documented as best-effort rather than pretending the lexer is a full evaluator.
+  - [x] Pin the exact persisted command as parser-only regression data and require `Allow`, with
+        `tree.json` resolving under `repo-audit` and `../gh.err` under `case-02`. Add the
+        mirrored safety cases: `cd` outside + relative redirect, `cd /etc` + relative protected
+        target in default and slayer modes, relative chained `cd`, failed/conditional `cd`,
+        subshell/pipeline cwd isolation, and absolute redirects. Confirm that no test invokes `gh`
+        or sends network traffic.
+  - [x] Keep the privacy-safe journal payload-free and preserve D9k's per-call redacted command
+        preview. Separately make the human-facing auto-denial truthful (for example, "approval not
+        available in this mode") without changing the model-facing policy result or adding tool
+        arguments to diagnostics.
+  - [x] Update README/ROADMAP safety wording for cwd-aware resolution and the remaining dynamic
+        boundary; run the full Rust/Python/helper suites, fmt, all-target clippy `-D warnings`,
+        release build, shell syntax, and diff hygiene. No paid model call or live hunt during
+        implementation; the operator's next real hunt is acceptance.
+
+  `ShellAnalysis` now binds every redirect/writer target to a bounded set of cwd states and carries
+  those states through literal `cd` (including relative operands and `--`), `&&`/`||`/sequence
+  control flow, and isolated pipeline/subshell/substitution/interpreter-heredoc scopes. Successful,
+  failed, conditional, and unknown cwd paths remain distinct; all statically resolvable targets are
+  evaluated and `Deny` outranks `Ask`, so an earlier ordinary escape cannot mask a later protected
+  path. Ordinary ambiguity defers only when the exact shell tool was configured with Landlock; the
+  no-Landlock fallback asks without remembering a fabricated path, slayer keeps its ordinary-write
+  posture, and the catastrophic floor still evaluates every known/conditional path. A configured
+  shell now also fails closed if Landlock disappears between startup and dispatch.
+
+  The exact persisted D9l command is parser-only regression data: under the reported active-Landlock
+  posture it allows, with `tree.json` under `repo-audit` and `../gh.err` under `case-02`; its
+  real later `cd`-failure branch still asks on the parser-only fallback. Mirrored tests cover an
+  outside cwd, `/etc` in default/slayer, a protected conditional branch, relative chained `cd`,
+  `||`/`;`, dynamic cwd with and without Landlock, pipeline/subshell/command/process/heredoc
+  isolation, and absolute redirects. `DenyingApprover` now truthfully reports `approval not
+  available in this mode`; an actual human decline retains `operator did not approve`. The full
+  574-library + 36-binary Rust suite, 50 Python bridge tests, auth-helper integration, fmt,
+  all-target clippy `-D warnings`, release build, shell syntax, and diff hygiene are green. No
+  captured command, `gh` call, filesystem probe, paid model call, or live hunt was executed.
+
 - **`/goal` — interactive hunt from the TUI — ✅ DONE (uncommitted, 2026-10-29; 369 lib + 12
   bin green).** A `/goal <text>` slash command flips the live interactive TUI session into
   **goal-driven hunt mode**, reusing the shipped `hunt --goal` engine (the code-owned

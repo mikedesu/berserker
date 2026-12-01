@@ -1734,7 +1734,12 @@ impl<P: Provider> Agent<P> {
                     }
                     Authz::Run
                 } else {
-                    let msg = format!("operator did not approve: {reason}");
+                    let prefix = if self.approver.is_available() {
+                        "operator did not approve"
+                    } else {
+                        "approval not available in this mode"
+                    };
+                    let msg = format!("{prefix}: {reason}");
                     announce_blocked_call(sink, call, &parsed, &msg);
                     Authz::Blocked(msg)
                 }
@@ -3450,6 +3455,47 @@ mod tests {
             tool_msg.contains("operator did not approve"),
             "was: {tool_msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_ask_denial_reports_approval_is_unavailable() {
+        struct AskAll;
+        impl Authorizer for AskAll {
+            fn authorize(&self, call: &Invocation) -> Decision {
+                if call.tool == "shell" {
+                    Decision::ask("outside write", "k")
+                } else {
+                    Decision::allow()
+                }
+            }
+        }
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RecordingTool {
+            name: "shell".into(),
+            ran: ran.clone(),
+            output: "nope".into(),
+        }));
+        let provider = FakeProvider::new(vec![
+            tool_call_events("c1", "shell", r#"{"command":"ls"}"#),
+            vec![
+                StreamEvent::Content("pivoted".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, registry, Box::new(AskAll), test_ctx())
+            .with_approver(Box::new(crate::authorize::DenyingApprover));
+        let mut messages = vec![Message::user("go")];
+        agent.run(&mut messages, &mut NullSink).await.unwrap();
+
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        let tool_msg = messages[2].content.as_deref().unwrap();
+        assert!(
+            tool_msg.contains("approval not available in this mode: outside write"),
+            "was: {tool_msg}"
+        );
+        assert!(!tool_msg.contains("operator did not approve"));
     }
 
     #[tokio::test]
