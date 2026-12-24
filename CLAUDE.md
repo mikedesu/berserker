@@ -44,7 +44,7 @@ operator (PARK) only for irreversible outward actions.
 | Language | **Rust**, edition 2024, stable | Own the stack; single fast binary for a long-running autonomous process; matches the modern-agent mainstream. |
 | Foundation | **From scratch, with one explicit Mythos bridge exception** | The Rust harness owns the loop, tools, sessions, TUI, and safety gates. Mythos uses a small Claude Agent SDK sidecar because the promo-backed stored-login route is SDK-only. SDK built-ins and settings are disabled; every tool call returns to the Rust permission and safety chokepoint. |
 | Provider model | **Provider-agnostic:** OpenAI-compatible chat completions for DeepSeek, OpenRouter, OpenAI, and local models; an SDK-backed boundary for Mythos | The internal message/tool model remains canonical. Mythos is translated at the bridge boundary, and all §4 gates remain model-independent. |
-| Default provider | **DeepSeek** (`deepseek-flash` = V4.1 Flash), OpenRouter as the easy second | Cost. Claude/Codex API tokens are too expensive for daily/expected usage. |
+| Default provider | **DeepSeek** (`deepseek-flash` = V4.1 Flash, explicit `max` effort), OpenRouter as the easy second | Cost. Claude/Codex API tokens are too expensive for daily/expected usage. |
 | Model identity | Always configurable; **never hardcode a model name** | Providers rotate aliases; DeepSeek has off-peak + context-cache pricing. |
 | Purpose | **Authorized** bug-bounty / security research only | See §4. The harness enforces the operator's engagement rules. |
 
@@ -133,15 +133,23 @@ the operator rather than proceeding.
 - **Contract:** OpenAI Chat Completions (`POST /chat/completions`), bearer auth,
   SSE streaming. Everything we target speaks this.
 - **DeepSeek:** base `https://api.deepseek.com` (OpenAI-compatible; `/v1`
-  optional), `Authorization: Bearer $DEEPSEEK_API_KEY`. `deepseek-chat` supports
-  function-calling; `deepseek-reasoner` returns `reasoning_content` and may
-  **not** support tools/JSON mode — the harness must degrade gracefully to the
-  prompted tool path. `deepseek-flash` (V4.1) has a native **1,048,576-token (1M)**
-  context window (the old "~64K" figure is stale). Verify current model names +
-  pricing in the live docs; keep them in config.
+  optional), `Authorization: Bearer $DEEPSEEK_API_KEY`. `deepseek-flash` currently
+  serves V4.1-Flash-1214 and supports thinking plus native parallel tool calls.
+  Berserker explicitly requests `reasoning_effort=max` by default, captures
+  `reasoning_content`, and passes that reasoning back on every later request that
+  carries tools. The model has a native **1,048,576-token (1M)** total context
+  window and a **393,216-token (384K)** maximum output. Verify current model names
+  and pricing in the live docs; keep them configurable.
 - **OpenRouter:** base `https://openrouter.ai/api/v1`, `Authorization: Bearer
   $OPENROUTER_API_KEY`, optional `HTTP-Referer` / `X-Title` headers; gateway to
   many models with the same contract.
+- **llama.cpp:** `--llama` defaults to `http://127.0.0.1:8081/v1`. At process
+  startup, discover the single active alias and allocated context from
+  `/v1/models`, with `/props` as the metadata fallback for older builds and
+  1,048,576 tokens as the final profile fallback. Explicit model/context settings
+  always win. Native tools and reasoning replay use the normal OpenAI path; Qwen
+  reasoning budgets remain server-launch settings, so this profile does not
+  receive Berserker's `reasoning_effort` field.
 - **Mythos:** `claude-mythos-5-2` runs through the locked Python sidecar in
   `bridge/` and the Claude Agent SDK, using the Claude Code stored login plus an
   Anthropic workspace selector. SDK built-ins/settings stay disabled; custom

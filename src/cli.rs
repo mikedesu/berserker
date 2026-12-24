@@ -11,18 +11,41 @@ use clap::{Parser, Subcommand};
     about = "evildojo autonomous bug-bounty harness (provider-agnostic, DeepSeek-first)"
 )]
 pub struct Cli {
-    /// Provider profile: deepseek | openrouter | openai | local | mythos.
-    #[arg(long, global = true, conflicts_with_all = ["mythos", "deepseek"])]
+    /// Provider profile: deepseek | openrouter | openai | local | llama | mythos.
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["mythos", "deepseek", "llama"]
+    )]
     pub profile: Option<String>,
 
     /// Use Claude Mythos through the Claude Agent SDK bridge (same as
     /// `--profile mythos`). A bare invocation opens a saved full-tool session.
-    #[arg(long, global = true, conflicts_with_all = ["profile", "deepseek"])]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["profile", "deepseek", "llama"]
+    )]
     pub mythos: bool,
 
     /// Force the default DeepSeek profile (same as `--profile deepseek`).
-    #[arg(long, global = true, conflicts_with_all = ["profile", "mythos"])]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["profile", "mythos", "llama"]
+    )]
     pub deepseek: bool,
+
+    /// Use the active llama.cpp server (same as `--profile llama`). A bare
+    /// invocation discovers its model alias and context window from port 8081;
+    /// missing context metadata defaults to 1,048,576 tokens. Use `--base-url`
+    /// to point at another server.
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["profile", "mythos", "deepseek"]
+    )]
+    pub llama: bool,
 
     /// Override the model (otherwise: config file, then env, then profile default).
     #[arg(long, global = true)]
@@ -37,7 +60,8 @@ pub struct Cli {
     #[arg(long = "max-cost", global = true, value_name = "USD")]
     pub max_cost: Option<f64>,
 
-    /// Mythos reasoning effort: low | medium | high | xhigh | max (default high).
+    /// Reasoning effort for direct DeepSeek or Mythos: low | medium | high |
+    /// xhigh | max. Defaults: DeepSeek=max, Mythos=high.
     #[arg(long, global = true, value_name = "LEVEL")]
     pub effort: Option<String>,
 
@@ -225,7 +249,7 @@ pub struct Cli {
     #[arg(long = "compact-at", global = true)]
     pub compact_at: Option<u64>,
 
-    /// Maximum tool-bearing model responses per agent run (default 25; 0 =
+    /// Maximum tool-bearing model responses per agent run (default 400; 0 =
     /// unlimited). A response containing a batch of calls consumes one round.
     #[arg(long = "max-tool-rounds", global = true, value_name = "N")]
     pub max_tool_rounds: Option<usize>,
@@ -451,9 +475,10 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn mythos_and_deepseek_sugar_are_a_single_choice() {
+    fn provider_sugar_flags_are_a_single_choice() {
         assert!(Cli::try_parse_from(["berserker", "--mythos", "chat", "hi"]).is_ok());
         assert!(Cli::try_parse_from(["berserker", "--deepseek", "chat", "hi"]).is_ok());
+        assert!(Cli::try_parse_from(["berserker", "--llama", "chat", "hi"]).is_ok());
         assert!(
             Cli::try_parse_from(["berserker", "--mythos", "--deepseek", "chat", "hi"]).is_err()
         );
@@ -478,6 +503,12 @@ mod tests {
                 "hi"
             ])
             .is_err()
+        );
+        assert!(Cli::try_parse_from(["berserker", "--llama", "--deepseek", "chat", "hi"]).is_err());
+        assert!(Cli::try_parse_from(["berserker", "--llama", "--mythos", "chat", "hi"]).is_err());
+        assert!(
+            Cli::try_parse_from(["berserker", "--llama", "--profile", "local", "chat", "hi"])
+                .is_err()
         );
     }
 

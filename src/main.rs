@@ -38,7 +38,7 @@ use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
 use berserker::pricing;
 use berserker::provider::{
-    AnyProvider, BridgeConfig, Message, MythosBridge, OpenAiCompatible, Profile, Usage,
+    AnyProvider, BridgeConfig, Message, MythosBridge, OpenAiCompatible, Profile, Usage, llama,
     resolve_workspace_id,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
@@ -112,12 +112,15 @@ async fn run() -> Result<()> {
             .context("initializing diagnostic journal")?;
         eprintln!("[debug] {}", status.startup_line());
     }
-    // `--mythos` / `--deepseek` are sugar in one clap group with `--profile`
+    let model_facing = diagnostic_command(&cli.command).is_some();
+    // `--mythos` / `--deepseek` / `--llama` are sugar in one clap group with `--profile`
     // (mutually exclusive), so at most one of these is set.
     let profile = if cli.mythos {
         Some("mythos".to_string())
     } else if cli.deepseek {
         Some("deepseek".to_string())
+    } else if cli.llama {
+        Some("llama".to_string())
     } else {
         cli.profile.clone()
     };
@@ -145,14 +148,15 @@ async fn run() -> Result<()> {
         tg_poll: cli.tg_poll,
         no_project_context: cli.no_project_context,
     };
-    let cfg = config::load(overrides)?;
-    if cfg.profile != Profile::Mythos {
-        if cli.max_cost.is_some() {
-            anyhow::bail!("--max-cost applies only to --mythos (HTTP profiles have no cost cap)");
-        }
-        if cli.effort.is_some() {
-            anyhow::bail!("--effort applies only to --mythos");
-        }
+    let mut cfg = config::load(overrides)?;
+    if cfg.profile != Profile::Mythos && cli.max_cost.is_some() {
+        anyhow::bail!("--max-cost applies only to --mythos (HTTP profiles have no cost cap)");
+    }
+    if !matches!(cfg.profile, Profile::Deepseek | Profile::Mythos) && cli.effort.is_some() {
+        anyhow::bail!("--effort applies only to --deepseek or --mythos");
+    }
+    if model_facing {
+        resolve_llama_config(&mut cfg).await?;
     }
     let stream = !cli.no_stream;
 
@@ -569,11 +573,49 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
             cfg.profile.as_str()
         );
     }
-    Ok(AnyProvider::OpenAi(OpenAiCompatible::new(
-        cfg.base_url.clone(),
-        cfg.model.clone(),
-        cfg.api_key.clone(),
-    )))
+    let provider =
+        OpenAiCompatible::new(cfg.base_url.clone(), cfg.model.clone(), cfg.api_key.clone());
+    let provider = if cfg.profile == Profile::Deepseek {
+        provider.with_reasoning_effort(cfg.effort.clone())
+    } else {
+        provider
+    };
+    Ok(AnyProvider::OpenAi(provider))
+}
+
+/// Bind a llama.cpp process to the alias and context it reports at startup.
+/// Explicit model/context settings are marked by `Config::resolve` and remain
+/// authoritative; if both were explicit this is a normalization-only path.
+async fn resolve_llama_config(cfg: &mut Config) -> Result<()> {
+    if cfg.profile != Profile::Llama {
+        return Ok(());
+    }
+    let runtime = llama::resolve_runtime(
+        &cfg.base_url,
+        &cfg.model,
+        cfg.llama_discover_model,
+        cfg.llama_discover_context_window,
+        cfg.api_key.as_deref(),
+    )
+    .await?;
+    cfg.base_url = runtime.base_url;
+    if cfg.llama_discover_model {
+        cfg.model = runtime.model;
+        cfg.llama_discover_model = false;
+    }
+    if cfg.llama_discover_context_window {
+        if let Some(context_window) = runtime.context_window {
+            cfg.context_window = context_window;
+        }
+        cfg.llama_discover_context_window = false;
+    }
+    tracing::info!(
+        model = %cfg.model,
+        context_window = cfg.context_window,
+        base_url = %cfg.base_url,
+        "resolved llama-server runtime"
+    );
+    Ok(())
 }
 
 fn mythos_bridge_config(cfg: &Config) -> Result<BridgeConfig> {
@@ -4253,6 +4295,28 @@ impl Approver for StdinApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_llama_runtime_normalizes_without_discovery() {
+        let mut cfg = Config::resolve(
+            config::FileConfig::default(),
+            |_| None,
+            Overrides {
+                profile: Some("llama".into()),
+                base_url: Some("http://127.0.0.1:65534".into()),
+                model: Some("qwen4-sec-v7".into()),
+                context_window: Some(1_048_576),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        resolve_llama_config(&mut cfg).await.unwrap();
+        assert_eq!(cfg.base_url, "http://127.0.0.1:65534/v1");
+        assert_eq!(cfg.model, "qwen4-sec-v7");
+        assert_eq!(cfg.context_window, 1_048_576);
+        assert!(!cfg.llama_discover_model);
+        assert!(!cfg.llama_discover_context_window);
+    }
 
     fn mythos_test_config(monthly_cap_usd: Option<f64>) -> Config {
         Config::resolve(

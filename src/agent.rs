@@ -33,7 +33,7 @@ use crate::tools::{ToolCtx, ToolError, ToolOutput, ToolRegistry};
 /// Default number of tool-bearing model responses allowed per [`Agent::run`].
 /// A response containing a batch of calls consumes one round. `0` disables the
 /// per-run cap.
-pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 25;
+pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 400;
 
 /// A provider that ignores a forced text-only wrap-up gets this many
 /// side-effect-free denials before the run terminates at a settled boundary.

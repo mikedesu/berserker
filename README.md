@@ -45,6 +45,46 @@ export DEEPSEEK_API_KEY=sk-...        # default provider
 # or OPENROUTER_API_KEY / OPENAI_API_KEY for those profiles
 ```
 
+The direct DeepSeek profile uses `deepseek-flash` and explicitly requests `max`
+reasoning effort by default. Override it per invocation with `--effort LEVEL` or
+persist it as `[provider].effort`; OpenRouter, OpenAI, local, and llama profiles omit the
+DeepSeek-specific request field.
+
+### llama.cpp setup
+
+With a `llama-server` already running on `127.0.0.1:8081`, start a new session with:
+
+```sh
+berserker --llama
+```
+
+At process startup Berserker reads `/v1/models`, selects the single active model alias,
+and uses the server's actual `meta.n_ctx` for context budgeting. Older server builds that
+omit the context there fall back to `/props`; if neither endpoint reports it, the llama
+profile safely defaults to 1,048,576 tokens. The discovered alias is bound for that process,
+so swapping the loaded GGUF starts a new Berserker session instead of silently changing an
+in-flight transcript.
+
+Point at another server with either its root URL or OpenAI API root:
+
+```sh
+berserker --llama --base-url http://127.0.0.1:9090
+berserker --llama --base-url https://llama.internal/v1
+```
+
+`--model` and `--context-window` remain authoritative. Supplying both skips discovery
+and trusts those values, while supplying either one discovers only the missing value:
+
+```sh
+berserker --llama --model qwen4-sec-v7 --context-window 1048576
+```
+
+The llama profile uses native OpenAI-format tools, parallel calls, and streamed reasoning
+by default. Use `--prompted` only for a custom chat template without native tool support.
+Reasoning budgets stay under the llama-server launcher's control; Berserker does not send
+`reasoning_effort` to this profile. No API key is required unless the server was launched
+with authentication, in which case set `BERSERKER_API_KEY`.
+
 ### Mythos setup
 
 Mythos uses the credential stored by Claude Code, not `ANTHROPIC_API_KEY`.
@@ -119,7 +159,7 @@ jobs all expose shell, read/write/edit, grep, HTTP, context/compaction, and conf
 optional tools. `--read-only` is the explicit opt-out for `write_file`, `edit_file`,
 and `remember` (the documented shell-redirection caveat still applies).
 
-Each `Agent::run` allows 25 tool-bearing model responses by default. A response
+Each `Agent::run` allows 400 tool-bearing model responses by default. A response
 containing several parallel calls consumes one **tool round**, not one round per call.
 Set `--max-tool-rounds <N>` (or `[agent] max_tool_rounds`) to raise the cap for real
 hunt work; `0` means unlimited. At a finite cap, Berserker permits no further tool
@@ -157,6 +197,9 @@ In an interactive TUI session, type `/` for the command palette (`/help`, `/logi
 `/skills`, `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Submitting
 `/skills` opens a skills-only browser: type to filter, use Up/Down to navigate, Enter
 to invoke, Tab to complete, and Escape to close. Quit with a double Ctrl-C or `/quit`.
+Outside the command palette, Up/Down recall submitted operator messages while the input
+is idle. They never become conversation-scroll keys during a streamed response;
+PgUp/PgDn scroll the conversation in every mode.
 The Mythos TUI exposes the same full command palette and tool registry as every other
 provider, including for a bare `berserker --mythos` launch.
 Conversation, thinking, tool progress, failures, and harness notices share one
@@ -248,7 +291,7 @@ summary.
 Budgets for `loop`/`hunt`: `--max-iterations`, `--max-wall 30m`, `--deadline <RFC3339>`,
 `--interval <secs>`.
 
-The independent per-`Agent::run` tool budget is `--max-tool-rounds <N>` (default 25;
+The independent per-`Agent::run` tool budget is `--max-tool-rounds <N>` (default 400;
 `0` unlimited). In `loop`/`hunt`, it resets for each iteration.
 
 ## Configuration
@@ -261,11 +304,12 @@ Nothing is created for you.
 
   ```toml
   [provider]
-  profile = "deepseek"        # deepseek | openrouter | openai | local | mythos
+  profile = "deepseek"        # deepseek | openrouter | openai | local | llama | mythos
   model   = "deepseek-flash"
+  effort  = "max"             # DeepSeek default; low | medium | high | xhigh | max
 
   [agent]
-  max_tool_rounds = 100       # default 25; 0 = unlimited; batches count as one
+  max_tool_rounds = 400       # default 400; 0 = unlimited; batches count as one
 
   [engagement]
   handle  = "your-handle"     # sent as the X-Bug-Bounty self-ID header to targets

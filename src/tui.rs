@@ -1586,9 +1586,9 @@ pub fn classify(key: KeyEvent, mode: Mode, input_empty: bool) -> Action {
             KeyCode::Esc => Action::Cancel,
             KeyCode::PageUp => Action::ScrollUp(10),
             KeyCode::PageDown => Action::ScrollDown(10),
-            KeyCode::Up => Action::ScrollUp(1),
-            KeyCode::Down => Action::ScrollDown(1),
-            _ => Action::None, // typing is ignored while the agent works
+            // Up/Down belong exclusively to input-history recall while idle.
+            // PgUp/PgDn remain available for conversation scrolling during work.
+            _ => Action::None, // typing and editor navigation wait for the turn boundary
         },
         Mode::Idle => {
             if ctrl && key.code == KeyCode::Char('c') {
@@ -1851,7 +1851,9 @@ fn footer_line_at(app: &App, now: Instant) -> Line<'static> {
         }
     } else {
         match app.mode {
-            Mode::Idle => " Enter send · Ctrl-C ×2 quit · PgUp/PgDn scroll ".to_string(),
+            Mode::Idle => {
+                " ↑/↓ history · Enter send · Ctrl-C ×2 quit · PgUp/PgDn scroll ".to_string()
+            }
             Mode::Running => {
                 let cancel_keys = match app.escape_to_cancel {
                     EscapeToCancel::Once => "Ctrl-C cancel",
@@ -3775,7 +3777,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
 
 /// Sleep for `secs` in auto-loop mode while keeping the UI responsive — a 1-second
 /// ticker updates a **live countdown** in the status line (`next iteration in 4:59`)
-/// and scroll/resize still redraw. Returns `true` if the operator asked to stop
+/// and PgUp/PgDn scrolling plus resize still redraw. Returns `true` if the operator asked to stop
 /// (Ctrl-C / Esc, or the input stream closed), `false` if the sleep elapsed. The
 /// countdown is measured against an absolute deadline, so tick drift can't make it
 /// over- or under-sleep.
@@ -3812,8 +3814,6 @@ async fn sleep_or_interrupt(
                         KeyCode::Esc => return Ok(true),
                         KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
-                        KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
-                        KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
                         _ => {}
                     }
                 }
@@ -3937,8 +3937,6 @@ async fn assess_or_interrupt<P: Provider>(
                         }
                         KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
-                        KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
-                        KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
                         _ => {}
                     }
                 }
@@ -4010,8 +4008,6 @@ async fn compact_or_interrupt<P: Provider>(
                         }
                         KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
                         KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
-                        KeyCode::Up => { app.scroll(1); guard.draw(app)?; }
-                        KeyCode::Down => { app.scroll(-1); guard.draw(app)?; }
                         _ => {}
                     }
                 }
@@ -4496,10 +4492,13 @@ mod tests {
     #[test]
     fn tool_round_budget_startup_note_distinguishes_finite_and_unlimited() {
         let mut app = App::new();
-        app.note(Role::Prompt, crate::agent::tool_round_budget_line(25));
+        app.note(
+            Role::Prompt,
+            crate::agent::tool_round_budget_line(crate::agent::DEFAULT_MAX_TOOL_ROUNDS),
+        );
         app.note(Role::Prompt, crate::agent::tool_round_budget_line(0));
         let entries = activity_entries(&app);
-        assert!(entries[0].1.contains("max 25 per run"));
+        assert!(entries[0].1.contains("max 400 per run"));
         assert!(entries[0].1.contains("batches count as one"));
         assert!(entries[1].1.contains("unlimited per run"));
     }
@@ -4713,6 +4712,16 @@ mod tests {
         assert_eq!(
             classify(key(KeyCode::PageDown), Mode::Running, true),
             Action::ScrollDown(10)
+        );
+        assert_eq!(
+            classify(key(KeyCode::Up), Mode::Running, true),
+            Action::None,
+            "Up must never change from history navigation into conversation scrolling"
+        );
+        assert_eq!(
+            classify(key(KeyCode::Down), Mode::Running, true),
+            Action::None,
+            "Down must never change from history navigation into conversation scrolling"
         );
         // Typing is ignored while the agent works.
         assert_eq!(

@@ -1702,10 +1702,209 @@ of improvements that are real but not blocking v1.0 — most were deferred as ex
 focused, plan-first slice when it earns priority; keep this list the catch-all so
 nothing is lost. *(Added 2026-10-25.)*
 
-**NEXT — Slice 7f — pre-remote repository sanitization + clean publication history.**
+**COMPLETED FEATURE: Slice 7i - first-class llama.cpp server profile.**
+*(Operator-prioritized 2026-12-24; local qwen4 launcher and llama.cpp API audit complete;
+implementation complete and installed.)*
+
+**Audit baseline:** the operator's `~/src/qwen4` launchers expose `llama-server` on
+`127.0.0.1:8081`, change the active `--alias` with the loaded Qwen4 variant, and select context
+windows as large as 1M or 2M at server startup. Both local llama.cpp builds expose OpenAI-compatible
+`/v1/chat/completions`, native/parallel tool calls, streamed `reasoning_content`, `/v1/models` with
+the active alias plus `meta.n_ctx`, and `/props` with the configured context as an older-build
+fallback. The existing OpenAI-compatible provider already speaks the required streaming and tool
+wire format. The implementation gap was a distinct CLI/profile identity, startup discovery, URL
+ergonomics, and tests that prevent an explicit operator override from being replaced by discovery.
+
+**Implementation plan:**
+
+- [x] Add a first-class `llama` profile and `--llama` sugar, mutually exclusive with
+      `--profile`, `--deepseek`, and `--mythos`. Default it to
+      `http://127.0.0.1:8081/v1`, require no key, keep `BERSERKER_API_KEY` available for servers
+      launched with authentication, and retain `--profile local` for Ollama/vLLM/LM Studio.
+- [x] On a bare `--llama`, query `/v1/models` at startup and bind the session to the one active
+      model alias and its actual `meta.n_ctx`. If the context metadata is absent, fall back to
+      `/props.default_generation_settings.n_ctx`. Fail before opening the TUI on an unreachable,
+      malformed, empty, or ambiguous server response, with the attempted endpoint and an actionable
+      `--base-url`/`--model` hint.
+- [x] Preserve normal precedence exactly: explicit CLI, environment, or config-file model/context
+      values win over discovery. Normalize a llama `--base-url` supplied as either the server root
+      (`http://host:port`) or OpenAI API root (`.../v1`) to one canonical API base. Discovery occurs
+      once per Berserker process; changing the loaded model starts a new session/process rather than
+      silently mutating an in-flight transcript.
+- [x] Use the existing native OpenAI tool protocol by default, including parallel calls and
+      reasoning replay; `--prompted` remains the explicit fallback for a custom chat template without
+      native tools. Do not send Berserker's `reasoning_effort` field to llama.cpp in this slice:
+      Qwen4 reasoning policy remains owned by the server launcher's reasoning-budget/settings.
+- [x] Add offline tests for profile/CLI parsing and conflicts, config precedence and auto-discovery
+      markers, root/v1 URL normalization, authenticated discovery, active alias/context extraction,
+      `/props` fallback, explicit overrides, and clear zero/multiple-model failures. Pin that the
+      resolved model reaches the existing chat request without regressing tools or reasoning replay.
+- [x] Update README and CLI/config reference with bare `berserker --llama`, custom endpoint examples,
+      discovery/override behavior, native-tool fallback, and the process-start binding rule. Run
+      formatting, all Rust tests, all-target clippy with warnings denied, release build, diff hygiene,
+      then install the rebuilt binary. A live Qwen4 smoke runs when a llama-server is already active;
+      the test suite must not launch a multi-hundred-GB model server itself.
+
+**Completed 2026-12-24:** 587 library + 37 binary tests pass, including an offline full-wire
+discovery-to-chat test with native tools and streamed reasoning. All-target clippy is clean with
+warnings denied, formatting and diff checks pass, the release build succeeds, and the rebuilt
+binary is installed at `~/.local/bin/berserker` with `bsk` still resolving to it. No live Qwen4
+smoke was run because no llama-server process was active; the feature's fake server tests cover
+alias/context discovery, authentication, `/props` fallback, request JSON, and streamed response
+handling without launching the multi-hundred-GB model.
+
+**Operator correction 2026-12-24:** the llama profile's context default is explicitly
+1,048,576 tokens, not the generic-local `0`/unknown sentinel. Server-reported `n_ctx` and an
+explicit model/context override remain authoritative; when both `/v1/models` and `/props` omit
+usable context metadata, Berserker retains the 1M profile fallback instead of refusing startup.
+
+**Done when:** `berserker --llama` discovers the alias and actual context of whichever single model
+is currently served on the operator's port 8081, a root or `/v1` override works, explicit model and
+context settings remain authoritative, native tools/reasoning survive full agent turns, failures are
+actionable before the UI opens, all offline gates pass, and the installed binary contains the feature.
+✅ **MET.**
+
+**CURRENT HOTFIX: Slice 7h - DeepSeek-V4.1-Flash-1214 compatibility.**
+*(Operator-prioritized 2026-12-23; live-doc audit and plan recorded, implementation not started.)*
+
+**Audit baseline:** DeepSeek's current OpenAI-format API still uses
+`https://api.deepseek.com/chat/completions` and the stable `deepseek-flash` alias, which now serves
+DeepSeek-V4.1-Flash-1214. The model advertises a 1,048,576-token total context window, a
+393,216-token maximum output, thinking enabled at `high` by default, `low|high|max` effort levels,
+reasoning in `reasoning_content`, and parallel function calls. Berserker already has the correct
+endpoint, alias, context window, SSE transport, reasoning replay, and concurrent ordered execution
+of a tool-call batch. The compatibility gaps are explicit DeepSeek effort wiring, current terminal
+finish reasons, an exact current-stream regression fixture, and the retired peak/off-peak schedule
+in the local cost estimate. Existing baseline: 574 library + 36 binary tests pass; a paid live
+smoke is unavailable in this process because `DEEPSEEK_API_KEY` is unset.
+
+**Implementation plan:**
+
+- [x] Send the resolved `--effort` / `$BERSERKER_EFFORT` / `[provider].effort` value as
+      `reasoning_effort` for the direct DeepSeek profile only. Default direct DeepSeek to `max`
+      explicitly while Mythos retains its `high` default, preserve the accepted compatibility
+      spellings shared by both providers, and omit the vendor field for OpenRouter, OpenAI, and
+      local OpenAI-compatible profiles. **DONE 2026-12-23:** 575 library + 36 binary tests pass,
+      all-target clippy is clean with warnings denied, the release build passes, and the rebuilt
+      binary is installed at `~/.local/bin/berserker` (`bsk` remains its symlink).
+- [x] Raise the shared per-`Agent::run` tool-round default from 25 to 400 after the former cap
+      interrupted an operator DeepSeek lab-automation acceptance run. Preserve explicit finite
+      overrides and `0` for unlimited operation. **DONE 2026-12-24:** 575 library + 36 binary
+      tests pass, all-target clippy is clean with warnings denied, the release build passes, and
+      the rebuilt binary is installed at `~/.local/bin/berserker`.
+- [x] Keep TUI arrow-key meaning stable across turn boundaries: Up/Down are input-history keys
+      while idle and never become conversation-scroll keys while provider output is streaming.
+      PgUp/PgDn remain available for conversation scrolling in every mode. **DONE 2026-12-24:**
+      97 focused TUI tests plus all 575 library and 36 binary tests pass; all-target clippy,
+      release build, and diff checks are clean; the rebuilt binary is installed.
+- [ ] Pin the V4.1-Flash-1214 Chat Completions contract in provider tests: the request uses
+      `deepseek-flash`, streaming usage, tools, and the configured effort; streamed reasoning and
+      interleaved parallel tool-call fragments assemble correctly; and usage is read from the same
+      final choice chunk as its non-null finish reason.
+- [ ] Recognize DeepSeek's current `insufficient_system_resource` and `aborted` finish reasons as
+      interrupted provider streams, never successful partial answers. Map `content_filter` to the
+      existing typed refusal path. Preserve the transcript boundary so no partial assistant/tool
+      turn is committed after any of these terminal conditions.
+- [ ] Update the DeepSeek rate-card aliases and peak schedule to the current weekday windows,
+      01:00-04:00 and 06:00-10:00 UTC. Treat Chinese public holidays conservatively as ordinary
+      weekdays unless a maintained calendar is introduced, and document that the displayed amount
+      remains an estimate.
+- [ ] Refresh README, CLI/config help, and the provider notes in CLAUDE.md with the 1214 alias,
+      thinking/effort behavior, 1M context, 384K maximum output, reasoning replay requirement, and
+      parallel tool-call support. Remove the retired `deepseek-chat` / `deepseek-reasoner` guidance.
+- [ ] Run format checking, all Rust tests, all-target clippy with warnings denied, a release build,
+      bridge tests, auth-helper integration, and diff hygiene. Then run a bounded direct-API
+      text-plus-parallel-tool acceptance smoke when a `DEEPSEEK_API_KEY` is available, without
+      printing or persisting the key.
+
+**Done when:** the direct DeepSeek profile emits the current request shape for `deepseek-flash`,
+replays reasoning across tool rounds, executes every member of a parallel call batch, captures
+usage from the current terminal chunk, rejects interrupted or filtered output as a normal success,
+shows a rate estimate based on the current schedule, passes every offline gate, and completes the
+bounded live acceptance smoke when credentials are present.
+
+**CURRENT: Slice 7g - explicit provider handoff.**
+*(Operator-prioritized 2026-12-04; plan recorded, implementation not started.)*
+The immediate use case is continuing an active Mythos conversation under DeepSeek when the
+stored Console credential expires, then optionally handing a later branch back to Mythos. This is
+an explicit operator action, never an automatic fallback after authentication failure, refusal,
+cost cap, or provider error.
+
+**Locked first-slice behavior:**
+
+- One core branch operation backs every first-class surface: `/handoff mythos|deepseek` in the TUI
+  and plain interactive REPL, plus
+  `berserker handoff <SESSION_ID> --to mythos|deepseek [INSTRUCTION]` for scripts and one-shot CLI
+  use. The CLI form mirrors `resume`: without an instruction it opens the child interactively;
+  with one it appends that instruction before continuing. A missing/unknown target prints usage;
+  selecting the active provider is a no-op note. Other provider profiles are follow-ons, not
+  silently accepted in this slice.
+- Handoff is a **branch**, not an in-place rewrite. The source session remains unchanged and
+  resumable; a new child session records the target profile/model and links to the source at the
+  exact copied message count. Repeated handoffs form an auditable parent-to-child chain.
+- Issuing the command itself makes no model request and runs no tool. If the copied transcript ends
+  in an unanswered user turn, the target provider answers it immediately after the handoff; a
+  settled transcript opens idle for the operator's next input.
+- Copy the canonical full-fidelity transcript and the applicable persisted compaction digest. Do
+  not reuse provider-private state: Mythos SDK checkpoints, in-flight handlers, provisional cost,
+  DeepSeek stream state, and per-provider context/usage displays reset at the branch boundary.
+- Preserve the invocation's non-provider posture across the child: redaction state, write/slayer
+  policy, read-only/remember flags, tool-round limit, skills, Telegram/BBS configuration, logging,
+  project context, and engagement settings. Resolve the target provider's own model, credential,
+  endpoint, context window, compaction threshold, effort, and cost budget through the normal config
+  precedence. Returning to a provider in the same process reuses that provider's originally
+  resolved invocation settings.
+- A target-build/configuration failure leaves the source session usable and surfaces a
+  redaction-routed TUI/CLI error. A Mythos credential that fails only when contacted produces the
+  existing `AuthRequired` stop in the child; Berserker never guesses another provider or loops
+  automatically.
+
+**Implementation plan:**
+
+- [ ] Add one pure target parser plus TUI palette wiring, plain REPL dispatch, and a clap `handoff`
+      subcommand with the exact forms above. Route all three through the same session-branch
+      service; keep autonomy and legacy-chat surfaces unchanged.
+- [ ] Add an additive `session_handoffs` relation and one transaction that materializes an
+      ephemeral source if needed, creates the child metadata, copies messages and digests, and
+      records parent, child, and branch message count. Never copy spend rows, parked actions,
+      findings, or Mythos SDK checkpoints into the child.
+- [ ] Refactor the interactive TUI runner into provider segments: return a typed handoff request at
+      idle, build the target `Config`/provider/agent/recorder, attribute subsequent spend to the
+      child id, and continue in the same command invocation. A failed target build re-enters the
+      source segment instead of terminating the process.
+- [ ] Give the plain REPL the equivalent provider-segment loop. Make the CLI subcommand create the
+      same child transactionally, print its id and parent, then enter the normal `run_agent` or
+      `run_agent_repl` path so tools, persistence, redaction, logging, and recovery do not fork into
+      a second implementation.
+- [ ] Hydrate the generic TUI from the persisted user/assistant transcript on entry so the
+      provider-segment restart retains visible conversation history. Show a concise redaction-routed
+      handoff note with source profile, target profile, and child session id; do not print raw
+      provider-private state.
+- [ ] Reset target-specific footer state at the boundary while preserving prior conversation
+      blocks. Keep per-segment token/cost accounting truthful; Mythos starts a fresh per-run cap and
+      continues using the monthly ledger, while the source segment's recorded usage is not added to
+      the new provider's estimate.
+- [ ] Cover clap and slash usage/target/no-op behavior; atomic branch copy and rollback; digest
+      copy; excluded child state; parent-chain lookup; settled versus unanswered transcript
+      routing; target-build failure recovery; redaction of handoff notes; footer reset; and
+      fake-provider Mythos-to-DeepSeek-to-Mythos handoffs through TUI, REPL, and CLI orchestration
+      with no network or paid calls.
+- [ ] Update README/help/session output and this roadmap with the exact branch semantics and
+      recovery recipe. Run Rust fmt, full tests, all-target clippy `-D warnings`, release build,
+      Python bridge tests, auth-helper integration, shell syntax, and diff hygiene. The operator's
+      first live cross-provider conversation is the acceptance test.
+
+**Done when:** from an interactive Mythos or DeepSeek TUI/REPL, `/handoff <other>`, or from the
+scriptable `berserker handoff` subcommand, Berserker creates a linked, resumable child without
+changing the source; a pending operator turn or the next supplied/typed turn reaches only the
+selected provider through the same tools and safety gates; configuration/auth failures do not
+strand the source; session provenance, spend, context, and display state remain truthful; and all
+offline gates pass without a live model call.
+
+**PUBLICATION BLOCKER: Slice 7f - pre-remote repository sanitization + clean publication history.**
 *(Plan recorded 2026-11-27; no sanitization or history rewrite has started.)* No remote exists yet.
-This slice is now the next unit of work and blocks creating or pushing a remote; the outstanding
-Slice 7e-vi-d live acceptance hunt remains open but is not part of this cleanup.
+This slice blocks creating or pushing a remote; the outstanding Slice 7e-vi-d live acceptance hunt
+and the operator-prioritized Slice 7g implementation remain separate from this cleanup.
 
 **Goal:** produce a tree and reachable Git history that are safe to place on a potentially public
 remote without publishing credentials, personal identity dossiers, workstation-specific details,

@@ -14,7 +14,7 @@ use directories::ProjectDirs;
 use serde::Deserialize;
 
 use crate::agent::DEFAULT_MAX_TOOL_ROUNDS;
-use crate::provider::{DEFAULT_EFFORT, EFFORT_LEVELS, Profile};
+use crate::provider::{EFFORT_LEVELS, Profile};
 
 /// Fully-resolved runtime configuration.
 #[derive(Debug, Clone)]
@@ -22,6 +22,9 @@ pub struct Config {
     pub profile: Profile,
     pub base_url: String,
     pub model: String,
+    /// The llama profile had no model override at any precedence layer, so
+    /// startup should replace the `auto` placeholder from `/v1/models`.
+    pub llama_discover_model: bool,
     pub api_key: Option<String>,
     /// Anthropic workspace selector for the Mythos bridge (`[provider]
     /// workspace_id`). `None` ⇒ `$ANTHROPIC_WORKSPACE_ID`, then the Claude CLI
@@ -34,8 +37,8 @@ pub struct Config {
     /// Monthly Mythos budget in USD (`$BERSERKER_MONTHLY_CAP_USD` /
     /// `[provider] monthly_cap_usd`). `None` = no monthly cap.
     pub monthly_cap_usd: Option<f64>,
-    /// Mythos reasoning effort: low | medium | high | xhigh | max (default high).
-    /// Ignored by HTTP profiles.
+    /// Reasoning effort for direct DeepSeek and Mythos. DeepSeek defaults to
+    /// `max`; Mythos defaults to `high`. Other HTTP profiles ignore it.
     pub effort: String,
     /// In-scope hosts for networked tools (exact or `*.domain`). Empty =
     /// fail-closed (every host is out of scope).
@@ -50,6 +53,9 @@ pub struct Config {
     /// Model context window in tokens, for budgeting/compaction; `0` = unknown
     /// (automatic compaction disabled).
     pub context_window: u64,
+    /// The llama profile had no context-window override at any precedence
+    /// layer, so startup may replace `0` with server-reported `n_ctx`.
+    pub llama_discover_context_window: bool,
     /// Token threshold at which context is folded (capped by the window ceiling);
     /// `0` = unset (fold only at the ceiling).
     pub compact_at: u64,
@@ -139,7 +145,7 @@ pub struct ProviderFile {
     pub max_cost_usd: Option<f64>,
     /// Monthly Mythos budget in USD; absent = no monthly cap.
     pub monthly_cap_usd: Option<f64>,
-    /// Mythos reasoning effort (`low`…`max`).
+    /// Direct DeepSeek / Mythos reasoning effort (`low`…`max`).
     pub effort: Option<String>,
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
@@ -209,7 +215,7 @@ pub struct Overrides {
     pub base_url: Option<String>,
     /// `--max-cost <USD>`; per-run cost cap (0 = off).
     pub max_cost_usd: Option<f64>,
-    /// `--effort <LEVEL>`; Mythos reasoning effort.
+    /// `--effort <LEVEL>`; direct DeepSeek / Mythos reasoning effort.
     pub effort: Option<String>,
     pub scope: Vec<String>,
     pub bb_handle: Option<String>,
@@ -268,11 +274,12 @@ impl Config {
             .or(file.provider.base_url)
             .unwrap_or_else(|| profile.default_base_url().to_string());
 
-        let model = cli
+        let configured_model = cli
             .model
             .or_else(|| get_env("BERSERKER_MODEL"))
-            .or(file.provider.model)
-            .unwrap_or_else(|| profile.default_model().to_string());
+            .or(file.provider.model);
+        let llama_discover_model = profile == Profile::Llama && configured_model.is_none();
+        let model = configured_model.unwrap_or_else(|| profile.default_model().to_string());
 
         // Generic key wins; then the profile-specific env var(s); file last.
         let api_key = get_env("BERSERKER_API_KEY")
@@ -317,12 +324,14 @@ impl Config {
         }
         let monthly_cap_usd = monthly_raw.filter(|v| *v > 0.0);
 
-        // Mythos effort; other profiles ignore it.
+        // Direct DeepSeek / Mythos effort; other profiles ignore it. DeepSeek
+        // intentionally runs at max by default instead of inheriting the API's
+        // lower server default.
         let effort = cli
             .effort
             .or_else(|| get_env("BERSERKER_EFFORT"))
             .or(file.provider.effort)
-            .unwrap_or_else(|| DEFAULT_EFFORT.to_string());
+            .unwrap_or_else(|| profile.default_effort().to_string());
         if !EFFORT_LEVELS.contains(&effort.as_str()) {
             anyhow::bail!(
                 "unknown effort '{effort}' (expected one of: {})",
@@ -354,11 +363,14 @@ impl Config {
             .unwrap_or(6.0);
 
         // CLI > env > file > profile default (0 = unknown ⇒ no auto-compaction).
-        let context_window = cli
+        let configured_context_window = cli
             .context_window
             .or_else(|| get_env("BERSERKER_CONTEXT_WINDOW").and_then(|s| s.parse().ok()))
-            .or(file.provider.context_window)
-            .unwrap_or_else(|| profile.default_context_window());
+            .or(file.provider.context_window);
+        let llama_discover_context_window =
+            profile == Profile::Llama && configured_context_window.is_none();
+        let context_window =
+            configured_context_window.unwrap_or_else(|| profile.default_context_window());
 
         // Same precedence (0 = unset ⇒ fold only at the window ceiling).
         let compact_at = cli
@@ -492,6 +504,7 @@ impl Config {
             profile,
             base_url,
             model,
+            llama_discover_model,
             api_key,
             workspace_id,
             max_cost_usd,
@@ -502,6 +515,7 @@ impl Config {
             bb_header,
             rate,
             context_window,
+            llama_discover_context_window,
             compact_at,
             max_tool_rounds,
             skills_dirs,
@@ -571,6 +585,7 @@ mod tests {
         assert_eq!(cfg.profile, Profile::Deepseek);
         assert_eq!(cfg.base_url, "https://api.deepseek.com");
         assert_eq!(cfg.model, "deepseek-flash");
+        assert_eq!(cfg.effort, "max");
         assert!(cfg.api_key.is_none());
         assert_eq!(cfg.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
     }
@@ -621,6 +636,57 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.profile, Profile::Openrouter);
         assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+    }
+
+    #[test]
+    fn llama_defaults_are_marked_for_runtime_discovery() {
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_API_KEY", "local-key")]),
+            Overrides {
+                profile: Some("llama".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.profile, Profile::Llama);
+        assert_eq!(cfg.base_url, "http://127.0.0.1:8081/v1");
+        assert_eq!(cfg.model, "auto");
+        assert_eq!(cfg.context_window, 1_048_576);
+        assert!(cfg.llama_discover_model);
+        assert!(cfg.llama_discover_context_window);
+        assert_eq!(cfg.api_key.as_deref(), Some("local-key"));
+    }
+
+    #[test]
+    fn llama_explicit_model_and_context_disable_only_their_discovery() {
+        let cfg = Config::resolve(
+            file_with(ProviderFile {
+                profile: Some("llama".into()),
+                model: Some("file-model".into()),
+                ..Default::default()
+            }),
+            env_from(&[("BERSERKER_CONTEXT_WINDOW", "2000000")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.model, "file-model");
+        assert_eq!(cfg.context_window, 2_000_000);
+        assert!(!cfg.llama_discover_model);
+        assert!(!cfg.llama_discover_context_window);
+
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                profile: Some("llama".into()),
+                model: Some("cli-model".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cfg.llama_discover_model);
+        assert!(cfg.llama_discover_context_window);
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub struct OpenAiCompatible {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    reasoning_effort: Option<String>,
     http: reqwest::Client,
 }
 
@@ -32,8 +33,17 @@ impl OpenAiCompatible {
             base_url,
             model,
             api_key,
+            reasoning_effort: None,
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Add an OpenAI-format `reasoning_effort` request field. The runtime wires
+    /// this only for the direct DeepSeek profile so generic compatible servers
+    /// are not forced to accept a vendor-specific option.
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
     }
 
     /// `{base_url}/chat/completions`, tolerant of a trailing slash.
@@ -99,6 +109,7 @@ impl Provider for OpenAiCompatible {
     ) -> Result<EventStream, ProviderError> {
         let body = RequestBody {
             model: &self.model,
+            reasoning_effort: self.reasoning_effort.as_deref(),
             messages,
             stream: true,
             // Ask the provider to append a final usage chunk to the stream.
@@ -167,6 +178,8 @@ impl Provider for OpenAiCompatible {
 #[derive(Serialize)]
 struct RequestBody<'a> {
     model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
     #[serde(serialize_with = "serialize_messages")]
     messages: &'a [Message],
     stream: bool,
@@ -274,10 +287,22 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_builder_sets_the_vendor_option() {
+        let p = OpenAiCompatible::new(
+            "https://api.deepseek.com".into(),
+            "deepseek-flash".into(),
+            None,
+        )
+        .with_reasoning_effort("max");
+        assert_eq!(p.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
     fn request_body_shape() {
         let msgs = vec![Message::user("hi")];
         let body = RequestBody {
-            model: "deepseek-chat",
+            model: "deepseek-flash",
+            reasoning_effort: Some("max"),
             messages: &msgs,
             stream: true,
             stream_options: StreamOptions {
@@ -287,7 +312,8 @@ mod tests {
             tool_choice: None,
         };
         let v = serde_json::to_value(&body).unwrap();
-        assert_eq!(v["model"], "deepseek-chat");
+        assert_eq!(v["model"], "deepseek-flash");
+        assert_eq!(v["reasoning_effort"], "max");
         assert_eq!(v["stream"], true);
         assert_eq!(v["stream_options"]["include_usage"], true);
         assert_eq!(v["messages"][0]["role"], "user");
@@ -299,6 +325,7 @@ mod tests {
         let msgs = vec![Message::tool_error("c1", "[tool error] timeout")];
         let body = RequestBody {
             model: "deepseek-chat",
+            reasoning_effort: None,
             messages: &msgs,
             stream: true,
             stream_options: StreamOptions {
@@ -317,6 +344,7 @@ mod tests {
     fn request_body_omits_tools_when_none() {
         let body = RequestBody {
             model: "m",
+            reasoning_effort: None,
             messages: &[],
             stream: true,
             stream_options: StreamOptions {
@@ -328,6 +356,7 @@ mod tests {
         let v = serde_json::to_value(&body).unwrap();
         assert!(v.get("tools").is_none());
         assert!(v.get("tool_choice").is_none());
+        assert!(v.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -339,6 +368,7 @@ mod tests {
         )];
         let body = RequestBody {
             model: "m",
+            reasoning_effort: None,
             messages: &[],
             stream: true,
             stream_options: StreamOptions {
@@ -352,6 +382,33 @@ mod tests {
         assert_eq!(v["tools"][0]["function"]["name"], "shell");
         assert_eq!(v["tools"][0]["function"]["parameters"]["type"], "object");
         assert_eq!(v["tool_choice"], "none");
+    }
+
+    #[test]
+    fn llama_alias_uses_native_tools_and_replays_reasoning_without_effort_override() {
+        let messages = vec![Message::assistant("working").with_reasoning(Some("trace".into()))];
+        let specs = vec![ToolSpec::function(
+            "shell",
+            "run a command",
+            serde_json::json!({"type": "object"}),
+        )];
+        let body = RequestBody {
+            model: "qwen4-sec-v7",
+            reasoning_effort: None,
+            messages: &messages,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            tools: Some(&specs),
+            tool_choice: None,
+        };
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(value["model"], "qwen4-sec-v7");
+        assert_eq!(value["messages"][0]["reasoning_content"], "trace");
+        assert_eq!(value["tools"][0]["function"]["name"], "shell");
+        assert_eq!(value["stream_options"]["include_usage"], true);
+        assert!(value.get("reasoning_effort").is_none());
     }
 
     #[test]

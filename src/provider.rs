@@ -2,7 +2,8 @@
 //!
 //! Everything targets the OpenAI-compatible chat-completions contract, so one
 //! implementation ([`openai::OpenAiCompatible`]) reaches DeepSeek, OpenRouter,
-//! OpenAI, and local servers — selected by [`profile::Profile`]. Phase 1 made it
+//! OpenAI, and local servers, including runtime-discovered llama.cpp servers,
+//! selected by [`profile::Profile`]. Phase 1 made it
 //! stream; Phase 2 widens the event stream to the tool-call lifecycle and lets a
 //! request carry tool definitions, so the agent loop can act.
 //!
@@ -11,6 +12,7 @@
 //! [`StreamEvent`] vocabulary so the loop is provider-agnostic.
 
 pub mod bridge;
+pub mod llama;
 pub mod openai;
 pub mod profile;
 

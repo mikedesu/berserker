@@ -54,9 +54,12 @@ Verified offline:
 
 | Flag | Meaning |
 |---|---|
-| `--profile <PROFILE>` | `deepseek` \| `openrouter` \| `openai` \| `local` |
-| `--model <MODEL>` | override model (else config → env → profile default) |
-| `--base-url <URL>` | override provider base URL |
+| `--profile <PROFILE>` | `deepseek` \| `openrouter` \| `openai` \| `local` \| `llama` \| `mythos` |
+| `--deepseek` | select the direct DeepSeek profile |
+| `--llama` | select llama.cpp; discover the active alias/context from the server |
+| `--mythos` | select the Claude Agent SDK bridge profile |
+| `--model <MODEL>` | override model; for llama, disables alias discovery only |
+| `--base-url <URL>` | override provider base URL; llama accepts a server root or `/v1` root |
 | `--no-stream` | buffer whole reply instead of streaming tokens |
 | `-q`, `--quiet` | suppress activity log; only final answer |
 | `--no-thinking` | hide `[thinking]` reasoning blocks |
@@ -77,7 +80,7 @@ Verified offline:
 | `--no-debug-log` | explicitly disable the default-on diagnostic journal |
 | `--context-window <TOKENS>` | override context window (0 = unknown, disables auto-compaction) |
 | `--compact-at <TOKENS>` | fold context at N tokens (capped by window ceiling) |
-| `--max-tool-rounds <N>` | tool-bearing model responses per `Agent::run` (default 25; 0 = unlimited; a batch is one round) |
+| `--max-tool-rounds <N>` | tool-bearing model responses per `Agent::run` (default 400; 0 = unlimited; a batch is one round) |
 
 `--redact-style` validates its value: `nope` →
 `Error: unknown --redact-style 'nope' (mask | pseudonym)`.
@@ -181,7 +184,11 @@ the popup makes no provider call and adds no model-context turn.
   `deepseek` → `https://api.deepseek.com` / `deepseek-flash`;
   `openrouter` → `https://openrouter.ai/api/v1` / `deepseek/deepseek-chat`;
   `openai` → `https://api.openai.com/v1` / `gpt-4o-mini`;
-  `local` → `http://localhost:11434/v1` / `llama3` and requires no key.
+  `local` → `http://localhost:11434/v1` / `llama3` and requires no key;
+  `llama` → `http://127.0.0.1:8081/v1`, no key required, with the active alias and
+  context discovered once from `/v1/models` (`/props` context fallback, then the
+  1,048,576-token profile default). Set `BERSERKER_API_KEY` only when llama-server
+  authentication is enabled.
 - Config file: `~/.config/berserker/config.toml` (ProjectDirs, qualifier `""`,
   org `evildojo`, app `berserker`).
 - Fails fast without a key: `chat hi` with no key →
