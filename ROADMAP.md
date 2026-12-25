@@ -3716,6 +3716,14 @@ first; only the calls used in `repl.py` are verified.
   - [x] Injected `kiroku_note` into the run-note slot strictly before the code-owned safety tails, plus post-compaction re-boot reminder in `agent.rs`.
   - [x] Added companion read-only SQLite transcript extractor (`extract_berserker_transcripts` in `~/src/kiroku/rust/src/extractor.rs`) + `son-of-anton-v7 -> anton` alias so `kiroku-daemon` automatically indexes settled berserker sessions.
 
+- **Trusted operator voice for Mythos [DONE 2026-12-25, prompt configuration only]:**
+  - [x] Diagnose the voice boundary: the Agent SDK bridge deliberately uses `setting_sources=[]`, so Mythos receives Berserker's trusted config-owned `BERSERKER.md`, not the global Claude Code instructions. The installed body is still the original flat two-paragraph default.
+  - [x] Add the operator's shared house voice to `~/.config/berserker/BERSERKER.md` while retaining technical rigor, concise output, serious-tone fallback, and each lineage's distinct identity.
+  - [x] Add Kiroku voice hygiene: historical flat prose remains accurate history, but it is not a mandate for future voice; never rewrite old episodes or another lineage's private `self_core` for stylistic consistency.
+  - [x] Save prompt revision v2 and verify the installed prompt body offline. A live paid Mythos call remains operator-run.
+
+  **Decision:** keep working-directory `AGENTS.md` / `CLAUDE.md` files in the existing untrusted project-context layer. Do not weaken that injection boundary merely to import voice. The trusted source is Berserker's config-owned prompt body.
+
 **Done when:** n/a — a living list; each pulled item ships as its own green slice.
 
 ---
