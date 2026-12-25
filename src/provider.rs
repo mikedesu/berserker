@@ -427,6 +427,15 @@ pub trait Provider: Send + Sync {
     fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
         crate::diagnostics::ProviderKind::OpenAiCompatible
     }
+
+    /// Whether internal compaction summary requests should keep advertising the
+    /// active tool schema alongside `ToolChoice::None`. Local `llama.cpp`
+    /// templates inject `<tools>` into the token-0 system prefix, so dropping
+    /// `tools` during compaction invalidates the entire KV cache; Mythos keys
+    /// tool activation on `!tools.is_empty()` and keeps this `false`.
+    fn preserve_tools_on_summary(&self) -> bool {
+        false
+    }
 }
 
 /// The runtime-selected provider. OpenAI-compatible profiles keep the native
@@ -484,6 +493,13 @@ impl Provider for AnyProvider {
         match self {
             AnyProvider::OpenAi(_) => crate::diagnostics::ProviderKind::OpenAiCompatible,
             AnyProvider::Mythos(_) => crate::diagnostics::ProviderKind::Mythos,
+        }
+    }
+
+    fn preserve_tools_on_summary(&self) -> bool {
+        match self {
+            AnyProvider::OpenAi(provider) => provider.preserve_tools_on_summary(),
+            AnyProvider::Mythos(provider) => provider.preserve_tools_on_summary(),
         }
     }
 }

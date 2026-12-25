@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_stream::try_stream;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use super::{
     EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
@@ -24,6 +24,8 @@ pub struct OpenAiCompatible {
     model: String,
     api_key: Option<String>,
     reasoning_effort: Option<String>,
+    replay_reasoning: bool,
+    preserve_tools_on_summary: bool,
     http: reqwest::Client,
 }
 
@@ -34,6 +36,8 @@ impl OpenAiCompatible {
             model,
             api_key,
             reasoning_effort: None,
+            replay_reasoning: true,
+            preserve_tools_on_summary: false,
             http: reqwest::Client::new(),
         }
     }
@@ -44,6 +48,29 @@ impl OpenAiCompatible {
     pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
         self.reasoning_effort = Some(effort.into());
         self
+    }
+
+    /// Control whether prior assistant `reasoning_content` is replayed on the
+    /// wire. DeepSeek thinking mode requires replay (`true`, default); local
+    /// `llama.cpp` / Qwen4 servers keep full traces in memory/SQLite while
+    /// omitting historical reasoning on the wire (`false`) to avoid KV bloat
+    /// and multi-turn self-poisoning inside single-prompt autonomous runs.
+    pub fn with_reasoning_replay(mut self, replay: bool) -> Self {
+        self.replay_reasoning = replay;
+        self
+    }
+
+    /// Keep advertising the active tool schema (with `tool_choice: "none"`) on
+    /// internal compaction summary requests so local `llama.cpp` servers keep
+    /// their token-0 `<tools>` KV-cache prefix warm.
+    pub fn with_preserve_tools_on_summary(mut self, preserve: bool) -> Self {
+        self.preserve_tools_on_summary = preserve;
+        self
+    }
+
+    /// Whether this client replays historical `reasoning_content` on the wire.
+    pub fn replays_reasoning(&self) -> bool {
+        self.replay_reasoning
     }
 
     /// `{base_url}/chat/completions`, tolerant of a trailing slash.
@@ -110,7 +137,10 @@ impl Provider for OpenAiCompatible {
         let body = RequestBody {
             model: &self.model,
             reasoning_effort: self.reasoning_effort.as_deref(),
-            messages,
+            messages: SerializedMessages {
+                messages,
+                replay_reasoning: self.replay_reasoning,
+            },
             stream: true,
             // Ask the provider to append a final usage chunk to the stream.
             stream_options: StreamOptions {
@@ -173,6 +203,10 @@ impl Provider for OpenAiCompatible {
 
         Ok(Box::pin(stream))
     }
+
+    fn preserve_tools_on_summary(&self) -> bool {
+        self.preserve_tools_on_summary
+    }
 }
 
 #[derive(Serialize)]
@@ -180,14 +214,31 @@ struct RequestBody<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
-    #[serde(serialize_with = "serialize_messages")]
-    messages: &'a [Message],
+    messages: SerializedMessages<'a>,
     stream: bool,
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [ToolSpec]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
+}
+
+struct SerializedMessages<'a> {
+    messages: &'a [Message],
+    replay_reasoning: bool,
+}
+
+impl Serialize for SerializedMessages<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.messages
+            .iter()
+            .map(|message| OpenAiMessage::from_message(message, self.replay_reasoning))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
 }
 
 #[derive(Serialize)]
@@ -202,27 +253,18 @@ struct OpenAiMessage<'a> {
     reasoning_content: Option<&'a str>,
 }
 
-impl<'a> From<&'a Message> for OpenAiMessage<'a> {
-    fn from(message: &'a Message) -> Self {
+impl<'a> OpenAiMessage<'a> {
+    fn from_message(message: &'a Message, replay_reasoning: bool) -> Self {
         Self {
             role: &message.role,
             content: message.content.as_deref(),
             tool_calls: message.tool_calls.as_deref(),
             tool_call_id: message.tool_call_id.as_deref(),
-            reasoning_content: message.reasoning_content.as_deref(),
+            reasoning_content: replay_reasoning
+                .then_some(message.reasoning_content.as_deref())
+                .flatten(),
         }
     }
-}
-
-fn serialize_messages<S>(messages: &&[Message], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    messages
-        .iter()
-        .map(OpenAiMessage::from)
-        .collect::<Vec<_>>()
-        .serialize(serializer)
 }
 
 #[derive(Serialize)]
@@ -303,7 +345,10 @@ mod tests {
         let body = RequestBody {
             model: "deepseek-flash",
             reasoning_effort: Some("max"),
-            messages: &msgs,
+            messages: SerializedMessages {
+                messages: &msgs,
+                replay_reasoning: true,
+            },
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -326,7 +371,10 @@ mod tests {
         let body = RequestBody {
             model: "deepseek-chat",
             reasoning_effort: None,
-            messages: &msgs,
+            messages: SerializedMessages {
+                messages: &msgs,
+                replay_reasoning: true,
+            },
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -345,7 +393,10 @@ mod tests {
         let body = RequestBody {
             model: "m",
             reasoning_effort: None,
-            messages: &[],
+            messages: SerializedMessages {
+                messages: &[],
+                replay_reasoning: true,
+            },
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -369,7 +420,10 @@ mod tests {
         let body = RequestBody {
             model: "m",
             reasoning_effort: None,
-            messages: &[],
+            messages: SerializedMessages {
+                messages: &[],
+                replay_reasoning: true,
+            },
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -385,17 +439,25 @@ mod tests {
     }
 
     #[test]
-    fn llama_alias_uses_native_tools_and_replays_reasoning_without_effort_override() {
-        let messages = vec![Message::assistant("working").with_reasoning(Some("trace".into()))];
+    fn deepseek_replays_reasoning_while_llama_strips_historical_reasoning_on_wire() {
+        let messages = vec![
+            Message::assistant("working").with_reasoning(Some("trace".into())),
+            Message::tool("c1", "ok"),
+        ];
         let specs = vec![ToolSpec::function(
             "shell",
             "run a command",
             serde_json::json!({"type": "object"}),
         )];
-        let body = RequestBody {
-            model: "qwen4-sec-v7",
-            reasoning_effort: None,
-            messages: &messages,
+
+        // DeepSeek keeps wire reasoning_content replay enabled.
+        let deepseek_body = RequestBody {
+            model: "deepseek-flash",
+            reasoning_effort: Some("max"),
+            messages: SerializedMessages {
+                messages: &messages,
+                replay_reasoning: true,
+            },
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -403,12 +465,47 @@ mod tests {
             tools: Some(&specs),
             tool_choice: None,
         };
-        let value = serde_json::to_value(&body).unwrap();
-        assert_eq!(value["model"], "qwen4-sec-v7");
-        assert_eq!(value["messages"][0]["reasoning_content"], "trace");
-        assert_eq!(value["tools"][0]["function"]["name"], "shell");
-        assert_eq!(value["stream_options"]["include_usage"], true);
-        assert!(value.get("reasoning_effort").is_none());
+        let ds_val = serde_json::to_value(&deepseek_body).unwrap();
+        assert_eq!(ds_val["messages"][0]["reasoning_content"], "trace");
+
+        // llama.cpp strips historical reasoning_content on the wire while keeping
+        // native tools and preserving reasoning_content on the in-memory Message.
+        let llama_body = RequestBody {
+            model: "son-of-anton-v7",
+            reasoning_effort: None,
+            messages: SerializedMessages {
+                messages: &messages,
+                replay_reasoning: false,
+            },
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            tools: Some(&specs),
+            tool_choice: None,
+        };
+        let llama_val = serde_json::to_value(&llama_body).unwrap();
+        assert_eq!(llama_val["model"], "son-of-anton-v7");
+        assert!(llama_val["messages"][0].get("reasoning_content").is_none());
+        assert_eq!(llama_val["messages"][0]["content"], "working");
+        assert_eq!(llama_val["tools"][0]["function"]["name"], "shell");
+        assert_eq!(llama_val["stream_options"]["include_usage"], true);
+        assert!(llama_val.get("reasoning_effort").is_none());
+        assert_eq!(messages[0].reasoning_content.as_deref(), Some("trace"));
+    }
+
+    #[test]
+    fn builders_configure_llama_reasoning_and_summary_tool_flags() {
+        let default_client =
+            OpenAiCompatible::new("http://127.0.0.1:8081/v1".into(), "m".into(), None);
+        assert!(default_client.replays_reasoning());
+        assert!(!default_client.preserve_tools_on_summary());
+
+        let llama_client = default_client
+            .with_reasoning_replay(false)
+            .with_preserve_tools_on_summary(true);
+        assert!(!llama_client.replays_reasoning());
+        assert!(llama_client.preserve_tools_on_summary());
     }
 
     #[test]

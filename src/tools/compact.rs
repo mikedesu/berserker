@@ -33,10 +33,11 @@ impl Tool for CompactTool {
     fn description(&self) -> &str {
         "Compact this conversation: fold the older, settled messages into a short \
          summary digest to free up context space, keeping the recent turns verbatim. \
-         Use it when the context is getting full, or when the operator asks you to \
-         compact. The fold happens at the next turn boundary (not instantly), so this \
-         returns right away; the raw history is preserved and summarized — nothing is \
-         lost. Takes no arguments."
+         Call `context_usage` first and only self-compact when context is genuinely \
+         near capacity (for example >75% of the active window) or when the operator \
+         explicitly asks you to compact. The fold happens at the next turn boundary \
+         (not instantly), so this returns right away; the raw history is preserved \
+         and summarized, and nothing is lost. Takes no arguments."
     }
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({

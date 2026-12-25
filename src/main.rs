@@ -214,13 +214,17 @@ async fn run() -> Result<()> {
         Some(c) => c,
         None => {
             let provider = build_provider(&cfg)?;
-            // Bare Mythos has always been an automatically saved conversation.
-            // Keep that contract while using the ordinary full-tool agent path.
-            let persist = if cfg.profile == Profile::Mythos {
+            // Auto-persist bare interactive sessions for Mythos, llama.cpp, and
+            // DeepSeek so conversations survive exit, remain resumable, and feed
+            // Kiroku transcript extraction cleanly.
+            let persist = if should_auto_persist_interactive(cfg.profile) {
                 let store = open_store()?;
                 let id = create_interactive_session(&store, &cfg)?;
                 if !display.quiet {
-                    eprintln!("[session] {id} — resume with: berserker --mythos resume {id}");
+                    eprintln!(
+                        "[session] {id} — resume with: {}",
+                        resume_command_for(cfg.profile, &id)
+                    );
                 }
                 Some((store, id, 0usize))
             } else {
@@ -539,6 +543,22 @@ fn resume_route(active: Profile, stored_profile: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn should_auto_persist_interactive(profile: Profile) -> bool {
+    matches!(
+        profile,
+        Profile::Mythos | Profile::Llama | Profile::Deepseek
+    )
+}
+
+fn resume_command_for(profile: Profile, id: &str) -> String {
+    match profile {
+        Profile::Mythos => format!("berserker --mythos resume {id}"),
+        Profile::Llama => format!("berserker --llama resume {id}"),
+        Profile::Deepseek => format!("berserker resume {id}"),
+        other => format!("berserker --profile {} resume {id}", other.as_str()),
+    }
+}
+
 fn create_interactive_session(store: &Store, cfg: &Config) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     store
@@ -581,10 +601,12 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
     }
     let provider =
         OpenAiCompatible::new(cfg.base_url.clone(), cfg.model.clone(), cfg.api_key.clone());
-    let provider = if cfg.profile == Profile::Deepseek {
-        provider.with_reasoning_effort(cfg.effort.clone())
-    } else {
-        provider
+    let provider = match cfg.profile {
+        Profile::Deepseek => provider.with_reasoning_effort(cfg.effort.clone()),
+        Profile::Llama => provider
+            .with_reasoning_replay(false)
+            .with_preserve_tools_on_summary(true),
+        _ => provider,
     };
     Ok(AnyProvider::OpenAi(provider))
 }
@@ -1028,7 +1050,10 @@ async fn run_agent_repl(
     if let Some((_, id, _)) = &persist
         && !display.quiet
     {
-        eprintln!("[session] {id} saved — resume with: berserker resume {id}");
+        eprintln!(
+            "[session] {id} saved — resume with: {}",
+            resume_command_for(cfg.profile, id)
+        );
     }
     Ok(())
 }
@@ -1258,7 +1283,10 @@ async fn run_agent(
                     .set_status(id, status)
                     .context("finalizing session status")?;
             }
-            eprintln!("[session] {id} saved — resume with: berserker resume {id}");
+            eprintln!(
+                "[session] {id} saved — resume with: {}",
+                resume_command_for(cfg.profile, id)
+            );
         }
         if summary.last_stop == Some(StopReason::MaxSteps) {
             eprintln!("[stopped] a turn reached the tool-round budget");
@@ -1343,7 +1371,10 @@ async fn run_agent(
 
     report_agent_stop(&outcome, cost_cap_usd, &run_notifier).await;
     if let Some((_, id, _)) = &persist {
-        eprintln!("[session] {id} saved — resume with: berserker resume {id}");
+        eprintln!(
+            "[session] {id} saved — resume with: {}",
+            resume_command_for(cfg.profile, id)
+        );
     }
     report_usage(cfg, Some(outcome.usage));
     Ok(())
@@ -5219,6 +5250,66 @@ mod tests {
         assert_eq!(meta.profile, "mythos");
         assert_eq!(meta.task, "Interactive chat");
         assert!(!store.mythos_chat_needs_promotion(&id).unwrap());
+    }
+
+    #[test]
+    fn interactive_auto_persistence_covers_mythos_llama_and_deepseek() {
+        assert!(should_auto_persist_interactive(Profile::Mythos));
+        assert!(should_auto_persist_interactive(Profile::Llama));
+        assert!(should_auto_persist_interactive(Profile::Deepseek));
+        assert!(!should_auto_persist_interactive(Profile::Openai));
+        assert_eq!(
+            resume_command_for(Profile::Mythos, "s1"),
+            "berserker --mythos resume s1"
+        );
+        assert_eq!(
+            resume_command_for(Profile::Llama, "s2"),
+            "berserker --llama resume s2"
+        );
+        assert_eq!(
+            resume_command_for(Profile::Deepseek, "s3"),
+            "berserker resume s3"
+        );
+        assert_eq!(
+            resume_command_for(Profile::Openrouter, "s4"),
+            "berserker --profile openrouter resume s4"
+        );
+    }
+
+    #[test]
+    fn build_provider_disables_wire_reasoning_replay_and_preserves_summary_tools_for_llama() {
+        use berserker::provider::Provider;
+
+        let llama_cfg = Config::resolve(
+            config::FileConfig::default(),
+            |_| None,
+            Overrides {
+                profile: Some("llama".into()),
+                model: Some("son-of-anton-v7".into()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        let AnyProvider::OpenAi(llama_provider) = build_provider(&llama_cfg).unwrap() else {
+            panic!("expected OpenAiCompatible for llama profile");
+        };
+        assert!(!llama_provider.replays_reasoning());
+        assert!(llama_provider.preserve_tools_on_summary());
+
+        let ds_cfg = Config::resolve(
+            config::FileConfig::default(),
+            |k| (k == "DEEPSEEK_API_KEY").then_some("test-key".into()),
+            Overrides {
+                profile: Some("deepseek".into()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        let AnyProvider::OpenAi(ds_provider) = build_provider(&ds_cfg).unwrap() else {
+            panic!("expected OpenAiCompatible for deepseek profile");
+        };
+        assert!(ds_provider.replays_reasoning());
+        assert!(!ds_provider.preserve_tools_on_summary());
     }
 
     #[test]

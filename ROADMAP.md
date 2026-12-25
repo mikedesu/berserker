@@ -3737,6 +3737,13 @@ first; only the calls used in `repl.py` are verified.
 
   **Decision:** keep working-directory `AGENTS.md` / `CLAUDE.md` files in the existing untrusted project-context layer. The trusted config-owned prompt body mirrors the operator's global Claude instructions instead.
 
+- **llama.cpp wire-reasoning hygiene, KV-preserving compaction & interactive persistence [DONE 2026-12-25]:**
+  - [x] `OpenAiCompatible::with_reasoning_replay(false)` wired for `Profile::Llama` in `build_provider`: omits settled historical `reasoning_content` on the wire to prevent KV bloat and few-shot hesitation poisoning during single-prompt autonomous runs, while preserving full thinking traces in memory, TUI, `--log`, SQLite `sessions.db`, and Kiroku extraction. `Profile::Deepseek` keeps mandatory wire replay (`true`).
+  - [x] `Provider::preserve_tools_on_summary()` opted in for `Profile::Llama`: `Agent::summarize()` keeps advertising the active tool schema alongside `ToolChoice::None` so `llama.cpp` preserves its token-0 `<tools>` KV-cache prefix during compaction instead of invalidating the full context. Mythos and other profiles keep `&[]` unchanged.
+  - [x] Tightened `CompactTool` description to advise checking `context_usage` first and avoiding premature self-compaction below ~75% window occupancy unless asked by the operator.
+  - [x] Extended bare interactive auto-persistence (`should_auto_persist_interactive`) to `Profile::Llama` and `Profile::Deepseek` alongside `Profile::Mythos`, with profile-accurate resume command hints (`resume_command_for`).
+  - [x] Green: 602 library + 39 binary tests, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo fmt --check`, `make test-auth-helper`, release build, and installed binary SHA-256 verification.
+
 **Done when:** n/a — a living list; each pulled item ships as its own green slice.
 
 ---

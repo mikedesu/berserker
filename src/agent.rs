@@ -600,6 +600,7 @@ impl<P: Provider> Agent<P> {
         covers: usize,
         digest: Option<&Message>,
         system: &Message,
+        summary_tools: &[ToolSpec],
         sink: Option<&mut dyn EventSink>,
     ) -> FoldAttempt {
         // Keep less verbatim when the threshold is small, so the fold actually
@@ -623,7 +624,7 @@ impl<P: Provider> Agent<P> {
         };
         ctx.extend_from_slice(&messages[covers..b]);
         ctx.push(Message::user(instruction.to_string()));
-        let summary = self.summarize(&ctx, sink).await;
+        let summary = self.summarize(&ctx, summary_tools, sink).await;
         let folded = summary.text.map(|text| (text, b, b.saturating_sub(covers)));
         FoldAttempt {
             folded,
@@ -635,12 +636,15 @@ impl<P: Provider> Agent<P> {
         }
     }
 
-    /// One text-only, non-tool provider call, collecting content plus paid usage
-    /// and spend. `text` is `None` on error or empty output, while any accounting
-    /// already reported remains available; a failed compaction never aborts the run.
+    /// One text-only provider call (`ToolChoice::None`), collecting content plus
+    /// paid usage and spend. `text` is `None` on error or empty output, while any
+    /// accounting already reported remains available; a failed compaction never
+    /// aborts the run. Local llama.cpp profiles may pass `summary_tools` so the
+    /// rendered `<tools>` system prefix stays identical for KV-cache reuse.
     async fn summarize(
         &self,
         ctx: &[Message],
+        summary_tools: &[ToolSpec],
         mut sink: Option<&mut dyn EventSink>,
     ) -> SummaryOutcome {
         let provider_kind = self.provider.diagnostic_kind();
@@ -648,16 +652,25 @@ impl<P: Provider> Agent<P> {
             .first()
             .and_then(|message| message.content.as_deref())
             .unwrap_or("");
+        let tool_fp = if summary_tools.is_empty() {
+            b"[]".to_vec()
+        } else {
+            serde_json::to_vec(summary_tools).unwrap_or_else(|_| b"[]".to_vec())
+        };
         crate::diagnostics::emit(
             crate::diagnostics::EventKind::AgentRequest,
             crate::diagnostics::Fields::provider(
                 provider_kind,
                 crate::diagnostics::ProviderState::Requesting,
             )
-            .with_counts(Some(ctx.len()), Some(0), None)
-            .with_fingerprints(system.as_bytes(), b"[]"),
+            .with_counts(Some(ctx.len()), Some(summary_tools.len()), None)
+            .with_fingerprints(system.as_bytes(), &tool_fp),
         );
-        let mut stream = match self.provider.chat_stream(ctx, &[], ToolChoice::None).await {
+        let mut stream = match self
+            .provider
+            .chat_stream(ctx, summary_tools, ToolChoice::None)
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 crate::diagnostics::emit_provider_error(provider_kind, &e);
@@ -782,7 +795,8 @@ impl<P: Provider> Agent<P> {
         // Mirror run's system build (editable body + non-removable tails, plus the
         // prompted tool preamble) so the summary shares the run's framing.
         let specs = self.tools.specs();
-        let system_text = if self.protocol == ToolProtocol::Native {
+        let native = self.protocol == ToolProtocol::Native;
+        let system_text = if native {
             self.system.render()
         } else {
             format!(
@@ -793,6 +807,11 @@ impl<P: Provider> Agent<P> {
         };
         let system_tokens = context::estimate(&system_text);
         let system_message = Message::system(system_text);
+        let summary_tools: &[ToolSpec] = if native && self.provider.preserve_tools_on_summary() {
+            &specs
+        } else {
+            &[]
+        };
 
         let (covers, digest) = {
             let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
@@ -802,7 +821,14 @@ impl<P: Provider> Agent<P> {
         let before = estimate_now(messages, covers, digest_tokens, None, 0, system_tokens);
 
         let attempt = self
-            .try_fold(messages, covers, digest.as_ref(), &system_message, sink)
+            .try_fold(
+                messages,
+                covers,
+                digest.as_ref(),
+                &system_message,
+                summary_tools,
+                sink,
+            )
             .await;
         match attempt.folded {
             Some((text, b, n)) => {
@@ -872,6 +898,11 @@ impl<P: Provider> Agent<P> {
         let system_tokens = context::estimate(&system_text);
         let system_message = Message::system(system_text);
         let tools_arg: &[ToolSpec] = if native { &specs } else { &[] };
+        let summary_tools: &[ToolSpec] = if native && self.provider.preserve_tools_on_summary() {
+            &specs
+        } else {
+            &[]
+        };
         let tool_fingerprint = serde_json::to_vec(&specs).unwrap_or_default();
         let no_tools_fingerprint = b"[]";
         crate::diagnostics::ensure_correlation();
@@ -972,6 +1003,7 @@ impl<P: Provider> Agent<P> {
                             covers,
                             digest.as_ref(),
                             &system_message,
+                            summary_tools,
                             Some(&mut *sink),
                         )
                         .await;
@@ -4311,6 +4343,80 @@ mod tests {
             seen.lock().unwrap().is_empty(),
             "no provider call when nothing folds"
         );
+    }
+
+    #[tokio::test]
+    async fn summarize_preserves_tools_only_when_provider_opts_in() {
+        struct RecordingSummaryProvider {
+            preserve_tools: bool,
+            seen_calls: Arc<Mutex<Vec<(usize, ToolChoice)>>>,
+        }
+        impl Provider for RecordingSummaryProvider {
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                tools: &[ToolSpec],
+                choice: ToolChoice,
+            ) -> Result<EventStream, ProviderError> {
+                self.seen_calls.lock().unwrap().push((tools.len(), choice));
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(StreamEvent::Content("## Objective\n- kept prefix".into())),
+                    Ok(StreamEvent::Finish(FinishReason::Stop)),
+                ])))
+            }
+
+            fn preserve_tools_on_summary(&self) -> bool {
+                self.preserve_tools
+            }
+        }
+        struct NoopTool;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for NoopTool {
+            fn name(&self) -> &str {
+                "noop"
+            }
+            fn description(&self) -> &str {
+                "no-op test tool"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+                _ctx: &ToolCtx,
+            ) -> Result<String, crate::tools::ToolError> {
+                Ok("ok".into())
+            }
+        }
+
+        let messages = vec![
+            Message::user("first settled message with enough words to fold"),
+            Message::assistant("assistant reply with enough words to fold"),
+            Message::user("latest message"),
+        ];
+
+        for (preserve, expected_tools) in [(false, 0usize), (true, 1usize)] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut reg = ToolRegistry::new();
+            reg.register(Arc::new(NoopTool));
+            let agent = Agent::new(
+                RecordingSummaryProvider {
+                    preserve_tools: preserve,
+                    seen_calls: calls.clone(),
+                },
+                reg,
+                Box::new(AllowAll),
+                test_ctx(),
+            )
+            .with_keep(5);
+
+            let report = agent.compact_now(&messages).await;
+            assert!(report.folded > 0);
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0], (expected_tools, ToolChoice::None));
+        }
     }
 
     #[tokio::test]

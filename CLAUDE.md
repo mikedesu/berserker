@@ -147,9 +147,13 @@ the operator rather than proceeding.
   startup, discover the single active alias and allocated context from
   `/v1/models`, with `/props` as the metadata fallback for older builds and
   1,048,576 tokens as the final profile fallback. Explicit model/context settings
-  always win. Native tools and reasoning replay use the normal OpenAI path; Qwen
-  reasoning budgets remain server-launch settings, so this profile does not
-  receive Berserker's `reasoning_effort` field.
+  always win. Native tools use the normal OpenAI path; historical
+  `reasoning_content` stays persisted in memory/SQLite and logs while being
+  omitted on the wire for `--llama` to prevent KV bloat and self-poisoning in
+  single-prompt autonomous runs, and internal compaction keeps the active tool
+  schema alongside `tool_choice: "none"` to preserve the token-0 `<tools>` KV
+  prefix. Qwen reasoning budgets remain server-launch settings, so this profile
+  does not receive Berserker's `reasoning_effort` field.
 - **Mythos:** `claude-mythos-5-2` runs through the locked Python sidecar in
   `bridge/` and the Claude Agent SDK, using the Claude Code stored login plus an
   Anthropic workspace selector. SDK built-ins/settings stay disabled; custom
