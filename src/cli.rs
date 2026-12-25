@@ -171,6 +171,17 @@ pub struct Cli {
     #[arg(long = "no-remember", global = true)]
     pub no_remember: bool,
 
+    /// Disable the Kiroku multi-lineage memory integration (`kiroku_*` tools).
+    /// Active by default whenever the `kiroku` binary is installed; also
+    /// `[kiroku].enabled = false` / `$BERSERKER_NO_KIROKU=1`.
+    #[arg(long = "no-kiroku", global = true)]
+    pub no_kiroku: bool,
+
+    /// Override the Kiroku lineage ID used for this session (default: inferred
+    /// from the active model name, e.g. `mythos`, `deepseek`, `anton`).
+    #[arg(long = "kiroku-agent", global = true, value_name = "ID")]
+    pub kiroku_agent: Option<String>,
+
     /// Do not read working-directory context files (`BERSERKER.md`/`AGENTS.md`/
     /// `CLAUDE.md`). Pickup is **on by default**; these files are injected as untrusted
     /// DATA (a cloned target repo may author them). Also `[prompt].project_context` /

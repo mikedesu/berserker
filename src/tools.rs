@@ -13,6 +13,7 @@ pub mod edit;
 pub mod files;
 pub mod grep;
 pub mod http;
+pub mod kiroku;
 pub mod output;
 pub mod park;
 pub mod remember;

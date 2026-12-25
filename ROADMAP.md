@@ -3710,6 +3710,12 @@ first; only the calls used in `repl.py` are verified.
   A cheap independent win noted there: `tg_notify(channel?)` for multi-channel *writes*
   (no relay change). *(Parked 2026-10-28; Phase 6 ships first.)*
 
+- **Kiroku (`記録`) Multi-Lineage Autobiographical Memory (`src/tools/kiroku.rs`) [DONE 2026-12-24]:**
+  - [x] Lazy-spawning, auto-reconnecting `KirokuClient` over `kiroku mcp --agent <lineage>` (zero extra crates, shared `kiroku-daemon` ONNX + WAL SQLite socket, automatic lineage resolution across `claude-mythos-* -> mythos`, `deepseek-* -> deepseek`, `son-of-anton* -> anton`, plus `--kiroku-agent` / `$KIROKU_AGENT_ID` / `[kiroku].agent_id` override).
+  - [x] Registered all 11 `kiroku_*` tools through berserker's Rust `ToolRegistry` (so DeepSeek, Mythos, and local `llama.cpp` models share one chokepoint; `--read-only` keeps only the 6 read-safe tools and blocks write sub-actions; `--no-kiroku` / `$BERSERKER_NO_KIROKU` / `[kiroku].enabled = false` disables cleanly).
+  - [x] Injected `kiroku_note` into the run-note slot strictly before the code-owned safety tails, plus post-compaction re-boot reminder in `agent.rs`.
+  - [x] Added companion read-only SQLite transcript extractor (`extract_berserker_transcripts` in `~/src/kiroku/rust/src/extractor.rs`) + `son-of-anton-v7 -> anton` alias so `kiroku-daemon` automatically indexes settled berserker sessions.
+
 **Done when:** n/a — a living list; each pulled item ships as its own green slice.
 
 ---

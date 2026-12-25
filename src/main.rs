@@ -57,6 +57,9 @@ use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
 use berserker::tools::http::{HttpFetchTool, RateDial, SetRateTool};
+use berserker::tools::kiroku::{
+    KirokuClient, discover_kiroku_bin, kiroku_note, register_kiroku_tools, resolve_kiroku_agent_id,
+};
 use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
 use berserker::tools::shell::ShellTool;
@@ -148,6 +151,8 @@ async fn run() -> Result<()> {
         tg_inbound: cli.tg_inbound,
         tg_poll: cli.tg_poll,
         no_project_context: cli.no_project_context,
+        no_kiroku: cli.no_kiroku,
+        kiroku_agent: cli.kiroku_agent,
     };
     let mut cfg = config::load(overrides)?;
     if cfg.profile != Profile::Mythos && cli.max_cost.is_some() {
@@ -1646,6 +1651,26 @@ fn build_agent(
         registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
     }
 
+    // Kiroku multi-lineage autobiographical memory: active by default whenever the
+    // local `kiroku` binary is installed (skip quietly if absent, disable via
+    // `--no-kiroku` / `$BERSERKER_NO_KIROKU` / `[kiroku].enabled = false`). Routes
+    // through berserker's Rust registry so DeepSeek, Mythos, and local llama.cpp
+    // models (`son-of-anton`) all share one unified lineage-aware memory surface.
+    let kiroku_agent_id = if let Some(kc) = cfg.kiroku.as_ref() {
+        if let Some(bin) = discover_kiroku_bin(kc.bin.as_deref()) {
+            let agent_id =
+                resolve_kiroku_agent_id(&cfg.model, cfg.profile.as_str(), kc.agent_id.as_deref());
+            let client = Arc::new(KirokuClient::new(bin, agent_id.clone()));
+            register_kiroku_tools(&mut registry, client, read_only);
+            Some(agent_id)
+        } else {
+            tracing::debug!("kiroku: binary not found on disk; skipping");
+            None
+        }
+    } else {
+        None
+    };
+
     // Manual-compaction surfaces (Slice 7a-ii), registered in every agentic mode:
     // `compact` schedules a fold at the next turn boundary (the loop honors the flag,
     // forcing a fold even on an unknown window) and `context_usage` reports the loop's
@@ -1737,6 +1762,9 @@ fn build_agent(
         }
         if let Some(tg) = telegram.as_ref() {
             parts.push(autonomy::telegram_note(tg.channel()));
+        }
+        if let Some(agent_id) = kiroku_agent_id.as_deref() {
+            parts.push(kiroku_note(agent_id, read_only));
         }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     };
@@ -4350,6 +4378,7 @@ mod tests {
             Overrides {
                 no_telegram: true,
                 no_project_context: true,
+                no_kiroku: true,
                 ..Default::default()
             },
         )

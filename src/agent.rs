@@ -808,7 +808,13 @@ impl<P: Provider> Agent<P> {
             Some((text, b, n)) => {
                 self.recorder
                     .on_digest((b - 1) as i64, &text, context::estimate(&text) as i64);
-                let wrapped = Message::user(crate::prompt::wrap_digest(&text));
+                let mut wrapped_text = crate::prompt::wrap_digest(&text);
+                if self.tools.get("kiroku_boot").is_some() {
+                    wrapped_text.push_str(
+                        "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
+                    );
+                }
+                let wrapped = Message::user(wrapped_text);
                 let new_tokens = context::estimate_message(&wrapped);
                 self.store_fold(b, Some(wrapped));
                 let after = estimate_now(messages, b, new_tokens, None, 0, system_tokens);
@@ -999,7 +1005,13 @@ impl<P: Provider> Agent<P> {
                             &text,
                             context::estimate(&text) as i64,
                         );
-                        let wrapped = Message::user(crate::prompt::wrap_digest(&text));
+                        let mut wrapped_text = crate::prompt::wrap_digest(&text);
+                        if self.tools.get("kiroku_boot").is_some() {
+                            wrapped_text.push_str(
+                                "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
+                            );
+                        }
+                        let wrapped = Message::user(wrapped_text);
                         digest_tokens = context::estimate_message(&wrapped);
                         digest = Some(wrapped);
                         covers = b;

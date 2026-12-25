@@ -94,6 +94,20 @@ pub struct Config {
     /// working directory and inject them as DATA. On by default; disabled via
     /// `--no-project-context` / `$BERSERKER_NO_PROJECT_CONTEXT` / `[prompt].project_context`.
     pub project_context: bool,
+    /// Kiroku multi-lineage memory integration (`kiroku_*` tools). `Some` ⇒
+    /// active whenever the `kiroku` binary is found on disk; `None` ⇒ disabled
+    /// via `--no-kiroku`, `$BERSERKER_NO_KIROKU`, or `[kiroku].enabled = false`.
+    pub kiroku: Option<KirokuConfig>,
+}
+
+/// Resolved Kiroku settings. Lineage defaults to inference from `(model, profile)`
+/// at runtime unless explicitly overridden here.
+#[derive(Debug, Clone)]
+pub struct KirokuConfig {
+    /// Optional explicit path to the `kiroku` binary (`$KIROKU_BIN` / `[kiroku].bin`).
+    pub bin: Option<String>,
+    /// Optional explicit lineage ID (`--kiroku-agent` / `$KIROKU_AGENT_ID` / `[kiroku].agent_id`).
+    pub agent_id: Option<String>,
 }
 
 /// Resolved Telegram-relay settings. The relay owns the bot token + chat id; berserker
@@ -126,6 +140,8 @@ pub struct FileConfig {
     pub agent_bbs: AgentBbsFile,
     #[serde(default)]
     pub telegram: TelegramFile,
+    #[serde(default)]
+    pub kiroku: KirokuFile,
     #[serde(default)]
     pub prompt: PromptFile,
     #[serde(default)]
@@ -195,6 +211,16 @@ pub struct TelegramFile {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct KirokuFile {
+    /// Set `false` to disable Kiroku integration (default on when installed).
+    pub enabled: Option<bool>,
+    /// Optional path to the `kiroku` binary.
+    pub bin: Option<String>,
+    /// Optional explicit lineage ID override.
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct PromptFile {
     /// Set `false` to disable project-context file pickup — reading
     /// `BERSERKER.md`/`AGENTS.md`/`CLAUDE.md` from the working directory (default on).
@@ -247,6 +273,10 @@ pub struct Overrides {
     pub tg_poll: Option<u64>,
     /// `--no-project-context`; disable reading working-dir context files.
     pub no_project_context: bool,
+    /// `--no-kiroku`; disable the Kiroku memory tools entirely.
+    pub no_kiroku: bool,
+    /// `--kiroku-agent <id>`; override the Kiroku lineage ID for this session.
+    pub kiroku_agent: Option<String>,
 }
 
 impl Config {
@@ -500,6 +530,32 @@ impl Config {
             })
             && file.prompt.project_context != Some(false);
 
+        // Kiroku memory: active by default when the binary is installed; disabled
+        // by `--no-kiroku`, `$BERSERKER_NO_KIROKU`, or `[kiroku].enabled = false`.
+        let kiroku_disabled = cli.no_kiroku
+            || get_env("BERSERKER_NO_KIROKU").is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            || file.kiroku.enabled == Some(false);
+        let kiroku = if kiroku_disabled {
+            None
+        } else {
+            let bin = get_env("KIROKU_BIN")
+                .or(file.kiroku.bin)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let agent_id = cli
+                .kiroku_agent
+                .or_else(|| get_env("KIROKU_AGENT_ID"))
+                .or(file.kiroku.agent_id)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Some(KirokuConfig { bin, agent_id })
+        };
+
         Ok(Config {
             profile,
             base_url,
@@ -525,6 +581,7 @@ impl Config {
             bbs_user,
             telegram,
             project_context,
+            kiroku,
         })
     }
 }
@@ -1394,5 +1451,90 @@ mod tests {
         .unwrap();
         assert_eq!(tg.url, "http://cli:3");
         assert_eq!(tg.channel, "clichan");
+    }
+
+    #[test]
+    fn kiroku_defaults_on_and_respects_disable_and_precedence() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        let k = cfg.kiroku.expect("kiroku active by default");
+        assert!(k.bin.is_none());
+        assert!(k.agent_id.is_none());
+
+        // Disable via CLI, env, or config file
+        let off_cli = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                no_kiroku: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(off_cli.kiroku.is_none());
+
+        let off_env = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_NO_KIROKU", "1")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(off_env.kiroku.is_none());
+
+        let off_file = Config::resolve(
+            FileConfig {
+                kiroku: KirokuFile {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            |_| None,
+            Overrides::default(),
+        )
+        .unwrap();
+        assert!(off_file.kiroku.is_none());
+
+        // CLI > env > file for agent_id
+        let mk_file = || FileConfig {
+            kiroku: KirokuFile {
+                enabled: None,
+                bin: Some("/file/kiroku".into()),
+                agent_id: Some("file_agent".into()),
+            },
+            ..Default::default()
+        };
+        let k_file = Config::resolve(mk_file(), |_| None, Overrides::default())
+            .unwrap()
+            .kiroku
+            .unwrap();
+        assert_eq!(k_file.bin.as_deref(), Some("/file/kiroku"));
+        assert_eq!(k_file.agent_id.as_deref(), Some("file_agent"));
+
+        let k_env = Config::resolve(
+            mk_file(),
+            env_from(&[
+                ("KIROKU_BIN", "/env/kiroku"),
+                ("KIROKU_AGENT_ID", "env_agent"),
+            ]),
+            Overrides::default(),
+        )
+        .unwrap()
+        .kiroku
+        .unwrap();
+        assert_eq!(k_env.bin.as_deref(), Some("/env/kiroku"));
+        assert_eq!(k_env.agent_id.as_deref(), Some("env_agent"));
+
+        let k_cli = Config::resolve(
+            mk_file(),
+            env_from(&[("KIROKU_AGENT_ID", "env_agent")]),
+            Overrides {
+                kiroku_agent: Some("cli_agent".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .kiroku
+        .unwrap();
+        assert_eq!(k_cli.agent_id.as_deref(), Some("cli_agent"));
     }
 }
