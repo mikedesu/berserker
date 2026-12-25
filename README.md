@@ -233,6 +233,12 @@ provider streaming, tools, and continuations, then resets at the turn boundary. 
 completed local fold immediately updates the context gauge, preserves the visible
 turn-I/O total, and leaves a `compacted …` marker in the timeline.
 
+A provider turn that stops with only reasoning, no answer/tool call, or
+`finish_reason=length` is not treated as successful completion. Berserker preserves
+the partial turn, visibly injects a continuation, and retries up to three times. If
+the provider still cannot settle, the run fails with an explicit stall error instead
+of quietly going idle. The same liveness rule applies immediately after compaction.
+
 `berserker --mythos` opens an automatically saved full-tool agent session. Find its
 ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.
 Use `--no-tui` for the full-tool plain REPL. During a reply, Ctrl-C cancels

@@ -1764,6 +1764,53 @@ context settings remain authoritative, native tools/reasoning survive full agent
 actionable before the UI opens, all offline gates pass, and the installed binary contains the feature.
 ✅ **MET.**
 
+**ACTIVE HOTFIX: Slice 7j - post-compaction liveness and silent-stop recovery.**
+*(Operator-reported 2026-12-24 after the first long `--llama` arena run.)*
+
+**Failure evidence:** the affected diagnostic journal contains no Berserker `compaction` event;
+the largest recorded llama request was about 53k tokens against the discovered 1M window. The
+terminal provider step instead reported `finish_reason=stop` without a usage chunk, after which the
+agent promoted the turn directly to `Done` and the interactive harness quietly became idle. The
+privacy-safe journal cannot record response text, but the operator observed reasoning cease with no
+useful terminal answer. This exposes a general liveness hole that would also be dangerous immediately
+after a real semantic fold: a reasoning-only or empty terminal response is currently accepted as
+successful completion, and the checkpoint wrapper does not explicitly state that folding is not a
+stop signal.
+
+**Implementation plan:**
+
+- [x] Strengthen the code-owned checkpoint wrapper so a successful semantic fold explicitly preserves
+      the active-task continuation contract. The digest remains factual/untrusted context, while the
+      wrapper makes clear that compaction itself never means the operator's request is complete.
+- [x] Treat a provider turn with no tool calls and no non-whitespace answer as a recoverable empty stop,
+      including a reasoning-only turn. Preserve any streamed reasoning in history, inject one synthetic
+      continuation, and retry on the same transcript. Use the same bounded mechanism for
+      `finish_reason=length`, which has been an outstanding core-loop TODO.
+- [x] Bound consecutive automatic continuations independently of the 400 tool-round budget. Surface
+      every retry in the TUI and structured diagnostics, then fail loudly after the bound instead of
+      returning `Done` or idling invisibly.
+- [x] Add regression tests for a real fold followed by a reasoning-only stop and recovery, repeated
+      empty-stop exhaustion, output-length continuation, checkpoint wording, TUI visibility, and
+      persistence/replay of the interrupted reasoning turn.
+- [x] Update operator docs, run formatting, all Rust tests, all-target clippy with warnings denied,
+      release build, and diff hygiene; then install the rebuilt binary and verify `berserker`/`bsk`
+      resolve to the new artifact. A live model smoke is conditional on an already-running llama-server.
+
+**Done when:** real compaction cannot semantically terminate an active task, empty/reasoning-only or
+length-truncated turns cannot silently become `Done`, bounded recovery is visible and replay-safe, all
+offline gates pass, and the installed binary contains the fix.
+
+✅ **MET (2026-12-24).** The core loop now preserves a partial assistant turn and its reasoning,
+injects a visible synthetic continuation for empty/reasoning-only or output-length boundaries, and
+fails with an explicit `model stalled` error after three consecutive recoveries. Checkpoint wording
+states that compaction does not complete the active task. Regression coverage crosses a real fold,
+proves transcript persistence, exercises the three-retry bound, and verifies TUI visibility. All 592
+library tests and 37 binary tests pass; all-target/all-feature clippy passes with warnings denied;
+formatting, diff hygiene, and the optimized release build pass. `make install` refreshed the bridge,
+auth helper, and binary. The release and installed binary share SHA-256
+`cd3e7cf707d6206605e49a8deca0e17276a36b5138846b3e5b754fbf4e2cacaa`, and `bsk` resolves to
+`~/.local/bin/berserker`. No live llama smoke was run because no llama-server was active.
+
 **CURRENT HOTFIX: Slice 7h - DeepSeek-V4.1-Flash-1214 compatibility.**
 *(Operator-prioritized 2026-12-23; live-doc audit and plan recorded, implementation not started.)*
 

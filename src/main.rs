@@ -25,7 +25,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
 use berserker::agent::{
-    Agent, AgentError, CompactSignals, EventSink, RunOutcome, StopReason, ToolProtocol,
+    Agent, AgentError, CompactSignals, ContinuationReason, EventSink, RunOutcome, StopReason,
+    ToolProtocol,
 };
 use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
 use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
@@ -4173,6 +4174,14 @@ impl EventSink for TtySink {
             fmt_tokens(summary_tokens)
         );
         eprintln!("{}", style::line(Role::Dim, &body, self.color));
+    }
+    fn on_continuation(&mut self, reason: ContinuationReason, attempt: usize, limit: usize) {
+        self.end_reasoning();
+        if self.quiet {
+            return;
+        }
+        let body = format!("[continuing] {} ({attempt}/{limit})", reason.label());
+        eprintln!("{}", style::line(Role::Error, &body, self.color));
     }
     fn on_trim(&mut self, dropped: usize) {
         self.end_reasoning();

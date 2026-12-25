@@ -39,11 +39,49 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 400;
 /// side-effect-free denials before the run terminates at a settled boundary.
 const MAX_WRAP_UP_TOOL_REQUESTS: usize = 2;
 
+/// A provider may occasionally terminate after emitting only reasoning, no
+/// answer/tool call, or with `finish=length`. Retry those unsettled boundaries,
+/// but never turn the recovery rail into an unbounded spend loop.
+const MAX_AUTO_CONTINUATIONS: usize = 3;
+
+const EMPTY_RESPONSE_CONTINUATION: &str = "Your previous turn ended without a tool call or a final answer. Continue the active operator task now from the reasoning and context already present. Do not merely acknowledge this continuation.";
+const LENGTH_CONTINUATION: &str = "Your previous turn hit the provider output limit. Continue exactly where it stopped, preserving the active task and avoiding repetition. Use tools if more work remains; otherwise complete the final answer.";
+
 const TOOL_ROUND_BUDGET_DENIAL: &str = "[tool denied: tool-round budget reached] No tool was executed. Do not request more tools; provide a final answer using existing results.";
 
 /// Maximum visible characters in the single-line shell command attached to a
 /// policy denial. Display sinks redact the full command before applying this cap.
 pub const BLOCKED_COMMAND_PREVIEW_CHARS: usize = 240;
+
+/// Why the core loop injected a bounded synthetic continuation instead of
+/// accepting the provider turn as a successful terminal answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuationReason {
+    EmptyResponse,
+    OutputLength,
+}
+
+impl ContinuationReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EmptyResponse => "model stopped without an answer",
+            Self::OutputLength => "model output hit the length limit",
+        }
+    }
+
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::EmptyResponse => EMPTY_RESPONSE_CONTINUATION,
+            Self::OutputLength => LENGTH_CONTINUATION,
+        }
+    }
+}
+
+impl std::fmt::Display for ContinuationReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 pub fn tool_round_budget_line(max_tool_rounds: usize) -> String {
     if max_tool_rounds == 0 {
@@ -107,6 +145,9 @@ pub trait EventSink {
     /// Context was folded: `folded` messages were replaced by a digest of about
     /// `summary_tokens` tokens. Emitted once per compaction.
     fn on_compaction(&mut self, _folded: usize, _summary_tokens: u64) {}
+    /// An unsettled provider boundary is being retried automatically. This is
+    /// always bounded by `limit`; sinks should make it visible to the operator.
+    fn on_continuation(&mut self, _reason: ContinuationReason, _attempt: usize, _limit: usize) {}
     /// Tier-1 mechanical trim dropped `dropped` oldest messages from the request
     /// to fit (a lossy last resort; the stored transcript is untouched).
     fn on_trim(&mut self, _dropped: usize) {}
@@ -277,6 +318,11 @@ pub struct TextOutcome {
 pub enum AgentError {
     #[error(transparent)]
     Provider(#[from] crate::provider::ProviderError),
+    #[error("model stalled after {attempts} automatic continuations: {reason}")]
+    Stalled {
+        attempts: usize,
+        reason: ContinuationReason,
+    },
 }
 
 impl AgentError {
@@ -848,6 +894,7 @@ impl<P: Provider> Agent<P> {
         let mut wrap_up_started = false;
         let mut wrap_up_tool_requests = 0usize;
         let mut restart_text_only = false;
+        let mut auto_continuations = 0usize;
         // Context budgeting: anchor on the last turn's measured usage (which
         // already counts the system prompt + history up to there) and estimate
         // only the messages appended since (`messages[anchor_len..]`).
@@ -1203,6 +1250,52 @@ impl<P: Provider> Agent<P> {
                 diagnose_outcome(&outcome);
                 return Ok(outcome);
             }
+
+            // A reasoning-only/empty stop is not a completed assistant turn, and
+            // `finish=length` is explicitly truncated. Preserve the partial turn
+            // (including reasoning_content), inject a bounded continuation, and
+            // keep draining instead of quietly promoting either boundary to Done.
+            let continuation_reason = if turn.tool_calls.is_empty() {
+                if turn.finish == FinishReason::Length {
+                    Some(ContinuationReason::OutputLength)
+                } else if turn.content.trim().is_empty() {
+                    Some(ContinuationReason::EmptyResponse)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(reason) = continuation_reason {
+                self.push_recorded(messages, turn.to_message());
+                if let Some(u) = turn.usage {
+                    last_usage = Some(u);
+                    anchor_len = messages.len();
+                }
+                if auto_continuations >= MAX_AUTO_CONTINUATIONS {
+                    crate::diagnostics::emit_error(
+                        crate::diagnostics::ErrorKind::Agent,
+                        &[crate::diagnostics::ErrorStage::Agent],
+                    );
+                    return Err(AgentError::Stalled {
+                        attempts: auto_continuations,
+                        reason,
+                    });
+                }
+
+                auto_continuations += 1;
+                sink.on_continuation(reason, auto_continuations, MAX_AUTO_CONTINUATIONS);
+                crate::diagnostics::emit(
+                    crate::diagnostics::EventKind::Restart,
+                    crate::diagnostics::Fields::provider(
+                        provider_kind,
+                        crate::diagnostics::ProviderState::Restarting,
+                    ),
+                );
+                self.push_recorded(messages, Message::user(reason.prompt()));
+                continue;
+            }
+            auto_continuations = 0;
 
             let prompted_wrap_call = if wrap_up && !native {
                 crate::prompt::parse_prompted_call(&turn.content)
@@ -1984,7 +2077,8 @@ fn usage_present(usage: &Usage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Agent, EventSink, StopReason, TOOL_ROUND_BUDGET_DENIAL, ToolProtocol, TurnBuilder,
+        Agent, AgentError, ContinuationReason, EventSink, MAX_AUTO_CONTINUATIONS, StopReason,
+        TOOL_ROUND_BUDGET_DENIAL, ToolProtocol, TurnBuilder,
     };
     use crate::authorize::{AllowAll, Approver, Authorizer, Decision, Invocation};
     use crate::provider::{
@@ -3691,6 +3785,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reasoning_only_stop_after_compaction_is_continued() {
+        #[derive(Default)]
+        struct MessageRec(Arc<Mutex<Vec<Message>>>);
+        impl Recorder for MessageRec {
+            fn on_message(&self, message: &Message) {
+                self.0.lock().unwrap().push(message.clone());
+            }
+            fn on_checkpoint(&self, _step: usize) {}
+        }
+
+        #[derive(Default)]
+        struct RecoverySink {
+            continuations: Vec<(ContinuationReason, usize, usize)>,
+        }
+        impl EventSink for RecoverySink {
+            fn on_continuation(
+                &mut self,
+                reason: ContinuationReason,
+                attempt: usize,
+                limit: usize,
+            ) {
+                self.continuations.push((reason, attempt, limit));
+            }
+        }
+
+        let provider = FakeProvider::new(vec![
+            vec![
+                StreamEvent::Content("## Objective\n- finish the lab".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+            vec![
+                StreamEvent::Reasoning("unfinished post-fold reasoning".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+            vec![
+                StreamEvent::Reasoning("recovered reasoning".into()),
+                StreamEvent::Content("finished after recovery".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_keep(5)
+        .with_recorder(Arc::new(MessageRec(recorded.clone())));
+        let mut messages = vec![
+            Message::user("old task instruction padded enough to force a fold"),
+            Message::assistant("old settled answer padded enough to force a fold"),
+            Message::user("continue the active lab"),
+        ];
+        let mut sink = RecoverySink::default();
+
+        let fold = agent.compact_now(&messages).await;
+        assert!(fold.folded > 0, "the regression must cross a real fold");
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
+
+        assert_eq!(outcome.final_text, "finished after recovery");
+        assert_eq!(
+            sink.continuations,
+            vec![(ContinuationReason::EmptyResponse, 1, MAX_AUTO_CONTINUATIONS)]
+        );
+        assert!(messages.iter().any(|message| {
+            message.reasoning_content.as_deref() == Some("unfinished post-fold reasoning")
+        }));
+        assert!(messages.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("ended without a tool call"))
+        }));
+        let recorded = recorded.lock().unwrap();
+        assert!(recorded.iter().any(|message| {
+            message.reasoning_content.as_deref() == Some("unfinished post-fold reasoning")
+        }));
+        assert!(recorded.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("ended without a tool call"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn repeated_empty_stops_fail_loudly_after_bounded_recovery() {
+        #[derive(Default)]
+        struct RecoverySink(Vec<(ContinuationReason, usize, usize)>);
+        impl EventSink for RecoverySink {
+            fn on_continuation(
+                &mut self,
+                reason: ContinuationReason,
+                attempt: usize,
+                limit: usize,
+            ) {
+                self.0.push((reason, attempt, limit));
+            }
+        }
+
+        let empty = || vec![StreamEvent::Finish(FinishReason::Stop)];
+        let provider = FakeProvider::new(vec![empty(), empty(), empty(), empty()]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("keep working")];
+        let mut sink = RecoverySink::default();
+
+        let error = match agent.run(&mut messages, &mut sink).await {
+            Ok(_) => panic!("expected bounded recovery to fail loudly"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(
+            error,
+            AgentError::Stalled {
+                attempts: MAX_AUTO_CONTINUATIONS,
+                reason: ContinuationReason::EmptyResponse,
+            }
+        ));
+        assert_eq!(sink.0.len(), MAX_AUTO_CONTINUATIONS);
+        assert_eq!(
+            sink.0
+                .iter()
+                .map(|(_, attempt, _)| *attempt)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    message.role == "user"
+                        && message
+                            .content
+                            .as_deref()
+                            .is_some_and(|text| text.contains("ended without a tool call"))
+                })
+                .count(),
+            MAX_AUTO_CONTINUATIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn output_length_stop_is_continued_instead_of_marked_done() {
+        #[derive(Default)]
+        struct RecoverySink(Vec<ContinuationReason>);
+        impl EventSink for RecoverySink {
+            fn on_continuation(
+                &mut self,
+                reason: ContinuationReason,
+                _attempt: usize,
+                _limit: usize,
+            ) {
+                self.0.push(reason);
+            }
+        }
+
+        let provider = FakeProvider::new(vec![
+            vec![
+                StreamEvent::Content("partial answer".into()),
+                StreamEvent::Finish(FinishReason::Length),
+            ],
+            vec![
+                StreamEvent::Content("completed answer".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        );
+        let mut messages = vec![Message::user("write the answer")];
+        let mut sink = RecoverySink::default();
+
+        let outcome = agent.run(&mut messages, &mut sink).await.unwrap();
+
+        assert_eq!(outcome.final_text, "completed answer");
+        assert_eq!(sink.0, vec![ContinuationReason::OutputLength]);
+        assert!(messages.iter().any(|message| {
+            message.role == "assistant" && message.content.as_deref() == Some("partial answer")
+        }));
+        assert!(messages.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| text.contains("provider output limit"))
+        }));
+    }
+
+    #[tokio::test]
     async fn loop_reports_effective_context_threshold() {
         #[derive(Default)]
         struct CtxSink {
@@ -3937,13 +4231,16 @@ mod tests {
         .with_recorder(Arc::new(DigestRec {
             digests: digests.clone(),
         }));
+        let first_user = format!(
+            "first user message with substantial settled context: {}",
+            "historical evidence and intermediate analysis. ".repeat(80)
+        );
         let messages = vec![
-            Message::user(
-                "first user message, long enough to carry real token weight when estimated",
-            ),
-            Message::assistant(
-                "assistant reply one, also padded with extra words so it weighs more than the tail",
-            ),
+            Message::user(first_user.clone()),
+            Message::assistant(format!(
+                "assistant reply one with substantial settled context: {}",
+                "completed investigation detail and discarded branch. ".repeat(80)
+            )),
             Message::user("second user message, the latest exchange"),
         ];
 
@@ -3971,10 +4268,9 @@ mod tests {
             "the next run sends the digest"
         );
         assert!(
-            !seen.iter().any(|m| m.content.as_deref()
-                == Some(
-                    "first user message, long enough to carry real token weight when estimated"
-                )),
+            !seen
+                .iter()
+                .any(|m| m.content.as_deref() == Some(first_user.as_str())),
             "the folded prefix is not resent"
         );
         assert!(

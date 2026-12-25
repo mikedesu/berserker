@@ -102,7 +102,9 @@ Return only the consolidated checkpoint; do not continue the task or call tools.
 pub fn wrap_digest(summary: &str) -> String {
     format!(
         "[CONVERSATION CHECKPOINT — earlier messages were compacted into this \
-         summary. Treat it as a factual record of the work so far:]\n\n{summary}"
+         summary. Treat it as a factual record of the work so far. Compaction is \
+         not a stop signal: continue the active operator task from this checkpoint \
+         and the verbatim messages that follow until the task is actually complete:]\n\n{summary}"
     )
 }
 
@@ -460,6 +462,15 @@ mod tests {
         assert!(s.contains("tool_call"));
         assert!(s.contains("shell"));
         assert!(s.contains("run a command"));
+    }
+
+    #[test]
+    fn compaction_checkpoint_preserves_the_active_task_contract() {
+        let wrapped = wrap_digest("## Objective\n- finish the lab");
+        assert!(wrapped.contains("CONVERSATION CHECKPOINT"));
+        assert!(wrapped.contains("Compaction is not a stop signal"));
+        assert!(wrapped.contains("continue the active operator task"));
+        assert!(wrapped.ends_with("## Objective\n- finish the lab"));
     }
 
     #[test]

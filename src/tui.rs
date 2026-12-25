@@ -47,7 +47,10 @@ use tokio::sync::{
 };
 use tui_textarea::TextArea;
 
-use crate::agent::{Agent, AgentError, EventSink, FoldReport, RunOutcome, StopReason, TextOutcome};
+use crate::agent::{
+    Agent, AgentError, ContinuationReason, EventSink, FoldReport, RunOutcome, StopReason,
+    TextOutcome,
+};
 use crate::authorize::Approver;
 use crate::autonomy::{
     AssessStatus, Budget, BudgetHit, EngineInput, StopEngine, Terminal as LoopTerminal, Tracker,
@@ -135,6 +138,12 @@ pub enum UiEvent {
     Compaction {
         folded: usize,
         summary_tokens: u64,
+    },
+    /// The core loop rejected an unsettled provider boundary and is retrying it.
+    Continuation {
+        reason: ContinuationReason,
+        attempt: usize,
+        limit: usize,
     },
     Trim {
         dropped: usize,
@@ -258,6 +267,13 @@ impl EventSink for TuiSink {
         self.send(UiEvent::Compaction {
             folded,
             summary_tokens,
+        });
+    }
+    fn on_continuation(&mut self, reason: ContinuationReason, attempt: usize, limit: usize) {
+        self.send(UiEvent::Continuation {
+            reason,
+            attempt,
+            limit,
         });
     }
     fn on_trim(&mut self, dropped: usize) {
@@ -688,6 +704,11 @@ impl App {
                     folded,
                     summary_tokens,
                 } => l.on_compaction(*folded, *summary_tokens),
+                UiEvent::Continuation {
+                    reason,
+                    attempt,
+                    limit,
+                } => l.on_continuation(*reason, *attempt, *limit),
                 UiEvent::Trim { dropped } => l.on_trim(*dropped),
                 UiEvent::CostWarning { .. }
                 | UiEvent::Refusal { .. }
@@ -761,6 +782,14 @@ impl App {
                     ),
                 );
             }
+            UiEvent::Continuation {
+                reason,
+                attempt,
+                limit,
+            } => self.act(
+                Role::Error,
+                format!("{}; continuing ({attempt}/{limit})", reason.label()),
+            ),
             UiEvent::Trim { dropped } => self.act(
                 Role::Error,
                 format!("trimmed {dropped} oldest msg(s) to fit"),
@@ -5620,6 +5649,19 @@ mod tests {
         app.busy_note = Some("compacting…".to_string());
         let s = frame_string(&app, 80, 24);
         assert!(s.contains("compacting"), "no compacting notice shown: {s}");
+    }
+
+    #[test]
+    fn automatic_continuation_is_visible_in_the_timeline() {
+        let mut app = App::new();
+        app.apply(UiEvent::Continuation {
+            reason: ContinuationReason::EmptyResponse,
+            attempt: 1,
+            limit: 3,
+        });
+        let shown = frame_string(&app, 100, 24);
+        assert!(shown.contains("model stopped without an answer"), "{shown}");
+        assert!(shown.contains("continuing (1/3)"), "{shown}");
     }
 
     #[test]

@@ -57,7 +57,7 @@ earned it (target split noted in parentheses).
 | Concern | Does | (eventual crate) |
 |---|---|---|
 | **provider** | Talk to the model API: OpenAI-compatible client, SSE streaming, `tool_calls`, `reasoning_content`, usage/cost accounting, retries. `Provider` trait for per-vendor quirks. | `bsk-provider` |
-| **agent** | The loop: messages → tool calls → execute → feed results → repeat → stop. Native-tool-call path **and** a prompted/parsed fallback. | `bsk-core` |
+| **agent** | The loop: messages → tool calls → execute → feed results → repeat → stop. Native-tool-call path **and** a prompted/parsed fallback. Reasoning-only, empty, and output-length boundaries receive a visible bounded continuation; repeated failure is an explicit stall, never silent success. | `bsk-core` |
 | **tools** | `Tool` trait + JSON Schema, dispatch, a structural low-friction permission chokepoint (default-allow; fail-closed only on scope/rate/auth); built-ins (`shell` (zsh), read, write, edit, grep, http-fetch); a runner that shells out to the Python hunt-skills. | `bsk-tools` |
 | **safety** | The un-bypassable layer: code-enforced local gates (write-confinement, command-scoped catastrophic-shell denylist) + per-host pacing (default 6 req/s, not a gate) + self-ID header when configured — **web access is NOT scope-gated** (operator decision; scope is advisory); no autonomous outward actions (those PARK); prompt-injection defense (target output is DATA, never instructions); code-owned prompt tails pinned by tests. | `bsk-guard` |
 | **context** | History store, token budgeting vs the model's window, compaction/summarization, persistent memory files. | `bsk-context` |

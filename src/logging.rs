@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::agent::EventSink;
+use crate::agent::{ContinuationReason, EventSink};
 use crate::provider::Usage;
 use crate::redact::{REDACT_GLYPH, RedactionChannel};
 
@@ -250,6 +250,13 @@ impl EventSink for LogSink {
             fmt_tokens(summary_tokens)
         ));
     }
+    fn on_continuation(&mut self, reason: ContinuationReason, attempt: usize, limit: usize) {
+        self.flush_pending();
+        self.raw_line(&format!(
+            "[continuing] {} ({attempt}/{limit})",
+            reason.label()
+        ));
+    }
     fn on_trim(&mut self, dropped: usize) {
         self.flush_pending();
         self.raw_line(&format!("[trimmed] dropped {dropped} oldest msg(s)"));
@@ -315,6 +322,10 @@ impl EventSink for TeeSink<'_> {
     fn on_compaction(&mut self, folded: usize, summary_tokens: u64) {
         self.display.on_compaction(folded, summary_tokens);
         self.log.on_compaction(folded, summary_tokens);
+    }
+    fn on_continuation(&mut self, reason: ContinuationReason, attempt: usize, limit: usize) {
+        self.display.on_continuation(reason, attempt, limit);
+        self.log.on_continuation(reason, attempt, limit);
     }
     fn on_trim(&mut self, dropped: usize) {
         self.display.on_trim(dropped);
