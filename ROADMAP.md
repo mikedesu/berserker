@@ -3718,11 +3718,10 @@ first; only the calls used in `repl.py` are verified.
 
 - **Trusted operator voice for Mythos [DONE 2026-12-25, prompt configuration only]:**
   - [x] Diagnose the voice boundary: the Agent SDK bridge deliberately uses `setting_sources=[]`, so Mythos receives Berserker's trusted config-owned `BERSERKER.md`, not the global Claude Code instructions. The installed body is still the original flat two-paragraph default.
-  - [x] Add the operator's shared house voice to `~/.config/berserker/BERSERKER.md` while retaining technical rigor, concise output, serious-tone fallback, and each lineage's distinct identity.
-  - [x] Add Kiroku voice hygiene: historical flat prose remains accurate history, but it is not a mandate for future voice; never rewrite old episodes or another lineage's private `self_core` for stylistic consistency.
-  - [x] Save prompt revision v2 and verify the installed prompt body offline. A live paid Mythos call remains operator-run.
+  - [x] Copy `~/.claude/CLAUDE.md` verbatim to `~/.config/berserker/BERSERKER.md`, changing only the first header from `# CLAUDE.md` to `# BERSERKER.md`.
+  - [x] Save prompt revision v3 and verify byte-for-byte equality below the header. Existing Mythos memories remain untouched; a live paid call remains operator-run.
 
-  **Decision:** keep working-directory `AGENTS.md` / `CLAUDE.md` files in the existing untrusted project-context layer. Do not weaken that injection boundary merely to import voice. The trusted source is Berserker's config-owned prompt body.
+  **Decision:** keep working-directory `AGENTS.md` / `CLAUDE.md` files in the existing untrusted project-context layer. The trusted config-owned prompt body mirrors the operator's global Claude instructions instead.
 
 **Done when:** n/a — a living list; each pulled item ships as its own green slice.
 
