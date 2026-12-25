@@ -3702,6 +3702,20 @@ first; only the calls used in `repl.py` are verified.
           flag honored. Runnable: prompt "compact" / "how much context", including over Telegram
           (the operator's *how much? → compact it* flow).
 
+  - **Slice 7a-iii: queue typed follow-ups during manual compaction [DONE 2026-12-25].**
+    - [x] Let the `/compact` wait loop feed ordinary edit and paste events into the visible message
+          editor. Plain Enter snapshots a non-empty draft into a FIFO while the immutable fold keeps
+          running; a partial unsubmitted draft remains in the editor afterward.
+    - [x] Drain queued follow-ups one turn at a time, in order, immediately after compaction finishes
+          or is canceled. Reuse the normal submit path so display, logging, persistence, redaction,
+          paste capsules, and sent-message history retain their existing semantics.
+    - [x] Preserve Ctrl-C/Esc cancellation and PgUp/PgDn scrolling. Show only the queue count in the
+          transient compaction notice, never queued text.
+    - [x] Add regressions for editing, multiline continuation, FIFO queuing, cancellation, large
+          paste fidelity, and the compacting queue-count surface. Green: 600 library + 37 binary
+          tests, all-target clippy with warnings denied, formatting, release build, and installed
+          artifact hash verification.
+
 - **Telegram channel model (cursor reads):** move relay reads from destructive drain to
   **cursor/`after_id`** reads so a `global` message can reach *all* agents (broadcast)
   and one agent can read/write *multiple* channels — obsoletes the drain + 5g-iv

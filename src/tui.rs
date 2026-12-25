@@ -17,6 +17,7 @@
 //! unseeded target appears), and a `⚠ REDACTED` badge rides the title bar. The
 //! model + session store keep full fidelity (redaction is render-only).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Stdout};
 use std::path::PathBuf;
@@ -1860,12 +1861,15 @@ fn footer_line(app: &App) -> Line<'static> {
 fn footer_line_at(app: &App, now: Instant) -> Line<'static> {
     // A pending quit confirmation (first idle Ctrl-C) takes over the hint and is
     // highlighted, so the operator sees that one more Ctrl-C exits.
+    let compacting = app.busy_note.is_some();
     let quit_armed = !app.auto && app.mode == Mode::Idle && app.quit_armed;
     let cancel_armed = app.mode == Mode::Running
         && matches!(app.escape_to_cancel, EscapeToCancel::Twice { deadline: Some(until) } if now < until);
     // The spinner animates in every "running" state (a turn, or an auto loop/hunt iteration).
     let spin = app.spinner();
-    let hint: String = if quit_armed {
+    let hint: String = if compacting {
+        format!(" {spin} compacting · Enter queue · Ctrl-C/Esc cancel · PgUp/PgDn scroll ")
+    } else if quit_armed {
         " press Ctrl-C again to quit · any other key cancels ".to_string()
     } else if cancel_armed {
         " press Esc again to cancel · Ctrl-C cancels immediately ".to_string()
@@ -1899,7 +1903,7 @@ fn footer_line_at(app: &App, now: Instant) -> Line<'static> {
             }
         }
     };
-    let hint_style = if quit_armed || cancel_armed {
+    let hint_style = if compacting || quit_armed || cancel_armed {
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
@@ -2479,6 +2483,22 @@ fn submit_turn(
     messages.push(m);
 }
 
+/// Promote the oldest follow-up captured during manual compaction into the normal
+/// submission path. Returning `true` tells the driver to start exactly one turn;
+/// the next queued item remains isolated until that turn settles.
+fn submit_next_queued_turn(
+    queued: &mut VecDeque<InputSubmission>,
+    app: &mut App,
+    recorder: &Option<Arc<dyn Recorder>>,
+    messages: &mut Vec<Message>,
+) -> bool {
+    let Some(submission) = queued.pop_front() else {
+        return false;
+    };
+    submit_turn(app, recorder, messages, submission);
+    true
+}
+
 /// Execute a `/schedule` request (Slice 7c-ii) against the global schedule store and
 /// return the lines to show in the unified timeline. Mirrors the `berserker schedule`
 /// subcommand, but returns messages instead of printing (the TUI owns the screen).
@@ -2702,6 +2722,10 @@ pub async fn run<P: Provider>(
     // with no seed we must flip to Idle up front, or the input editor stays hidden and
     // keys are classified as Running no-ops (a frozen-looking TUI).
     let mut pending_turn = transcript_needs_turn(messages);
+    // Follow-ups typed during a manual `/compact` cannot enter `messages` until the
+    // fold releases its immutable transcript borrow. Keep them full-fidelity and
+    // drain one ordinary operator turn at a time afterward.
+    let mut queued_turns: VecDeque<InputSubmission> = VecDeque::new();
     if !pending_turn {
         app.mode = Mode::Idle;
     }
@@ -2709,6 +2733,11 @@ pub async fn run<P: Provider>(
     guard.draw(&app)?;
 
     'outer: loop {
+        if !pending_turn
+            && submit_next_queued_turn(&mut queued_turns, &mut app, &recorder, messages)
+        {
+            pending_turn = true;
+        }
         if pending_turn {
             pending_turn = false;
             app.mode = Mode::Running;
@@ -3185,6 +3214,9 @@ pub async fn run<P: Provider>(
 
             app.mode = Mode::Idle;
             guard.draw(&app)?;
+            if !queued_turns.is_empty() {
+                continue 'outer;
+            }
         }
 
         // Race operator keyboard input against an inbound Telegram message (5g-iii): a
@@ -3326,20 +3358,26 @@ pub async fn run<P: Provider>(
                                 PaletteRun::Compact => {
                                     record_input(&mut app, &history_path, &typed.full);
                                     // Fold the settled prefix into a digest now (below the
-                                    // auto threshold), keeping the UI responsive; Ctrl-C/Esc
-                                    // cancels (a canceled fold persists nothing). The in-progress
-                                    // notice is an animated line at the bottom of the timeline
-                                    // (busy_note + the spinner tick in the helper); the message
-                                    // pane is left alone.
-                                    app.busy_note = Some("compacting…".to_string());
+                                    // auto threshold), keeping the UI responsive. The message
+                                    // editor remains live: Enter snapshots follow-ups for FIFO
+                                    // delivery once the immutable fold releases the transcript.
+                                    // Ctrl-C/Esc still cancels the fold without dropping anything
+                                    // already queued or a partial draft left in the editor.
+                                    app.mode = Mode::Running;
+                                    app.busy_note = Some(compaction_busy_note(0));
                                     guard.draw(&app)?;
-                                    let folded = compact_or_interrupt(
+                                    let compacted = compact_or_interrupt(
                                         agent, messages, &mut sink, &mut rx, &mut input, &mut app,
                                         &mut guard,
                                     )
                                     .await?;
                                     app.busy_note = None;
-                                    match folded {
+                                    app.mode = Mode::Idle;
+                                    for submission in compacted.queued {
+                                        record_input(&mut app, &history_path, &submission.full);
+                                        queued_turns.push_back(submission);
+                                    }
+                                    match compacted.report {
                                         Some(r) => {
                                             add_usage(&mut summary.usage, &r.usage);
                                             add_usage(&mut app.usage, &r.usage);
@@ -3980,10 +4018,73 @@ async fn assess_or_interrupt<P: Provider>(
     }
 }
 
+struct CompactWaitResult {
+    report: Option<FoldReport>,
+    queued: Vec<InputSubmission>,
+}
+
+enum CompactInputAction {
+    Continue,
+    Queue(InputSubmission),
+    Cancel,
+}
+
+fn compaction_busy_note(queued: usize) -> String {
+    if queued == 0 {
+        "compacting… · type below; Enter queues".to_string()
+    } else {
+        format!(
+            "compacting… · {queued} follow-up{} queued",
+            if queued == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// Interpret one key while manual compaction owns the event loop. It deliberately
+/// uses the idle editor map for text/navigation while retaining the compact wait's
+/// stronger Ctrl-C/Esc cancellation contract.
+fn compaction_input(app: &mut App, key: KeyEvent) -> CompactInputAction {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if (ctrl && key.code == KeyCode::Char('c')) || key.code == KeyCode::Esc {
+        return CompactInputAction::Cancel;
+    }
+    match classify(key, Mode::Idle, app.input_empty()) {
+        Action::Submit if app.backslash_before_cursor() => {
+            app.newline_continuation();
+            CompactInputAction::Continue
+        }
+        Action::Submit => {
+            let submission = app.take_input();
+            if submission.full.trim().is_empty() {
+                CompactInputAction::Continue
+            } else {
+                CompactInputAction::Queue(submission)
+            }
+        }
+        Action::ClearInput => {
+            app.clear_input();
+            CompactInputAction::Continue
+        }
+        Action::ScrollUp(n) => {
+            app.scroll(n as i32);
+            CompactInputAction::Continue
+        }
+        Action::ScrollDown(n) => {
+            app.scroll(-(n as i32));
+            CompactInputAction::Continue
+        }
+        Action::Edit => {
+            app.edit(key);
+            CompactInputAction::Continue
+        }
+        Action::RequestQuit | Action::Cancel | Action::None => CompactInputAction::Continue,
+    }
+}
+
 /// Drive a manual `/compact` fold while keeping the TUI responsive: await the fold
-/// (one summary LLM call), pumping scroll/resize and honoring Ctrl-C/Esc, which
-/// *cancel* it — a canceled fold persists nothing and leaves the state untouched.
-/// `Some(report)` once it completes, `None` if canceled.
+/// (one summary LLM call), feeding the visible editor and collecting Enter-submitted
+/// follow-ups while its immutable transcript borrow is active. Ctrl-C/Esc cancel the
+/// fold, but both queued submissions and an unsubmitted draft survive.
 async fn compact_or_interrupt<P: Provider>(
     agent: &Agent<P>,
     messages: &[Message],
@@ -3992,10 +4093,11 @@ async fn compact_or_interrupt<P: Provider>(
     input: &mut EventStream,
     app: &mut App,
     guard: &mut TerminalGuard,
-) -> Result<Option<FoldReport>> {
+) -> Result<CompactWaitResult> {
     app.begin_provider_cost_pending();
     let fut = agent.compact_now_with_sink(messages, sink);
     tokio::pin!(fut);
+    let mut queued = Vec::new();
     // Animate the "compacting" spinner on a timer so it moves even though the fold emits
     // no events (one summary call); mirrors `run_turn`. First tick fires immediately.
     let mut spin = tokio::time::interval(Duration::from_millis(120));
@@ -4010,7 +4112,10 @@ async fn compact_or_interrupt<P: Provider>(
                     app.apply(event);
                 }
                 app.end_provider_cost_pending();
-                return Ok(Some(report));
+                return Ok(CompactWaitResult {
+                    report: Some(report),
+                    queued,
+                });
             },
             maybe = rx.recv() => {
                 if let Some(event) = maybe {
@@ -4025,25 +4130,33 @@ async fn compact_or_interrupt<P: Provider>(
                 Some(Ok(Event::Key(key)))
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                    match key.code {
-                        KeyCode::Char('c') if ctrl => {
+                    match compaction_input(app, key) {
+                        CompactInputAction::Cancel => {
                             app.end_provider_cost_pending();
-                            return Ok(None);
+                            return Ok(CompactWaitResult {
+                                report: None,
+                                queued,
+                            });
                         }
-                        KeyCode::Esc => {
-                            app.end_provider_cost_pending();
-                            return Ok(None);
+                        CompactInputAction::Queue(submission) => {
+                            queued.push(submission);
+                            app.busy_note = Some(compaction_busy_note(queued.len()));
                         }
-                        KeyCode::PageUp => { app.scroll(10); guard.draw(app)?; }
-                        KeyCode::PageDown => { app.scroll(-10); guard.draw(app)?; }
-                        _ => {}
+                        CompactInputAction::Continue => {}
                     }
+                    guard.draw(app)?;
+                }
+                Some(Ok(Event::Paste(data))) => {
+                    app.paste(&data);
+                    guard.draw(app)?;
                 }
                 Some(Ok(Event::Resize(_, _))) => guard.draw(app)?,
                 Some(Err(_)) | None => {
                     app.end_provider_cost_pending();
-                    return Ok(None);
+                    return Ok(CompactWaitResult {
+                        report: None,
+                        queued,
+                    });
                 }
                 _ => {}
             }
@@ -5646,9 +5759,117 @@ mod tests {
         // A manual `/compact` shows an animated transient line at the bottom of the
         // conversation (`busy_note`) while the fold runs.
         let mut app = App::new();
-        app.busy_note = Some("compacting…".to_string());
+        app.busy_note = Some(compaction_busy_note(0));
         let s = frame_string(&app, 80, 24);
         assert!(s.contains("compacting"), "no compacting notice shown: {s}");
+        assert!(s.contains("Enter queues"), "queue hint missing: {s}");
+        let footer = footer_str(&app);
+        assert!(
+            footer.contains("Enter queue"),
+            "footer queue hint: {footer}"
+        );
+        assert!(
+            footer.contains("Ctrl-C/Esc cancel"),
+            "footer cancel hint: {footer}"
+        );
+
+        app.busy_note = Some(compaction_busy_note(2));
+        let s = frame_string(&app, 80, 24);
+        assert!(
+            s.contains("2 follow-ups queued"),
+            "queue count missing: {s}"
+        );
+    }
+
+    #[test]
+    fn compaction_input_edits_and_queues_followups_fifo() {
+        let mut app = App::new();
+        let mut queued = VecDeque::new();
+        for ch in "first".chars() {
+            assert!(matches!(
+                compaction_input(&mut app, key(KeyCode::Char(ch))),
+                CompactInputAction::Continue
+            ));
+        }
+        match compaction_input(&mut app, key(KeyCode::Enter)) {
+            CompactInputAction::Queue(submission) => queued.push_back(submission),
+            _ => panic!("first follow-up was not queued"),
+        }
+        for ch in "second".chars() {
+            let _ = compaction_input(&mut app, key(KeyCode::Char(ch)));
+        }
+        match compaction_input(&mut app, key(KeyCode::Enter)) {
+            CompactInputAction::Queue(submission) => queued.push_back(submission),
+            _ => panic!("second follow-up was not queued"),
+        }
+        assert!(app.input_empty(), "queueing should reset the editor");
+
+        let recorder = None;
+        let mut messages = Vec::new();
+        assert!(submit_next_queued_turn(
+            &mut queued,
+            &mut app,
+            &recorder,
+            &mut messages,
+        ));
+        assert_eq!(messages[0].content.as_deref(), Some("first"));
+        assert_eq!(queued.len(), 1, "only one queued turn may start at once");
+        assert!(submit_next_queued_turn(
+            &mut queued,
+            &mut app,
+            &recorder,
+            &mut messages,
+        ));
+        assert_eq!(messages[1].content.as_deref(), Some("second"));
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn compaction_input_keeps_multiline_drafts_and_cancelled_text() {
+        let mut app = App::new();
+        app.set_input("line one\\");
+        assert!(matches!(
+            compaction_input(&mut app, key(KeyCode::Enter)),
+            CompactInputAction::Continue
+        ));
+        assert_eq!(app.visible_input(), "line one\n");
+        app.edit(key(KeyCode::Char('x')));
+        match compaction_input(&mut app, key(KeyCode::Enter)) {
+            CompactInputAction::Queue(submission) => {
+                assert_eq!(submission.full, "line one\nx");
+            }
+            _ => panic!("multiline follow-up was not queued"),
+        }
+
+        app.set_input("surviving draft");
+        assert!(matches!(
+            compaction_input(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ),
+            CompactInputAction::Cancel
+        ));
+        assert_eq!(app.visible_input(), "surviving draft");
+        assert!(matches!(
+            compaction_input(&mut app, key(KeyCode::Esc)),
+            CompactInputAction::Cancel
+        ));
+        assert_eq!(app.visible_input(), "surviving draft");
+    }
+
+    #[test]
+    fn compaction_input_queues_large_paste_at_full_fidelity() {
+        let mut app = App::new();
+        let payload = large_paste('q');
+        app.paste(&payload);
+        match compaction_input(&mut app, key(KeyCode::Enter)) {
+            CompactInputAction::Queue(submission) => {
+                assert_eq!(submission.full, payload);
+                assert!(submission.display.starts_with("[pasted-"));
+                assert_eq!(submission.safe_labels, vec![submission.display]);
+            }
+            _ => panic!("pasted follow-up was not queued"),
+        }
     }
 
     #[test]
