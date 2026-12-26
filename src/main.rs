@@ -860,6 +860,7 @@ async fn run_agent_repl(
             remember,
             read_only,
             stdin_approval: false,
+            approver: None,
             loop_note: None,
             park: None,
             skills: discovered,
@@ -1158,8 +1159,8 @@ async fn run_agent(
         }
     }
 
-    // Decide the display mode up front: it selects the approver (the TUI can't host
-    // a stdin prompt, so an `Ask` there is denied — see `build_agent`).
+    // Decide the display mode up front: plain output owns stdin directly, while an
+    // interactive TUI receives a code-owned approval channel below.
     let use_tui = tui && std::io::stdout().is_terminal();
     if !use_tui && !display.quiet {
         eprintln!(
@@ -1183,6 +1184,15 @@ async fn run_agent(
     } else {
         (None, None, None)
     };
+    let (tui_approver, tui_approvals) = if use_tui {
+        let (approver, approvals) = berserker::tui::approval_channel();
+        (
+            Some(Box::new(approver) as Box<dyn Approver>),
+            Some(approvals),
+        )
+    } else {
+        (None, None)
+    };
     let (mut agent, project_note) = build_agent(
         provider,
         cfg,
@@ -1191,6 +1201,7 @@ async fn run_agent(
             remember,
             read_only,
             stdin_approval: !use_tui,
+            approver: tui_approver,
             loop_note: None,
             park: None, // interactive run/resume: operator present, no PARK handoff
             skills: discovered.clone(),
@@ -1249,6 +1260,7 @@ async fn run_agent(
             &mut messages,
             berserker::tui::TuiConfig {
                 recorder: turn_recorder,
+                approvals: tui_approvals,
                 markdown,
                 show_thinking: !display.no_thinking,
                 show_tools: !display.no_tools,
@@ -1387,8 +1399,11 @@ struct AgentBuild {
     remember: bool,
     /// Drop the file-writing tools (write_file / edit_file, and `remember`).
     read_only: bool,
-    /// Interactive stdin approver (plain sink) vs the denying approver (TUI).
+    /// Use the interactive stdin approver when no code-owned UI approver is supplied.
     stdin_approval: bool,
+    /// Optional code-owned UI approver. Interactive TUI run/resume supplies one;
+    /// autonomous TUI modes leave it absent and remain fail-closed.
+    approver: Option<Box<dyn Approver>>,
     /// Optional run-mode system-prompt note (loop mode); `None` for a plain `run`.
     loop_note: Option<String>,
     /// Session context for the `park` tool, set **only** in the unattended autonomy
@@ -1576,6 +1591,7 @@ fn build_agent(
         remember,
         read_only,
         stdin_approval,
+        approver,
         loop_note,
         park,
         skills,
@@ -1732,15 +1748,13 @@ fn build_agent(
         .allow_roots(allow_roots)
         .slayer(cfg.slayer)
         .shell_sandbox_active(shell_sandbox_active);
-    // `Ask` decisions (e.g. an out-of-workspace write) need an operator answer. The
-    // stdin approver only works with the plain sink; in the TUI a raw-mode prompt
-    // corrupts the frame — and in an unattended loop there is nobody to answer — so
-    // the TUI uses the fail-closed denying approver: an `Ask` is blocked and the
-    // agent pivots (it can still write inside the workspace silently).
-    let approver: Box<dyn Approver> = if stdin_approval {
-        Box::new(StdinApprover)
-    } else {
-        Box::new(DenyingApprover)
+    // `Ask` decisions (e.g. an out-of-workspace write) need an operator answer.
+    // Plain output uses stdin; interactive run/resume supplies a code-owned TUI
+    // approver. Unattended TUI modes supply neither and remain fail-closed.
+    let approver: Box<dyn Approver> = match approver {
+        Some(approver) => approver,
+        None if stdin_approval => Box::new(StdinApprover),
+        None => Box::new(DenyingApprover),
     };
     let mut agent = Agent::new(provider, registry, Box::new(policy), ctx)
         .with_approver(approver)
@@ -1971,6 +1985,7 @@ async fn run_loop_with_store(
             remember,
             read_only,
             stdin_approval: !use_tui,
+            approver: None,
             loop_note: Some(autonomy::loop_system_note(read_only)),
             park: Some(ParkContext {
                 store: store.clone(),
@@ -1991,6 +2006,7 @@ async fn run_loop_with_store(
             &mut messages,
             berserker::tui::TuiConfig {
                 recorder: Some(recorder.clone()),
+                approvals: None,
                 markdown,
                 show_thinking: !display.no_thinking,
                 show_tools: !display.no_tools,
@@ -2487,6 +2503,7 @@ async fn run_hunt_with_store(
             remember,
             read_only,
             stdin_approval: !use_tui,
+            approver: None,
             loop_note: Some(autonomy::hunt_system_note(&goal, read_only)),
             park: Some(ParkContext {
                 store: store.clone(),
@@ -2510,6 +2527,7 @@ async fn run_hunt_with_store(
             &mut messages,
             berserker::tui::TuiConfig {
                 recorder: Some(recorder.clone()),
+                approvals: None,
                 markdown,
                 show_thinking: !display.no_thinking,
                 show_tools: !display.no_tools,
@@ -4440,6 +4458,7 @@ mod tests {
                 remember: false,
                 read_only: false,
                 stdin_approval: false,
+                approver: None,
                 loop_note: None,
                 park: None,
                 skills: Vec::new(),
@@ -4461,6 +4480,7 @@ mod tests {
                 remember: false,
                 read_only,
                 stdin_approval: false,
+                approver: None,
                 loop_note: None,
                 park: None,
                 skills: Vec::new(),
@@ -4508,6 +4528,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_approver_allows_and_remembers_one_outside_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingYes(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl Approver for CountingYes {
+            async fn approve(&self, _prompt: &str) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        let approvals = Arc::new(AtomicUsize::new(0));
+        let (agent, _) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                approver: Some(Box::new(CountingYes(approvals.clone()))),
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+            },
+        )
+        .unwrap();
+        let workspace = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let path = workspace.parent().unwrap().join(format!(
+            ".berserker-outside-approval-{}-{}.txt",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let mut messages = vec![Message::user(format!("d4 write {}", path.display()))];
+
+        agent.run(&mut messages, &mut QuietSink).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(approvals.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn full_tool_agent_keeps_write_access_across_interactive_turns() {
         let cfg = mythos_test_config(None);
         let store = Store::open_memory().unwrap();
@@ -4519,6 +4587,7 @@ mod tests {
                 remember: false,
                 read_only: false,
                 stdin_approval: false,
+                approver: None,
                 loop_note: None,
                 park: None,
                 skills: Vec::new(),
@@ -4589,6 +4658,7 @@ mod tests {
                 remember: false,
                 read_only: false,
                 stdin_approval: false,
+                approver: None,
                 loop_note: None,
                 park: None,
                 skills: Vec::new(),

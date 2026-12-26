@@ -3736,6 +3736,12 @@ first; only the calls used in `repl.py` are verified.
   - [x] Add process-level regressions proving recovery through a fresh child and proving non-retryable RPC failures execute only once.
   - [x] Green: 604 library + 39 binary tests, all-target/all-feature clippy with warnings denied, formatting, Mythos auth-helper checks, release build, install, and matching installed-artifact SHA-256 (`0062d78a2...87eb`).
 
+- **Interactive TUI approval for out-of-workspace writes [DONE 2026-12-25]:**
+  - [x] Generalize the existing saved-Mythos project-access approval channel and popup into a reusable operator-approval surface.
+  - [x] Wire that approver only into interactive `run`/`resume` TUI sessions (including bare `berserker`); launched `loop`/`hunt` TUI runs remain fail-closed and the plain terminal approver is preserved.
+  - [x] Let `y` approve the existing exact-path session whitelist and `n` deny without weakening the catastrophic-write floor or startup Landlock roots; pending approvals drop cleanly on cancellation.
+  - [x] Regressions cover yes/no channel round trips, cancellation cleanup, rendered popup/path/choices, and an outside `write_file` followed by a same-path `edit_file` with exactly one approval. Green: 607 library + 40 binary tests, all-target/all-feature clippy with warnings denied, formatting, Mythos auth-helper checks, release build, install, and matching installed-artifact SHA-256 (`8f34cbc8...74eaf`).
+
 - **Trusted operator voice for Mythos [DONE 2026-12-25, prompt configuration only]:**
   - [x] Diagnose the voice boundary: the Agent SDK bridge deliberately uses `setting_sources=[]`, so Mythos receives Berserker's trusted config-owned `BERSERKER.md`, not the global Claude Code instructions. The installed body is still the original flat two-paragraph default.
   - [x] Copy `~/.claude/CLAUDE.md` verbatim to `~/.config/berserker/BERSERKER.md`, changing only the first header from `# CLAUDE.md` to `# BERSERKER.md`.

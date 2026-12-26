@@ -400,22 +400,38 @@ enum EscapeToCancel {
     },
 }
 
-struct ProjectApproval {
+struct ApprovalRequest {
     prompt: String,
     reply: oneshot::Sender<bool>,
 }
 
-struct TuiProjectApprover(mpsc::Sender<ProjectApproval>);
+/// Agent-side handle for asking the operator a yes/no question inside the TUI.
+/// The matching receiver is passed to [`run`] so raw-mode terminal ownership
+/// stays entirely inside the UI driver.
+pub struct TuiApprover {
+    tx: mpsc::Sender<ApprovalRequest>,
+}
+
+/// UI-side half of [`TuiApprover`]. Its internals stay private so approval
+/// requests can only be answered by Berserker's code-owned TUI surface.
+pub struct TuiApprovalReceiver {
+    rx: mpsc::Receiver<ApprovalRequest>,
+}
+
+pub fn approval_channel() -> (TuiApprover, TuiApprovalReceiver) {
+    let (tx, rx) = mpsc::channel(1);
+    (TuiApprover { tx }, TuiApprovalReceiver { rx })
+}
 
 #[async_trait::async_trait]
-impl Approver for TuiProjectApprover {
+impl Approver for TuiApprover {
     async fn approve(&self, prompt: &str) -> bool {
         let (reply, answer) = oneshot::channel();
-        let request = ProjectApproval {
+        let request = ApprovalRequest {
             prompt: prompt.to_string(),
             reply,
         };
-        self.0.send(request).await.is_ok() && answer.await.unwrap_or(false)
+        self.tx.send(request).await.is_ok() && answer.await.unwrap_or(false)
     }
 }
 
@@ -525,7 +541,7 @@ pub struct App {
     /// consecutive Ctrl-C exits and any other key cancels. See [`App::request_quit`].
     quit_armed: bool,
     escape_to_cancel: EscapeToCancel,
-    project_approval: Option<ProjectApproval>,
+    approval: Option<ApprovalRequest>,
     /// A transient in-progress notice (e.g. a manual `/compact` fold) shown as an
     /// animated line at the bottom of the unified timeline. `None` = nothing in
     /// progress. Static label text only (no target data).
@@ -595,7 +611,7 @@ impl Default for App {
             turn_usage: Usage::default(),
             quit_armed: false,
             escape_to_cancel: EscapeToCancel::default(),
-            project_approval: None,
+            approval: None,
             busy_note: None,
             history: Vec::new(),
             history_pos: None,
@@ -605,6 +621,11 @@ impl Default for App {
             diagnostic_availability: None,
         }
     }
+}
+
+fn discard_pending_approval(app: &mut App, approvals: &mut TuiApprovalReceiver) {
+    app.approval = None;
+    while approvals.rx.try_recv().is_ok() {}
 }
 
 impl App {
@@ -2090,13 +2111,15 @@ fn render(frame: &mut ratatui::Frame, app: &App) {
 
     frame.render_widget(Paragraph::new(footer_line(app)), footer);
 
-    if let Some(approval) = &app.project_approval {
+    if let Some(approval) = &app.approval {
         let width = area.width.saturating_sub(4).min(100);
         let content = app.channel.render(&approval.prompt);
-        let block = bordered_pane("Project file access", true);
-        let prompt = Paragraph::new(format!("{content}\n\ny allow · n deny"))
-            .wrap(Wrap { trim: false })
-            .block(block);
+        let block = bordered_pane("Operator approval", true);
+        let prompt = Paragraph::new(format!(
+            "{content}\n\ny allow this path for the session · n deny"
+        ))
+        .wrap(Wrap { trim: false })
+        .block(block);
         let height = prompt
             .line_count(width - 2)
             .min(usize::from(area.height - 2)) as u16;
@@ -2341,6 +2364,10 @@ pub struct AutoConfig {
 /// (`run`/`resume`) and autonomous (`loop`) callers share one shape.
 pub struct TuiConfig {
     pub recorder: Option<Arc<dyn Recorder>>,
+    /// Operator-approval requests from the running agent. Interactive run/resume
+    /// sessions supply this; unattended loop/hunt sessions leave it `None` and
+    /// retain the fail-closed denying approver.
+    pub approvals: Option<TuiApprovalReceiver>,
     pub markdown: bool,
     /// Show `[thinking]` blocks in the conversation pane. `false` (e.g. the `--redacted`
     /// default) hides them from the display; the model + store keep full fidelity.
@@ -2621,6 +2648,7 @@ pub async fn run<P: Provider>(
 ) -> Result<TurnsSummary> {
     let TuiConfig {
         recorder,
+        mut approvals,
         markdown,
         show_thinking,
         show_tools,
@@ -2755,9 +2783,17 @@ pub async fn run<P: Provider>(
                 &mut rx,
                 &mut input,
                 &mut guard,
-                None,
+                approvals.as_mut(),
             )
             .await?;
+            // Cancellation or a provider failure can drop the agent future while
+            // it is awaiting a reply. Release the oneshot and discard requests
+            // owned by that dead turn before accepting another message.
+            if let Some(approvals) = approvals.as_mut() {
+                discard_pending_approval(&mut app, approvals);
+            } else {
+                app.approval = None;
+            }
             if matches!(&turn_end, TurnEnd::Cancelled) {
                 settle_cancelled_agent(agent, &mut app, &mut summary).await;
             }
@@ -3525,8 +3561,7 @@ pub async fn run_mythos_chat(
 ) -> Result<Usage> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sink = TuiSink { tx, notifier: None };
-    let (approval_tx, mut approvals) = mpsc::channel(1);
-    let approver = TuiProjectApprover(approval_tx);
+    let (approver, mut approvals) = approval_channel();
     let mut app = App::new();
     app.markdown = cfg.markdown;
     app.show_thinking = cfg.show_thinking;
@@ -3597,8 +3632,7 @@ pub async fn run_mythos_chat(
                 Some(&mut approvals),
             )
             .await?;
-            app.project_approval = None;
-            while approvals.try_recv().is_ok() {}
+            discard_pending_approval(&mut app, &mut approvals);
             match end {
                 TurnEnd::Done(outcome) => {
                     add_usage(&mut app.usage, &outcome.usage);
@@ -3754,7 +3788,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
     rx: &mut UnboundedReceiver<UiEvent>,
     input: &mut EventStream,
     guard: &mut TerminalGuard,
-    mut approvals: Option<&mut mpsc::Receiver<ProjectApproval>>,
+    mut approvals: Option<&mut TuiApprovalReceiver>,
 ) -> Result<TurnEnd> {
     app.begin_assistant_turn();
     app.begin_provider_cost_pending();
@@ -3794,12 +3828,12 @@ async fn wait_for_turn<E: std::fmt::Display>(
             }
             approval = async {
                 match &mut approvals {
-                    Some(rx) => rx.recv().await,
+                    Some(rx) => rx.rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
                 if let Some(approval) = approval {
-                    app.project_approval = Some(approval);
+                    app.approval = Some(approval);
                     guard.draw(app)?;
                 } else {
                     approvals = None;
@@ -3821,7 +3855,7 @@ async fn wait_for_turn<E: std::fmt::Display>(
                             _ if key.kind == KeyEventKind::Press && key.modifiers.is_empty()
                                 && matches!(key.code, KeyCode::Char('y' | 'n')) =>
                             {
-                                if let Some(approval) = app.project_approval.take() {
+                                if let Some(approval) = app.approval.take() {
                                     let _ = approval.reply.send(key.code == KeyCode::Char('y'));
                                 }
                             }
@@ -4354,6 +4388,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn tui_approval_channel_round_trips_yes_and_no() {
+        let (approver, mut approvals) = approval_channel();
+        let answers = tokio::spawn(async move {
+            (
+                approver.approve("first path").await,
+                approver.approve("second path").await,
+            )
+        });
+
+        let first = approvals.rx.recv().await.unwrap();
+        assert_eq!(first.prompt, "first path");
+        first.reply.send(true).unwrap();
+
+        let second = approvals.rx.recv().await.unwrap();
+        assert_eq!(second.prompt, "second path");
+        second.reply.send(false).unwrap();
+
+        assert_eq!(answers.await.unwrap(), (true, false));
+    }
+
+    #[tokio::test]
+    async fn discarded_tui_approval_unblocks_the_waiter_as_denied() {
+        let (approver, mut approvals) = approval_channel();
+        let answer = tokio::spawn(async move { approver.approve("outside path").await });
+        let mut app = App::new();
+        app.approval = approvals.rx.recv().await;
+
+        discard_pending_approval(&mut app, &mut approvals);
+
+        assert!(app.approval.is_none());
+        assert!(!answer.await.unwrap());
     }
 
     #[test]
@@ -5617,6 +5685,27 @@ mod tests {
             !s.contains("Working"),
             "a no-seed start must not look like a running turn: {s}"
         );
+    }
+
+    #[test]
+    fn operator_approval_popup_names_the_path_and_choices() {
+        let mut app = App::new();
+        app.mode = Mode::Running;
+        let (reply, _answer) = oneshot::channel();
+        app.approval = Some(ApprovalRequest {
+            prompt: "the model wants to write OUTSIDE the writable area: /srv/dream/file.md".into(),
+            reply,
+        });
+
+        let shown = frame_string(&app, 110, 30);
+
+        assert!(shown.contains("Operator approval"), "{shown}");
+        assert!(shown.contains("/srv/dream/file.md"), "{shown}");
+        assert!(
+            shown.contains("y allow this path for the session"),
+            "{shown}"
+        );
+        assert!(shown.contains("n deny"), "{shown}");
     }
 
     #[test]
