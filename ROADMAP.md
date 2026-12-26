@@ -3730,6 +3730,12 @@ first; only the calls used in `repl.py` are verified.
   - [x] Injected `kiroku_note` into the run-note slot strictly before the code-owned safety tails, plus post-compaction re-boot reminder in `agent.rs`.
   - [x] Added companion read-only SQLite transcript extractor (`extract_berserker_transcripts` in `~/src/kiroku/rust/src/extractor.rs`) + `son-of-anton-v7 -> anton` alias so `kiroku-daemon` automatically indexes settled berserker sessions.
 
+- **Kiroku transient-daemon recovery [DONE 2026-12-25]:**
+  - [x] Classify only Kiroku's explicit pre-delivery daemon-unavailable JSON-RPC error as safely replayable; ambiguous mutation outcomes remain visible and are never retried.
+  - [x] Drop the stale `kiroku mcp` child to clear its reconnect cooldown, spawn a fresh bridge, and replay the original tool call exactly once.
+  - [x] Add process-level regressions proving recovery through a fresh child and proving non-retryable RPC failures execute only once.
+  - [x] Green: 604 library + 39 binary tests, all-target/all-feature clippy with warnings denied, formatting, Mythos auth-helper checks, release build, install, and matching installed-artifact SHA-256 (`0062d78a2...87eb`).
+
 - **Trusted operator voice for Mythos [DONE 2026-12-25, prompt configuration only]:**
   - [x] Diagnose the voice boundary: the Agent SDK bridge deliberately uses `setting_sources=[]`, so Mythos receives Berserker's trusted config-owned `BERSERKER.md`, not the global Claude Code instructions. The installed body is still the original flat two-paragraph default.
   - [x] Copy `~/.claude/CLAUDE.md` verbatim to `~/.config/berserker/BERSERKER.md`, changing only the first header from `# CLAUDE.md` to `# BERSERKER.md`.

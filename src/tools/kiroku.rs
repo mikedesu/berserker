@@ -32,6 +32,20 @@ const DEFAULT_BRIEF_BUDGET: &str = "16384";
 /// Per-call RPC timeout for local Kiroku daemon round-trips.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Kiroku emits this after its stdio bridge exhausts a safe reconnect path.
+/// For mutating tools, that path is used only when the original write failed
+/// before delivery; read calls are already idempotent. Other RPC errors can
+/// represent an unknown mutation outcome and must remain visible without an
+/// automatic replay.
+const DAEMON_UNAVAILABLE_BEFORE_DELIVERY: &str =
+    "Daemon temporarily unavailable after reconnect retry; bridge remains active";
+
+fn is_retryable_daemon_unavailable(resp: &Value) -> bool {
+    resp.pointer("/error/code").and_then(Value::as_i64) == Some(-32000)
+        && resp.pointer("/error/message").and_then(Value::as_str)
+            == Some(DAEMON_UNAVAILABLE_BEFORE_DELIVERY)
+}
+
 fn has_model_token(m: &str, token: &str) -> bool {
     m.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|part| part == token)
@@ -390,7 +404,7 @@ impl KirokuClient {
         )
         .await;
 
-        let resp = match first {
+        let mut resp = match first {
             Ok(Ok(v)) => v,
             Ok(Err(_)) | Err(_) => {
                 // Reset the child process once in case kiroku-daemon restarted cleanly.
@@ -417,6 +431,33 @@ impl KirokuClient {
                 }
             }
         };
+
+        if is_retryable_daemon_unavailable(&resp) {
+            // The live stdio bridge keeps a reconnect-failure cooldown. A new
+            // child clears that stale circuit-breaker state, and Kiroku's
+            // explicit pre-delivery error makes one replay safe for writes.
+            *guard = None;
+            resp = match tokio::time::timeout(
+                RPC_TIMEOUT,
+                Self::call_once(&mut guard, self, tool_name, &patched),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    *guard = None;
+                    return Err(ToolError::Exec(format!("kiroku {tool_name}: {e}")));
+                }
+                Err(_) => {
+                    *guard = None;
+                    return Err(ToolError::Timeout {
+                        limit: RPC_TIMEOUT,
+                        elapsed: RPC_TIMEOUT,
+                        partial_output: String::new(),
+                    });
+                }
+            };
+        }
 
         if let Some(err) = resp.get("error") {
             let msg = err
@@ -924,5 +965,99 @@ for line in sys.stdin:
             .execute(json!({"action": "register"}), &test_ctx())
             .await;
         assert!(matches!(err, Err(ToolError::BadArgs(_))));
+    }
+
+    #[tokio::test]
+    async fn client_restarts_bridge_after_safe_pre_delivery_daemon_error() {
+        let state_path = std::env::temp_dir().join(format!(
+            "berserker-kiroku-reconnect-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        let script = r#"
+import json, pathlib, sys
+state = pathlib.Path(sys.argv[1])
+instance = int(state.read_text()) + 1 if state.exists() else 1
+state.write_text(str(instance))
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif method == "tools/call":
+        if instance == 1:
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"Daemon temporarily unavailable after reconnect retry; bridge remains active"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[{"type":"text","text":f"instance={instance}"}]}}), flush=True)
+"#;
+        let client = KirokuClient::with_command(
+            PathBuf::from("python3"),
+            vec![
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                state_path.to_string_lossy().into_owned(),
+            ],
+            "mythos".into(),
+        );
+
+        let out = client
+            .call_tool(
+                "kiroku_core_update",
+                json!({"section": "personal_focus", "content": "x"}),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out, "instance=2");
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), "2");
+        drop(client);
+        std::fs::remove_file(state_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_does_not_replay_ambiguous_mutation_rpc_error() {
+        let count_path = std::env::temp_dir().join(format!(
+            "berserker-kiroku-no-replay-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        let script = r#"
+import json, pathlib, sys
+count_file = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif method == "tools/call":
+        count = int(count_file.read_text()) + 1 if count_file.exists() else 1
+        count_file.write_text(str(count))
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32000,"message":"Daemon connection closed mid-write; not retried to avoid duplicate mutation"}}), flush=True)
+"#;
+        let client = KirokuClient::with_command(
+            PathBuf::from("python3"),
+            vec![
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                count_path.to_string_lossy().into_owned(),
+            ],
+            "mythos".into(),
+        );
+
+        let err = client
+            .call_tool(
+                "kiroku_core_update",
+                json!({"section": "personal_focus", "content": "x"}),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("not retried to avoid duplicate mutation")
+        );
+        assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "1");
+        drop(client);
+        std::fs::remove_file(count_path).unwrap();
     }
 }
