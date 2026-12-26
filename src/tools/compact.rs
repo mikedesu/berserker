@@ -13,15 +13,41 @@ use async_trait::async_trait;
 
 use super::{Tool, ToolCtx, ToolError};
 
+/// Minimum percentage of a known context window that must be occupied before
+/// the model-callable `compact` tool schedules a fold. Prevents hallucinated
+/// premature self-compaction (for example at 9% of a 1M window) while keeping
+/// operator-initiated `/compact` unrestricted.
+pub const DEFAULT_MIN_COMPACT_FILL_PERCENT: u64 = 50;
+
 /// `compact` — fold the settled prefix into a digest at the next turn boundary.
-/// Sets the shared request flag the run loop checks each iteration.
+/// Sets the shared request flag the run loop checks each iteration, subject to
+/// an optional fill floor when the context window is known.
 pub struct CompactTool {
     requested: Arc<AtomicBool>,
+    last_used: Option<Arc<AtomicU64>>,
+    window: u64,
+    min_fill_percent: u64,
 }
 
 impl CompactTool {
     pub fn new(requested: Arc<AtomicBool>) -> Self {
-        CompactTool { requested }
+        CompactTool {
+            requested,
+            last_used: None,
+            window: 0,
+            min_fill_percent: 0,
+        }
+    }
+
+    /// Construct `compact` with a code-enforced fill floor against the active
+    /// context window (`window == 0` disables the floor for unknown windows).
+    pub fn with_guard(requested: Arc<AtomicBool>, last_used: Arc<AtomicU64>, window: u64) -> Self {
+        CompactTool {
+            requested,
+            last_used: Some(last_used),
+            window,
+            min_fill_percent: DEFAULT_MIN_COMPACT_FILL_PERCENT,
+        }
     }
 }
 
@@ -47,6 +73,22 @@ impl Tool for CompactTool {
         })
     }
     async fn execute(&self, _args: serde_json::Value, _ctx: &ToolCtx) -> Result<String, ToolError> {
+        if self.window > 0 && self.min_fill_percent > 0 {
+            let used = self
+                .last_used
+                .as_ref()
+                .map(|u| u.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            if used.saturating_mul(100) < self.window.saturating_mul(self.min_fill_percent) {
+                let pct = (used as f64 / self.window as f64) * 100.0;
+                return Ok(format!(
+                    "Compaction skipped: context is only {pct:.1}% full (~{used} of {} \
+                     tokens), below the {}% self-compaction floor. Continue working without \
+                     compacting; automatic compaction will trigger near capacity.",
+                    self.window, self.min_fill_percent
+                ));
+            }
+        }
         self.requested.store(true, Ordering::Relaxed);
         Ok(
             "Compaction scheduled: the conversation will be folded into a digest at the \
@@ -134,6 +176,42 @@ mod tests {
         let out = tool.execute(serde_json::json!({}), &ctx()).await.unwrap();
         assert!(flag.load(Ordering::Relaxed), "the request flag is set");
         assert!(out.to_lowercase().contains("scheduled"));
+    }
+
+    #[tokio::test]
+    async fn compact_guard_blocks_premature_self_compaction() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let used = Arc::new(AtomicU64::new(94_700));
+        let tool = CompactTool::with_guard(flag.clone(), used, 1_048_576);
+        let out = tool.execute(serde_json::json!({}), &ctx()).await.unwrap();
+        assert!(
+            !flag.load(Ordering::Relaxed),
+            "guard must reject premature self-compaction at 9%"
+        );
+        assert!(out.contains("skipped"), "unexpected output: {out}");
+        assert!(out.contains("9.0%"), "should report real fill: {out}");
+    }
+
+    #[tokio::test]
+    async fn compact_guard_allows_above_floor_and_unknown_window() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let used = Arc::new(AtomicU64::new(600_000));
+        let tool = CompactTool::with_guard(flag.clone(), used, 1_048_576);
+        let out = tool.execute(serde_json::json!({}), &ctx()).await.unwrap();
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "57% >= 50% floor must schedule"
+        );
+        assert!(out.to_lowercase().contains("scheduled"));
+
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let used2 = Arc::new(AtomicU64::new(100));
+        let tool2 = CompactTool::with_guard(flag2.clone(), used2, 0);
+        tool2.execute(serde_json::json!({}), &ctx()).await.unwrap();
+        assert!(
+            flag2.load(Ordering::Relaxed),
+            "unknown window (0) keeps compact enabled"
+        );
     }
 
     #[tokio::test]

@@ -14,17 +14,110 @@
 //! blocks are rendered through here; thinking stays dim-plain and tool activity
 //! literal (see `tui::conversation_text`).
 
+use std::borrow::Cow;
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+/// Escape isolated single tildes (`~`) outside fenced and inline code so
+/// conversational tildes (for example `working~ (~_^)`) stay literal instead of
+/// triggering GFM single-tilde strikethrough, while preserving `~~strike~~`.
+fn escape_single_tildes(src: &str) -> Cow<'_, str> {
+    if !src.contains('~') {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + 8);
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut inline_ticks: usize = 0;
+
+    for chunk in src.split_inclusive('\n') {
+        let trimmed = chunk.trim_start_matches(' ');
+        let leading_spaces = chunk.len() - trimmed.len();
+
+        if let Some((fence_ch, fence_len)) = in_fence {
+            out.push_str(chunk);
+            if leading_spaces <= 3 {
+                let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                if run >= fence_len && trimmed[run..].trim().is_empty() {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+
+        if inline_ticks == 0 && leading_spaces <= 3 {
+            let first = trimmed.chars().next();
+            if matches!(first, Some('`' | '~')) {
+                let fc = first.unwrap();
+                let run = trimmed.chars().take_while(|&c| c == fc).count();
+                if run >= 3 && (fc == '~' || !trimmed[run..].contains('`')) {
+                    in_fence = Some((fc, run));
+                    out.push_str(chunk);
+                    continue;
+                }
+            }
+        }
+
+        let bytes = chunk.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let run = i - start;
+                if inline_ticks == 0 {
+                    inline_ticks = run;
+                } else if inline_ticks == run {
+                    inline_ticks = 0;
+                }
+                out.push_str(&chunk[start..i]);
+                continue;
+            }
+            if inline_ticks > 0 {
+                let ch = chunk[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let next = chunk[i + 1..].chars().next().unwrap();
+                out.push('\\');
+                out.push(next);
+                i += 1 + next.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'~' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'~' {
+                    i += 1;
+                }
+                let run = i - start;
+                if run == 1 {
+                    out.push_str("\\~");
+                } else {
+                    out.push_str(&chunk[start..i]);
+                }
+                continue;
+            }
+            let ch = chunk[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Render markdown source to styled lines for the conversation pane.
 pub fn to_lines(src: &str) -> Vec<Line<'static>> {
+    let normalized = escape_single_tildes(src);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TABLES);
     let mut r = Renderer::default();
-    for ev in Parser::new_ext(src, opts) {
+    for ev in Parser::new_ext(normalized.as_ref(), opts) {
         r.event(ev);
     }
     r.finish()
@@ -494,6 +587,35 @@ mod tests {
         assert!(has(span_with(&lines, "b").style, Modifier::BOLD));
         assert!(has(span_with(&lines, "i").style, Modifier::ITALIC));
         assert!(has(span_with(&lines, "s").style, Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn single_tilde_prose_does_not_strikethrough() {
+        let lines = to_lines("flag from RCE~ let me read the env (~_^) and `~user`");
+        let full: String = lines.iter().map(text_of).collect();
+        assert!(full.contains("RCE~ let me read the env (~_^)"), "{full}");
+        assert!(full.contains("~user"), "{full}");
+        assert!(
+            !full.contains("\\~"),
+            "backslash leaked into output: {full}"
+        );
+        for line in &lines {
+            for span in &line.spans {
+                assert!(
+                    !has(span.style, Modifier::CROSSED_OUT),
+                    "single tilde should not cross out span: {:?}",
+                    span
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fenced_tilde_code_keeps_single_tildes_verbatim() {
+        let lines = to_lines("```\nfoo~bar~baz\n```");
+        let full: String = lines.iter().map(text_of).collect();
+        assert!(full.contains("foo~bar~baz"), "{full}");
+        assert!(!full.contains("\\~"), "{full}");
     }
 
     #[test]

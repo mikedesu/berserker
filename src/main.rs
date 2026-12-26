@@ -1724,8 +1724,10 @@ fn build_agent(
     // latest context estimate. Both share `CompactSignals` with the loop (threaded
     // into the agent below via `with_compact_signals`).
     let compact_signals = CompactSignals::default();
-    registry.register(Arc::new(CompactTool::new(
+    registry.register(Arc::new(CompactTool::with_guard(
         compact_signals.requested.clone(),
+        compact_signals.last_used.clone(),
+        cfg.context_window,
     )));
     registry.register(Arc::new(ContextUsageTool::new(
         compact_signals.last_used.clone(),

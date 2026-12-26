@@ -622,7 +622,20 @@ impl<P: Provider> Agent<P> {
         } else {
             crate::prompt::COMPACTION_INSTRUCTION
         };
-        ctx.extend_from_slice(&messages[covers..b]);
+        // On local llama.cpp providers that opt into prefix preservation
+        // (`preserve_tools_on_summary`), hybrid recurrent/GDN slots cannot rewind
+        // to an earlier mid-session offset `b` without wiping the slot and doing a
+        // full cold prefill from token 0. Appending the summary instruction onto
+        // the live tail `messages[covers..]` reuses the warm KV/GDN state in place
+        // while `covers = b` still keeps `messages[b..]` verbatim afterward.
+        let use_live_tail = !summary_tools.is_empty()
+            && b < messages.len()
+            && messages.last().map(|m| m.role.as_str()) != Some("user");
+        if use_live_tail {
+            ctx.extend_from_slice(&messages[covers..]);
+        } else {
+            ctx.extend_from_slice(&messages[covers..b]);
+        }
         ctx.push(Message::user(instruction.to_string()));
         let summary = self.summarize(&ctx, summary_tools, sink).await;
         let folded = summary.text.map(|text| (text, b, b.saturating_sub(covers)));
@@ -4417,6 +4430,88 @@ mod tests {
             assert_eq!(recorded.len(), 1);
             assert_eq!(recorded[0], (expected_tools, ToolChoice::None));
         }
+    }
+
+    #[tokio::test]
+    async fn try_fold_uses_live_tail_only_when_preserving_tools() {
+        struct RecordingLensProvider {
+            preserve_tools: bool,
+            seen_msg_counts: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Provider for RecordingLensProvider {
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolSpec],
+                _choice: ToolChoice,
+            ) -> Result<EventStream, ProviderError> {
+                self.seen_msg_counts.lock().unwrap().push(messages.len());
+                Ok(Box::pin(futures_util::stream::iter([
+                    Ok(StreamEvent::Content("## Objective\n- warm summary".into())),
+                    Ok(StreamEvent::Finish(FinishReason::Stop)),
+                ])))
+            }
+
+            fn preserve_tools_on_summary(&self) -> bool {
+                self.preserve_tools
+            }
+        }
+        struct NoopTool;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for NoopTool {
+            fn name(&self) -> &str {
+                "noop"
+            }
+            fn description(&self) -> &str {
+                "no-op test tool"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+                _ctx: &ToolCtx,
+            ) -> Result<String, crate::tools::ToolError> {
+                Ok("ok".into())
+            }
+        }
+
+        // Ends with Assistant (not User), with a verbatim tail beyond fold boundary `b`.
+        let messages = vec![
+            Message::user("turn one user prompt with plenty of words to push over keep"),
+            Message::assistant("turn one assistant reply with plenty of words to push over keep"),
+            Message::user("turn two user prompt kept verbatim"),
+            Message::assistant("turn two assistant reply kept verbatim"),
+        ];
+
+        let mut results = Vec::new();
+        for preserve in [false, true] {
+            let counts = Arc::new(Mutex::new(Vec::new()));
+            let mut reg = ToolRegistry::new();
+            reg.register(Arc::new(NoopTool));
+            let agent = Agent::new(
+                RecordingLensProvider {
+                    preserve_tools: preserve,
+                    seen_msg_counts: counts.clone(),
+                },
+                reg,
+                Box::new(AllowAll),
+                test_ctx(),
+            )
+            .with_keep(20);
+            let report = agent.compact_now(&messages).await;
+            assert!(report.folded > 0 && report.folded < messages.len());
+            let seen = counts.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1);
+            results.push((report.folded, seen[0]));
+        }
+        // Both fold the exact same `covers = b`, while preserve_tools=true sends
+        // the full live prefix (system + all 4 messages + instruction = 6) to avoid
+        // rewinding local llama.cpp hybrid GDN state.
+        assert_eq!(results[0].0, results[1].0);
+        assert_eq!(results[0].1, results[0].0 + 2);
+        assert_eq!(results[1].1, messages.len() + 2);
     }
 
     #[tokio::test]

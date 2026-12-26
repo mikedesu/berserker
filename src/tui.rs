@@ -463,6 +463,10 @@ pub struct App {
     turn_thinking: Option<usize>,
     turn_metadata: Option<usize>,
     turn_answer: Option<usize>,
+    /// True once a tool call/result occurred after streamed assistant answer text,
+    /// so the next tool round's answer text starts on a fresh paragraph instead of
+    /// gluing directly onto the previous round's last character.
+    turn_answer_needs_break: bool,
     /// Render answer blocks as formatted markdown (off ⇒ raw text; `--no-markdown`).
     markdown: bool,
     /// Show `[thinking]` reasoning blocks. Off (`--no-thinking`, and the default under
@@ -589,6 +593,7 @@ impl Default for App {
             turn_thinking: None,
             turn_metadata: None,
             turn_answer: None,
+            turn_answer_needs_break: false,
             markdown: true,
             show_thinking: true,
             show_tools: true,
@@ -745,9 +750,18 @@ impl App {
         match ev {
             UiEvent::Reasoning(t) => self.append_turn_reasoning(&t),
             UiEvent::Content(t) => self.append_turn_answer(&t),
-            UiEvent::ToolCall { .. } if self.show_tools => self.record_tool_call(),
-            UiEvent::ToolCall { .. } => {}
+            UiEvent::ToolCall { .. } => {
+                if self.turn_answer.is_some() {
+                    self.turn_answer_needs_break = true;
+                }
+                if self.show_tools {
+                    self.record_tool_call();
+                }
+            }
             UiEvent::ToolResult { name, result, ok } => {
+                if self.turn_answer.is_some() {
+                    self.turn_answer_needs_break = true;
+                }
                 // Routine successful output is already available to the model, session,
                 // and optional transcript log. Only failures need a live timeline line.
                 if !ok && self.show_tools {
@@ -860,6 +874,7 @@ impl App {
         self.turn_thinking = None;
         self.turn_metadata = None;
         self.turn_answer = None;
+        self.turn_answer_needs_break = false;
         self.provider_context_for_turn = false;
         self.turn_io = Usage::default();
         self.conv_scroll = 0;
@@ -914,9 +929,17 @@ impl App {
             && let Some(block) = self.conversation.get_mut(index)
             && block.kind == ConvKind::Answer
         {
+            if self.turn_answer_needs_break && !text.is_empty() {
+                self.turn_answer_needs_break = false;
+                if !block.text.is_empty() && !block.text.ends_with('\n') && !text.starts_with('\n')
+                {
+                    block.text.push_str("\n\n");
+                }
+            }
             block.text.push_str(text);
             return;
         }
+        self.turn_answer_needs_break = false;
         self.conversation.push(ConvBlock {
             kind: ConvKind::Answer,
             text: text.to_string(),
@@ -6861,5 +6884,29 @@ mod tests {
             frame.contains("↑ 2 above · ↓ 2 below"),
             "viewport counts missing: {frame}"
         );
+    }
+
+    #[test]
+    fn tool_rounds_insert_paragraph_break_between_answer_chunks() {
+        let mut app = App::new();
+        app.apply(UiEvent::Content("First probe~ (~_^)".into()));
+        app.apply(UiEvent::ToolCall {
+            name: "shell".into(),
+            args: r#"{"command":"true"}"#.into(),
+        });
+        app.apply(UiEvent::ToolResult {
+            name: "shell".into(),
+            result: "ok".into(),
+            ok: true,
+        });
+        app.apply(UiEvent::Content("Second probe~ (~.^)".into()));
+
+        let shown = flatten(&conversation_text(&app));
+        assert!(
+            !shown.contains("(~_^)Second"),
+            "tool rounds must not glue together: {shown}"
+        );
+        assert!(shown.contains("First probe~ (~_^)"), "{shown}");
+        assert!(shown.contains("Second probe~ (~.^)"), "{shown}");
     }
 }
