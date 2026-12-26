@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::sandbox::default_temp_roots;
 use crate::tools::files::resolve;
 
 /// What the authorizer decided for one tool call.
@@ -144,9 +145,8 @@ pub struct EngagementPolicy {
     /// `[engagement].allow_write`). A write inside any of these — like one inside
     /// the workspace root — is allowed silently. Lexically normalized at build.
     allow_roots: Vec<PathBuf>,
-    /// System temp dir(s) (`$TMPDIR`/`std::env::temp_dir()` and a literal `/tmp`),
-    /// auto-allowed as writable scratch even in default mode — countless benign
-    /// commands write there, so gating it would stall normal work. Normalized at build.
+    /// System scratch roots (`$TMPDIR`/`std::env::temp_dir()`, `/tmp`, and
+    /// `/mnt/tmp`), auto-allowed even in default mode. Normalized at build.
     temp_roots: Vec<PathBuf>,
     write_whitelist: Mutex<HashSet<PathBuf>>,
     /// When set, deny autonomous outward actions (a VPN/region change) and route
@@ -166,13 +166,13 @@ pub struct EngagementPolicy {
 impl EngagementPolicy {
     /// `workspace_root` should be absolute (ideally canonicalized).
     pub fn new(workspace_root: PathBuf) -> Self {
-        // Auto-allow the system temp dir as writable scratch (both the resolved
-        // `$TMPDIR`/`std::env::temp_dir()` and a literal `/tmp`, if different).
-        let mut temp_roots = vec![normalize(&std::env::temp_dir())];
-        let slash_tmp = PathBuf::from("/tmp");
-        if !temp_roots.contains(&slash_tmp) {
-            temp_roots.push(slash_tmp);
-        }
+        // Keep lexical authorization and the child Landlock ruleset on the exact
+        // same scratch roots. A policy-only approval would otherwise still lose
+        // to the kernel boundary when the shell opens the file.
+        let temp_roots = default_temp_roots()
+            .iter()
+            .map(|root| normalize(root))
+            .collect();
         EngagementPolicy {
             workspace_root,
             allow_roots: Vec::new(),
@@ -2203,12 +2203,32 @@ mod tests {
     fn writes_to_temp_are_allowed_in_default_mode() {
         // The system temp dir is auto-allowed scratch even without slayer / --allow-write.
         let p = EngagementPolicy::new(PathBuf::from("/work/proj"));
-        for t in ["/tmp/scratch.txt", "/tmp/sub/dir/x"] {
+        for t in [
+            "/tmp/scratch.txt",
+            "/tmp/sub/dir/x",
+            "/mnt/tmp/scratch.txt",
+            "/mnt/tmp/sub/dir/x",
+        ] {
             let d = p.authorize(&Invocation {
                 tool: "write_file",
                 args: &json!({ "path": t }),
             });
             assert_eq!(d.effect, Effect::Allow, "temp should be writable: {t}");
+        }
+
+        for command in [
+            "echo ok > /mnt/tmp/scratch.txt",
+            "cp local.txt /mnt/tmp/scratch-copy.txt",
+        ] {
+            let d = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": command }),
+            });
+            assert_eq!(
+                d.effect,
+                Effect::Allow,
+                "scratch shell write should not ask: {command}"
+            );
         }
     }
 

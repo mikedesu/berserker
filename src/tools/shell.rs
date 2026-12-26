@@ -586,6 +586,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
     }
 
+    #[tokio::test]
+    async fn sandbox_allows_mnt_tmp_scratch() {
+        if !crate::sandbox::landlock_available() || !std::path::Path::new("/mnt/tmp").is_dir() {
+            return;
+        }
+        let scratch = PathBuf::from("/mnt/tmp").join(format!(
+            "bsk-shell-scratch-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        // Some systems may mount `/mnt/tmp` without granting this user writes.
+        // That is an OS policy, not a Berserker regression, so skip there.
+        if std::fs::write(&scratch, b"preflight").is_err() {
+            return;
+        }
+        std::fs::remove_file(&scratch).unwrap();
+
+        let workspace = unique_dir("scratch-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let sandbox = crate::sandbox::WriteSandbox::new(
+            &workspace,
+            &[],
+            &crate::sandbox::default_temp_roots(),
+        );
+        let ctx = ToolCtx {
+            workdir: workspace.clone(),
+            shell: "sh".into(),
+            default_timeout: Duration::from_secs(5),
+        };
+        ShellTool::new(Some(sandbox))
+            .execute(
+                serde_json::json!({
+                    "command": format!("printf scratch > {}", scratch.display())
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&scratch).unwrap(), "scratch");
+        std::fs::remove_file(scratch).unwrap();
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
     fn unique_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("bsk-shell-{label}-{}", Uuid::new_v4()))
     }

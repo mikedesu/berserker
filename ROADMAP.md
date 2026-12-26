@@ -1502,7 +1502,8 @@ two operator revisions (see history at the end); the **final, settled** shape �
   flow through one `EngagementPolicy::decide_write`, so "write" means the same thing no
   matter how it happens.
 - **Default mode (no flag):** a write must land in the **project dir**, a declared
-  **`--allow-write` folder**, or the **system temp dir** (`/tmp` / `$TMPDIR`, auto-allowed
+  **`--allow-write` folder**, or the **system scratch roots** (`$TMPDIR`, `/tmp`, and
+  `/mnt/tmp`, auto-allowed
   so benign scratch doesn't nag). Anywhere else ⇒ `Ask` (interactive) / deny→pivot (the
   unattended TUI's denying approver). `--allow-write <dir>` (repeatable) /
   `[engagement].allow_write` / `$BERSERKER_ALLOW_WRITE`, additive union, declared up front
@@ -1599,7 +1600,7 @@ confirmed 2026-10-28: 6.1 amd64, `landlock` active in `/sys/kernel/security/lsm`
       `--slayer` = no Landlock + catastrophic seatbelt only. 347 lib + 10 bin green. **(uncommitted)**
 
 **Decisions (operator, 2026-10-28):** landlock is the primary shell write-confinement;
-writable set = project + `--allow-write` + `/tmp`/`$TMPDIR` + required `/dev`/tty (legit
+writable set = project + `--allow-write` + `$TMPDIR`/`/tmp`/`/mnt/tmp` + required `/dev`/tty (legit
 out-of-area writes like `~/.gitconfig` fail until `--allow-write`d); reads unrestricted;
 `--slayer` = fully unconfined shell + catastrophic seatbelt only; the 5i parser is kept as
 fast-path + fallback, not deleted. Linux-only; graceful warn + fallback when unsupported.
@@ -3741,6 +3742,11 @@ first; only the calls used in `repl.py` are verified.
   - [x] Wire that approver only into interactive `run`/`resume` TUI sessions (including bare `berserker`); launched `loop`/`hunt` TUI runs remain fail-closed and the plain terminal approver is preserved.
   - [x] Let `y` approve the existing exact-path session whitelist and `n` deny without weakening the catastrophic-write floor or startup Landlock roots; pending approvals drop cleanly on cancellation.
   - [x] Regressions cover yes/no channel round trips, cancellation cleanup, rendered popup/path/choices, and an outside `write_file` followed by a same-path `edit_file` with exactly one approval. Green: 607 library + 40 binary tests, all-target/all-feature clippy with warnings denied, formatting, Mythos auth-helper checks, release build, install, and matching installed-artifact SHA-256 (`8f34cbc8...74eaf`).
+
+- **Mythos thinking visibility + `/mnt/tmp` scratch parity [DONE 2026-12-25]:**
+  - [x] Explicitly request adaptive thinking with `display="summarized"` from the Claude Agent SDK. Newer Mythos/Opus defaults return signature-only thinking blocks, which left Berserker nothing to render even though the model was reasoning.
+  - [x] Treat the workstation's `/mnt/tmp` tmpfs as first-class scratch beside `$TMPDIR` and `/tmp` in both `EngagementPolicy` and the Landlock writable set, so lexical authorization and the kernel boundary agree without a misleading approval popup.
+  - [x] Regressions cover the bridge option, file/shell authorization, the writable-root set, and a real Landlock-confined shell write to `/mnt/tmp`. Green: 608 library + 40 binary + 50 bridge tests, all-target/all-feature clippy with warnings denied, formatting, auth-helper tests, release build, and install. Installed binary SHA-256 matches the release (`30cd49bd...a7a3`); installed bridge source matches the checkout byte-for-byte.
 
 - **Trusted operator voice for Mythos [DONE 2026-12-25, prompt configuration only]:**
   - [x] Diagnose the voice boundary: the Agent SDK bridge deliberately uses `setting_sources=[]`, so Mythos receives Berserker's trusted config-owned `BERSERKER.md`, not the global Claude Code instructions. The installed body is still the original flat two-paragraph default.

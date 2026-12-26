@@ -151,6 +151,10 @@ class TextChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(settings[key], [])
         self.assertEqual(settings["mcp_servers"], {})
         self.assertTrue(settings["strict_mcp_config"])
+        self.assertEqual(
+            settings["thinking"],
+            {"type": "adaptive", "display": "summarized"},
+        )
         client.connect.assert_awaited_once()
         await bridge.close()
 

@@ -13,6 +13,10 @@ tools on an in-process MCP server named `berserker`; every handler forwards the
 call over the pipe to berserker, which runs it through its normal authorization
 and execution chokepoint. **No tool executes in this process.**
 
+The sidecar explicitly selects adaptive thinking with `display="summarized"`.
+Current Mythos/Opus SDK defaults otherwise return signature-only thinking blocks,
+which prove reasoning occurred but contain no text for Berserker to render.
+
 ## Authentication
 
 The sidecar uses the credential stored by Claude Code, not `ANTHROPIC_API_KEY`,

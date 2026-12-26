@@ -49,12 +49,15 @@ pub fn landlock_available() -> bool {
 }
 
 /// The system temp dir(s) auto-allowed as writable scratch: the resolved
-/// `$TMPDIR`/[`std::env::temp_dir`], plus a literal `/tmp` if different.
+/// `$TMPDIR`/[`std::env::temp_dir`], plus literal `/tmp` and `/mnt/tmp` roots.
+/// Missing roots are harmless: Landlock skips them while building the ruleset.
 pub fn default_temp_roots() -> Vec<PathBuf> {
     let mut roots = vec![std::env::temp_dir()];
-    let slash_tmp = PathBuf::from("/tmp");
-    if !roots.contains(&slash_tmp) {
-        roots.push(slash_tmp);
+    for literal in ["/tmp", "/mnt/tmp"] {
+        let root = PathBuf::from(literal);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
     }
     roots
 }
@@ -218,8 +221,10 @@ mod tests {
     }
 
     #[test]
-    fn default_temp_roots_includes_slash_tmp() {
-        assert!(default_temp_roots().contains(&PathBuf::from("/tmp")));
+    fn default_temp_roots_include_local_scratch_mounts() {
+        let roots = default_temp_roots();
+        assert!(roots.contains(&PathBuf::from("/tmp")));
+        assert!(roots.contains(&PathBuf::from("/mnt/tmp")));
     }
 
     #[test]

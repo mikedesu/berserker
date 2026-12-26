@@ -110,7 +110,7 @@ pub struct Cli {
     /// `[engagement].allow_write` / `$BERSERKER_ALLOW_WRITE`). Declared up front — a
     /// write inside one is silent; outside all of them it asks (`--slayer` drops the
     /// confinement entirely). Applies to shell writes too (`cp`, `>`, `tee`, …). The
-    /// project dir and the system temp dir are always writable.
+    /// project dir and system scratch roots (`$TMPDIR`, `/tmp`, `/mnt/tmp`) are writable.
     #[arg(long = "allow-write", global = true, value_name = "DIR")]
     pub allow_write: Vec<PathBuf>,
 
@@ -355,7 +355,7 @@ pub enum Commands {
     ///
     /// Diagnostic only — no model call. In default mode the `shell` tool confines
     /// writes (kernel-enforced via Landlock when available) to the project dir +
-    /// `--allow-write` dirs + the system temp dir; `--slayer` disables confinement.
+    /// `--allow-write` dirs + system scratch roots; `--slayer` disables confinement.
     /// Prints whether Landlock is active on this kernel and which paths are writable.
     Sandbox,
     /// List findings recorded during hunts (optionally scoped to one session).

@@ -185,6 +185,10 @@ class Bridge:
         options = ClaudeAgentOptions(
             model=model,
             max_budget_usd=sdk_budget,
+            # Mythos uses adaptive thinking, but current SDK/model defaults expose
+            # only an encrypted signature. Ask for the provider's safe summary so
+            # Berserker has actual thinking text to stream into its reasoning pane.
+            thinking={"type": "adaptive", "display": "summarized"},
             # Berserker's tools arrive as SDK custom tools (in-process MCP);
             # built-in Claude Code tools stay disabled.
             tools=[],

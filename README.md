@@ -345,7 +345,8 @@ design** — ordinary local tool use runs without nagging. The load-bearing rule
 **fail-closed code gates**, not prompt text:
 
 - **Write-confinement** — writes land in the project dir, a `--allow-write` folder, or
-  the system temp dir; else you're asked (interactive) or it's denied and the agent
+  the system scratch roots (`$TMPDIR`, `/tmp`, and `/mnt/tmp`); else you're asked
+  (interactive) or it's denied and the agent
   pivots (unattended). Enforced for both the file tools **and** `shell`, kernel-level via
   **Landlock** where available. `--slayer` drops confinement (write anywhere, no prompt).
 - **Catastrophic-write floor** — always on, both modes: refuses writes to `/etc /boot
