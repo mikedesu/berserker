@@ -209,6 +209,44 @@ pub fn apply_lineage_defaults(tool_name: &str, args: &Value, agent_id: &str) -> 
     Value::Object(obj)
 }
 
+const KIROKU_PROTOCOL_BEGIN: &str = "<!-- kiroku:protocol:begin -->";
+const KIROKU_PROTOCOL_END: &str = "<!-- kiroku:protocol:end -->";
+
+/// Remove fenced Kiroku protocol blocks (`<!-- kiroku:protocol:begin -->` ...
+/// `<!-- kiroku:protocol:end -->`) from a loaded prompt body when Kiroku tools
+/// are disabled (`--no-kiroku` / `$BERSERKER_NO_KIROKU=1` / binary absent), so
+/// the prompt does not instruct the model to call unavailable `kiroku_*` tools.
+pub fn strip_kiroku_protocol(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    let mut stripped = false;
+    while let Some(start) = rest.find(KIROKU_PROTOCOL_BEGIN) {
+        let after_begin = &rest[start + KIROKU_PROTOCOL_BEGIN.len()..];
+        let Some(end_rel) = after_begin.find(KIROKU_PROTOCOL_END) else {
+            break;
+        };
+        stripped = true;
+        let before = rest[..start].trim_end();
+        if !before.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(before);
+        }
+        rest = after_begin[end_rel + KIROKU_PROTOCOL_END.len()..].trim_start();
+    }
+    if !stripped {
+        return body.to_string();
+    }
+    if !rest.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
 /// Concise system-prompt note injected when Kiroku tools are active. Rendered in
 /// berserker's run-note slot (strictly before the code-owned safety tails).
 pub fn kiroku_note(agent_id: &str, read_only: bool) -> String {
@@ -1059,5 +1097,24 @@ for line in sys.stdin:
         assert_eq!(std::fs::read_to_string(&count_path).unwrap(), "1");
         drop(client);
         std::fs::remove_file(count_path).unwrap();
+    }
+
+    #[test]
+    fn strip_kiroku_protocol_removes_fenced_blocks_cleanly() {
+        let with_block = "Header rules.\n\n<!-- kiroku:protocol:begin -->\n# Kiroku\nCall kiroku_boot.\n<!-- kiroku:protocol:end -->\n\nFooter rules.";
+        assert_eq!(
+            strip_kiroku_protocol(with_block),
+            "Header rules.\n\nFooter rules."
+        );
+
+        let at_end =
+            "Header rules.\n\n<!-- kiroku:protocol:begin -->\nbody\n<!-- kiroku:protocol:end -->\n";
+        assert_eq!(strip_kiroku_protocol(at_end), "Header rules.");
+
+        let unclosed = "Header\n<!-- kiroku:protocol:begin -->\nnever closed";
+        assert_eq!(strip_kiroku_protocol(unclosed), unclosed);
+
+        let plain = "Plain body without markers.";
+        assert_eq!(strip_kiroku_protocol(plain), plain);
     }
 }

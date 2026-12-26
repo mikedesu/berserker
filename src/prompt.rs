@@ -8,6 +8,8 @@
 //! instructions) and restate the engagement doctrine. (This fixes opencode's
 //! gap, where an agent's custom `system` fully replaces the base.)
 
+use std::path::Path;
+
 use crate::provider::{FunctionCall, ToolCall, ToolSpec};
 
 /// Default operating instructions — the editable part of the prompt.
@@ -246,6 +248,70 @@ impl Default for SystemPrompt {
     fn default() -> Self {
         SystemPrompt::new(DEFAULT_BODY)
     }
+}
+
+/// Maximum top-level workspace entries listed in [`workspace_note`].
+pub const MAX_WORKSPACE_ENTRIES: usize = 32;
+
+/// Render the working-directory note injected into the run-note slot before the
+/// code-owned safety tails. Surfaces the exact canonical cwd, a capped sorted
+/// snapshot of top-level non-hidden entries, and a cold-start grounding rule so
+/// local models inspect real workspace files instead of inventing unobserved
+/// paths, ports, or prior steps.
+pub fn workspace_note(workdir: &Path, fresh_session: bool) -> String {
+    let cwd = sanitize_tool_output(&workdir.display().to_string()).replace(['\n', '\t'], " ");
+    let mut lines = vec![
+        "--- WORKSPACE ---".to_string(),
+        format!("Working directory: {cwd}"),
+    ];
+
+    if let Ok(rd) = std::fs::read_dir(workdir) {
+        let mut names: Vec<String> = rd
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let raw = entry.file_name().to_string_lossy().into_owned();
+                if raw.starts_with('.') {
+                    return None;
+                }
+                let clean = sanitize_tool_output(&raw).replace(['\n', '\t'], " ");
+                let clean = clean.trim();
+                if clean.is_empty() {
+                    return None;
+                }
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                Some(if is_dir {
+                    format!("{clean}/")
+                } else {
+                    clean.to_string()
+                })
+            })
+            .collect();
+        names.sort();
+        if !names.is_empty() {
+            let total = names.len();
+            if total > MAX_WORKSPACE_ENTRIES {
+                names.truncate(MAX_WORKSPACE_ENTRIES);
+                names.push(format!("... (+{} more)", total - MAX_WORKSPACE_ENTRIES));
+            }
+            lines.push(format!("Top-level entries: {}", names.join(", ")));
+        }
+    }
+
+    if fresh_session {
+        lines.push(
+            "This is a fresh session: no prior tool calls or target probes have occurred yet. \
+             Inspect the workspace files and ground every claim in real tool output from this \
+             session before assuming any URLs, ports, endpoints, or task details."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "Inspect the workspace files and ground every claim in real tool output from this \
+             session before assuming any URLs, ports, endpoints, or task details."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
 }
 
 /// Strip control characters (except tab and newline) from ingested tool output,
@@ -510,5 +576,37 @@ mod tests {
         let rm = prompt_diff("a\nb", "a");
         assert!(rm.contains(" a"));
         assert!(rm.contains("-b"));
+    }
+
+    #[test]
+    fn workspace_note_lists_sorted_entries_skips_hidden_and_caps() {
+        let dir = std::env::temp_dir().join(format!("bsk-ws-note-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("BRIEF.md"), "hi").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "hi").unwrap();
+        std::fs::write(dir.join(".hidden"), "skip").unwrap();
+
+        let note = workspace_note(&dir, true);
+        assert!(note.contains("--- WORKSPACE ---"));
+        assert!(note.contains(&format!("Working directory: {}", dir.display())));
+        assert!(note.contains("Top-level entries: AGENTS.md, BRIEF.md, sub/"));
+        assert!(!note.contains(".hidden"));
+        assert!(note.contains("This is a fresh session: no prior tool calls"));
+
+        let resumed = workspace_note(&dir, false);
+        assert!(!resumed.contains("This is a fresh session"));
+        assert!(resumed.contains("Inspect the workspace files and ground every claim"));
+
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), "x").unwrap();
+        }
+        let capped = workspace_note(&dir, true);
+        assert!(capped.contains("... (+11 more)"), "{capped}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Missing dir degrades gracefully without Top-level entries line.
+        let missing = workspace_note(&dir, true);
+        assert!(missing.contains("--- WORKSPACE ---"));
+        assert!(!missing.contains("Top-level entries:"));
     }
 }

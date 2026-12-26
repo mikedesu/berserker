@@ -59,6 +59,7 @@ use berserker::tools::grep::GrepTool;
 use berserker::tools::http::{HttpFetchTool, RateDial, SetRateTool};
 use berserker::tools::kiroku::{
     KirokuClient, discover_kiroku_bin, kiroku_note, register_kiroku_tools, resolve_kiroku_agent_id,
+    strip_kiroku_protocol,
 };
 use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
@@ -852,6 +853,9 @@ async fn run_agent_repl(
     if let Some((_, id, _)) = &persist {
         provider.set_session_id(id);
     }
+    let fresh_session = persist
+        .as_ref()
+        .is_none_or(|(_, _, persisted)| *persisted == 0);
     let (mut agent, _) = build_agent(
         provider,
         cfg,
@@ -865,6 +869,7 @@ async fn run_agent_repl(
             park: None,
             skills: discovered,
             telegram,
+            fresh_session,
         },
     )?;
 
@@ -1193,6 +1198,9 @@ async fn run_agent(
     } else {
         (None, None)
     };
+    let fresh_session = persist
+        .as_ref()
+        .is_none_or(|(_, _, persisted)| *persisted == 0);
     let (mut agent, project_note) = build_agent(
         provider,
         cfg,
@@ -1206,6 +1214,7 @@ async fn run_agent(
             park: None, // interactive run/resume: operator present, no PARK handoff
             skills: discovered.clone(),
             telegram,
+            fresh_session,
         },
     )?;
 
@@ -1419,6 +1428,10 @@ struct AgentBuild {
     /// operator-channel tools are registered and the telegram note is appended; `None`
     /// ⇒ Telegram is disabled or the relay was unreachable at startup.
     telegram: Option<Arc<TgClient>>,
+    /// True for a brand-new session (zero persisted prior turns), false when resuming
+    /// an existing transcript. Controls whether the workspace note includes the
+    /// cold-start fresh-session grounding line.
+    fresh_session: bool,
 }
 
 /// What the `park` tool needs: the session store + the session id it records
@@ -1596,6 +1609,7 @@ fn build_agent(
         park,
         skills,
         telegram,
+        fresh_session,
     } = build;
     // Resolve the workspace + writable area up front: the shell sandbox (below) and
     // the engagement policy share them. `workdir` is the canonicalized cwd.
@@ -1745,7 +1759,7 @@ fn build_agent(
              shell) and retune its own --rate. Catastrophic floor + VPN block stay on."
         );
     }
-    let policy = EngagementPolicy::new(workdir)
+    let policy = EngagementPolicy::new(workdir.clone())
         .blocking_outward(block_outward)
         .allow_roots(allow_roots)
         .slayer(cfg.slayer)
@@ -1770,7 +1784,13 @@ fn build_agent(
 
     // Editable body (BERSERKER.md) + persistent memory (memory/*.md), read fresh
     // each run and injected between the body and the code-owned safety tails.
-    let (body, mem) = load_prompt_layers();
+    // When Kiroku is disabled (`--no-kiroku` / binary absent), strip any synced
+    // `<!-- kiroku:protocol:begin -->...<!-- kiroku:protocol:end -->` block from
+    // the body so the prompt does not instruct the model to call absent tools.
+    let (mut body, mem) = load_prompt_layers();
+    if kiroku_agent_id.is_none() {
+        body = strip_kiroku_protocol(&body);
+    }
     // Project-context files (working-dir BERSERKER.md/AGENTS.md/CLAUDE.md), injected as
     // untrusted DATA (prompt::PROJECT_CONTEXT_HEADER). cwd-only — no ancestor walk. Off
     // when `--no-project-context` / `[prompt].project_context` / env disables it.
@@ -1799,11 +1819,14 @@ fn build_agent(
         }
         None => (None, None),
     };
-    // Compose the run-mode note(s): the loop/hunt note (if any) plus the telegram
-    // operator-channel etiquette (when the `tg_*` tools are live). Both share the one
-    // `with_loop_note` slot, which renders after memory and before the safety tails.
+    // Compose the run-mode note(s): workspace path + top-level entries + cold-start
+    // grounding note (so local models always know their exact cwd and inspect real
+    // files before assuming targets), the loop/hunt note (if any), the telegram
+    // operator-channel etiquette, and Kiroku lineage instructions.
+    // All share the one `with_loop_note` slot, rendered before the safety tails.
     let run_note = {
         let mut parts: Vec<String> = Vec::new();
+        parts.push(berserker::prompt::workspace_note(&workdir, fresh_session));
         if let Some(n) = loop_note {
             parts.push(n);
         }
@@ -1813,7 +1836,7 @@ fn build_agent(
         if let Some(agent_id) = kiroku_agent_id.as_deref() {
             parts.push(kiroku_note(agent_id, read_only));
         }
-        (!parts.is_empty()).then(|| parts.join("\n\n"))
+        Some(parts.join("\n\n"))
     };
     agent = agent.with_system(
         berserker::prompt::SystemPrompt::new(body)
@@ -1995,6 +2018,7 @@ async fn run_loop_with_store(
             }),
             skills: discovered.clone(),
             telegram,
+            fresh_session: true,
         },
     )?;
     let agent = agent.with_recorder(recorder.clone());
@@ -2513,6 +2537,7 @@ async fn run_hunt_with_store(
             }),
             skills: discovered.clone(),
             telegram,
+            fresh_session: true,
         },
     )?;
     let agent = agent.with_recorder(recorder.clone());
@@ -4465,6 +4490,7 @@ mod tests {
                 park: None,
                 skills: Vec::new(),
                 telegram: None,
+                fresh_session: true,
             },
         )
         .unwrap();
@@ -4487,6 +4513,7 @@ mod tests {
                 park: None,
                 skills: Vec::new(),
                 telegram: None,
+                fresh_session: true,
             },
         )
         .unwrap();
@@ -4559,6 +4586,7 @@ mod tests {
                 park: None,
                 skills: Vec::new(),
                 telegram: None,
+                fresh_session: true,
             },
         )
         .unwrap();
@@ -4594,6 +4622,7 @@ mod tests {
                 park: None,
                 skills: Vec::new(),
                 telegram: None,
+                fresh_session: true,
             },
         )
         .unwrap();
@@ -4665,6 +4694,7 @@ mod tests {
                 park: None,
                 skills: Vec::new(),
                 telegram: None,
+                fresh_session: true,
             },
         )
         .unwrap();
