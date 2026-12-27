@@ -3,6 +3,11 @@ name = "berserker"
 version = "0.1.0"
 edition = "2024"
 description = "evildojo autonomous bug-bounty harness — provider-agnostic, DeepSeek-first"
+license = "AGPL-3.0-only"
+readme = "README.md"
+homepage = "https://evildojo.com"
+keywords = ["security", "bug-bounty", "agent", "llm", "tui"]
+categories = ["command-line-utilities", "development-tools"]
 publish = false
 
 [[bin]]

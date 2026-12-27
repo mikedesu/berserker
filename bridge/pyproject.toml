@@ -7,6 +7,7 @@ name = "berserker-bridge"
 version = "0.1.0"
 description = "Claude Agent SDK sidecar for berserker's Mythos provider"
 readme = "README.md"
+license = "AGPL-3.0-only"
 requires-python = ">=3.10"
 dependencies = [
     "claude-agent-sdk>=0.2.180,<0.3",
