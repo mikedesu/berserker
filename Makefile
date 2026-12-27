@@ -4,7 +4,7 @@ AUTH_HELPER := bsk-mythos-auth
 PREFIX ?= $(HOME)/.local
 BRIDGE_DEST := $(PREFIX)/share/berserker/bridge
 
-.PHONY: build release run test test-auth-helper lint fmt fmt-check check install install-bridge install-auth-helper clean
+.PHONY: build release run test test-auth-helper test-bridge lint fmt fmt-check check install install-bridge install-auth-helper clean
 
 build:
 	cargo build
@@ -23,8 +23,11 @@ test-auth-helper:
 	bash -n scripts/bsk-mythos-auth scripts/test-bsk-mythos-auth.sh
 	bash scripts/test-bsk-mythos-auth.sh
 
+test-bridge:
+	cd bridge && uv run --frozen pytest -q
+
 lint:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 fmt:
 	cargo fmt
@@ -33,7 +36,7 @@ fmt-check:
 	cargo fmt --check
 
 # Everything CI should enforce.
-check: fmt-check lint test test-auth-helper
+check: fmt-check lint test test-auth-helper test-bridge
 
 install-bridge:
 	@command -v uv >/dev/null 2>&1 || { \

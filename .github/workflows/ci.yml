@@ -51,7 +51,4 @@ jobs:
         run: make test-auth-helper
 
       - name: Python bridge tests
-        working-directory: bridge
-        env:
-          PYTHONPATH: src
-        run: uv run --frozen --with pytest pytest -q
+        run: make test-bridge
