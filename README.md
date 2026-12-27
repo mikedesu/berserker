@@ -82,8 +82,13 @@ berserker --llama --model qwen4-sec-v7 --context-window 1048576
 The llama profile uses native OpenAI-format tools, parallel calls, and streamed reasoning
 by default. Use `--prompted` only for a custom chat template without native tool support.
 Reasoning budgets stay under the llama-server launcher's control; Berserker does not send
-`reasoning_effort` to this profile. No API key is required unless the server was launched
-with authentication, in which case set `BERSERKER_API_KEY`.
+`reasoning_effort` to this profile. Historical `reasoning_content` is kept locally in the
+TUI, `--log`, and SQLite `sessions.db` while omitted on the wire to prevent KV bloat and
+multi-turn hesitation drift. Compaction keeps the active tool schema alongside
+`tool_choice: "none"` and folds from the live tail so `llama.cpp` preserves its token-0
+`<tools>` prefix and hybrid GDN state. Bare `berserker --llama` sessions auto-persist and
+can be resumed with `berserker --llama resume <id>`. No API key is required unless the
+server was launched with authentication, in which case set `BERSERKER_API_KEY`.
 
 ### Mythos setup
 
@@ -194,9 +199,19 @@ berserker --redacted                  # interactive, redacted livestream mode
 ```
 
 In an interactive TUI session, type `/` for the command palette (`/help`, `/login`,
-`/skills`, `/goal <text>` to start a hunt in-session, `/clear`, `/quit`). Submitting
-`/skills` opens a skills-only browser: type to filter, use Up/Down to navigate, Enter
-to invoke, Tab to complete, and Escape to close. Quit with a double Ctrl-C or `/quit`.
+`/goal <text>` to start a goal-driven hunt in-session, `/loop <dur> <task>` to loop a task
+for a duration, `/compact` to fold context on demand, `/schedule` to manage scheduled jobs,
+`/skills`, `/clear`, `/quit`). Submitting `/skills` opens a skills-only browser: type to
+filter, use Up/Down to navigate, Enter to invoke, Tab to complete, and Escape to close.
+Quit with a double Ctrl-C or `/quit`.
+During manual `/compact`, the input box stays interactive so you can queue typed follow-ups
+that drain automatically once compaction settles; the model-callable `compact` and
+`context_usage` tools expose the same machinery (including over Telegram), with a 50%
+window-occupancy floor guarding against premature model-initiated self-compaction on known
+windows.
+In interactive `run`/`resume` TUI sessions (including bare launches), writes outside the
+workspace trigger an inline `y`/`n` approval popup that whitelists the exact path for the
+session; unattended `loop`/`hunt` runs stay fail-closed.
 Outside the command palette, Up/Down recall submitted operator messages while the input
 is idle. They never become conversation-scroll keys during a streamed response;
 PgUp/PgDn scroll the conversation in every mode.
@@ -239,8 +254,9 @@ the partial turn, visibly injects a continuation, and retries up to three times.
 the provider still cannot settle, the run fails with an explicit stall error instead
 of quietly going idle. The same liveness rule applies immediately after compaction.
 
-`berserker --mythos` opens an automatically saved full-tool agent session. Find its
-ID with `berserker sessions` and reopen it with `berserker --mythos resume <id>`.
+Bare interactive sessions on `--deepseek`, `--llama`, and `--mythos` save automatically.
+Find an ID with `berserker sessions` and reopen it with `berserker resume <id>` (or the
+matching profile flag, e.g. `berserker --mythos resume <id>`).
 Use `--no-tui` for the full-tool plain REPL. During a reply, Ctrl-C cancels
 immediately. In the TUI, press Esc twice within two seconds to cancel. Context
 budgeting and compaction are managed by the Rust agent. [Bridge setup](bridge/README.md)
@@ -292,6 +308,8 @@ summary.
 | `parked` | List operator-handoff (PARK) items. |
 | `findings [session]` | List banked findings + the quality-gate verdict. |
 | `prompt log\|show\|diff\|save\|revert\|path` | Versioned editable system-prompt body (`BERSERKER.md`). |
+| `schedule add\|list\|rm\|run` | Arm one-shot (`--at`), interval (`--every`), or 5-field UTC cron (`--cron`) jobs for `hunt`/`loop`/`run`, and run the foreground scheduler daemon (`--tick`). |
+| `spend [--session <id>] [--all]` | Show the offline spend ledger (current UTC month by default). |
 | `sandbox` | Diagnose the shell write-sandbox (Landlock availability + writable set). |
 
 Budgets for `loop`/`hunt`: `--max-iterations`, `--max-wall 30m`, `--deadline <RFC3339>`,
@@ -306,7 +324,8 @@ Resolution precedence is **CLI flag > env var > config file > profile default**.
 files live under `~/.config/berserker/` (override the dir with `$BERSERKER_CONFIG_DIR`).
 Nothing is created for you.
 
-- **`config.toml`** — optional (`$BERSERKER_CONFIG` overrides the path):
+- **`config.toml`** (optional; `$BERSERKER_CONFIG` overrides the path; see
+  [config.example.toml](config.example.toml) for all keys):
 
   ```toml
   [provider]
@@ -321,22 +340,47 @@ Nothing is created for you.
   handle  = "your-handle"     # sent as the X-Bug-Bounty self-ID header to targets
   rate    = 6                 # http_fetch requests/second per host (0 = unlimited)
 
+  [prompt]
+  project_context = true      # load cwd BERSERKER.md / AGENTS.md / CLAUDE.md as DATA
+
+  [kiroku]
+  enabled = true              # auto-enabled when the kiroku binary is installed
+
   [telegram]
   inbound   = true            # enable the inbound-steering poller (see below)
   poll_secs = 30
-
-  [theme]
-  palette = "colorblind"      # evildojo | colorblind
   ```
 
-- **`BERSERKER.md`** — the editable system-prompt body (CLAUDE.md-style), read fresh each
+- **`BERSERKER.md`** (the editable system-prompt body, CLAUDE.md-style), read fresh each
   run. Versioned in SQLite (`berserker prompt …`). Code-owned safety tails are always
   appended last and cannot be overridden.
-- **`memory/*.md`** — operator notes injected into the prompt; the agent can append with
+- **Working-directory project context & workspace grounding:** By default, `berserker`
+  loads `BERSERKER.md`, `AGENTS.md`, and `CLAUDE.md` from the current directory only (no
+  ancestor walk, canonical-symlink deduped) and injects them behind an untrusted-DATA
+  header so a cloned target repository cannot override safety rules (disable with
+  `--no-project-context` / `$BERSERKER_NO_PROJECT_CONTEXT`). Every run also appends a
+  code-owned `--- WORKSPACE ---` note with the canonical working directory, a capped
+  sorted snapshot of top-level non-hidden entries, and a fresh-session cold-start
+  grounding line (omitted on `resume`).
+- **`memory/*.md`** (operator notes injected into the prompt); the agent can append with
   the `remember` tool (on by default; `--no-remember` to disable).
-- **`theme.toml`** — colors + glyphs (see Theming).
+- **`theme.toml`** (colors + glyphs; see Theming below; `[theme]` is read from
+  `theme.toml`, not `config.toml`).
 
 API keys come from the environment only.
+
+## Kiroku Multi-Lineage Memory
+
+When the local `kiroku` binary is installed, `berserker` automatically registers the
+`kiroku_*` autobiographical memory tools through its Rust `ToolRegistry` (shared across
+DeepSeek, Mythos, and local `llama.cpp` models), infers a lineage ID from the active model
+(override via `--kiroku-agent <ID>`, `$KIROKU_AGENT_ID`, or `[kiroku].agent_id`), recovers
+once from transient pre-delivery daemon disconnects, and re-prompts `kiroku_boot` after
+context compaction. Under `--read-only`, only read/search Kiroku tools are exposed.
+Disable Kiroku for blind benchmarks or isolated sessions with `--no-kiroku`,
+`$BERSERKER_NO_KIROKU=1`, or `[kiroku].enabled = false`; when disabled, `berserker` also
+strips any synced `<!-- kiroku:protocol:begin -->...<!-- kiroku:protocol:end -->` block
+from `BERSERKER.md` so the prompt never asks for unavailable tools.
 
 ## Safety doctrine
 
@@ -429,12 +473,17 @@ modifiers = ["bold"]
 ## Development
 
 ```sh
-make check      # fmt-check + clippy -D warnings + tests
-make build | release | test | lint | fmt | run ARGS='…'
+make check      # fmt-check + clippy (--all-targets --all-features -D warnings) + Rust tests + auth-helper + bridge pytest
+make build | release | test | test-auth-helper | test-bridge | lint | fmt | run ARGS='…'
 ```
 
 Tests land with the code; the redactor and the authorization/PARK gate are the
 load-bearing safety surfaces and carry the most tests.
+
+## Security & License
+
+- Security boundaries and private vulnerability reporting: [SECURITY.md](SECURITY.md)
+- License: [GNU AGPL v3.0](LICENSE) (`AGPL-3.0-only`)
 
 ---
 
