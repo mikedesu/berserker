@@ -1,0 +1,51 @@
+# Example berserker configuration (~/.config/berserker/config.toml)
+# Override location with $BERSERKER_CONFIG or $BERSERKER_CONFIG_DIR.
+# Precedence: CLI flag > environment variable > config.toml > profile default.
+#
+# API keys belong in the environment only (DEEPSEEK_API_KEY, OPENROUTER_API_KEY,
+# OPENAI_API_KEY, or BERSERKER_API_KEY). Never commit config.toml with secrets.
+# Theme settings live separately in ~/.config/berserker/theme.toml.
+
+[provider]
+# profile = "deepseek"        # deepseek | openrouter | openai | local | llama | mythos
+# model = "deepseek-flash"    # omit for --llama to auto-discover from /v1/models
+# base_url = "https://api.deepseek.com"
+# effort = "max"              # DeepSeek default: max; Mythos default: high
+# context_window = 1048576    # 0 = unknown (auto-compaction disabled)
+# compact_at = 800000         # 0 = fold only at the context ceiling
+# workspace_id = "wrkspc_..." # Mythos only (or $ANTHROPIC_WORKSPACE_ID)
+# max_cost_usd = 50.0         # Mythos per-run USD cap (0 disables)
+# monthly_cap_usd = 100.0     # Mythos UTC monthly budget cap
+
+[agent]
+# max_tool_rounds = 400       # per-run tool-bearing turn cap; 0 = unlimited
+
+[engagement]
+# scope = ["target.example", "*.target.example"]  # advisory redaction seeds
+# handle = "your-handle"      # sent via self-ID header when configured
+# header = "X-Bug-Bounty"     # self-ID header name
+# rate = 6.0                  # http_fetch requests/second per host (0 = unlimited)
+# allow_write = ["/work/scratch"]
+# slayer = false              # true disables write confinement (catastrophic floor stays on)
+
+[skills]
+# dirs = ["/path/to/skills"]  # directories containing SKILL.md runbooks
+
+[prompt]
+# project_context = true      # load cwd BERSERKER.md / AGENTS.md / CLAUDE.md as untrusted DATA
+
+[kiroku]
+# enabled = true              # auto-enabled when the kiroku binary is installed
+# bin = "kiroku"
+# agent_id = "deepseek"       # optional explicit lineage override
+
+[telegram]
+# enabled = true              # uses local telegrambot relay (berserker holds no bot token)
+# url = "http://127.0.0.1:5000"
+# channel = "berserker"
+# inbound = false             # opt-in background polling for operator steering
+# poll_secs = 30
+
+[agent_bbs]
+# endpoint = "127.0.0.1:8008" # opt-in multi-agent coordination board
+# user = "berserker"
