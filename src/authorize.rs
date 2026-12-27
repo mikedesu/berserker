@@ -2397,7 +2397,7 @@ EOF"#),
     }
 
     #[test]
-    fn live_python_heredoc_false_positive_is_regressed_verbatim() {
+    fn python_heredoc_false_positive_is_regressed() {
         let command = r###"cd /home/alice/engagements/acme && python3 - <<'EOF'
 p = "poc/case-01/probe.sh"; s = open(p).read()
 s = s.replace('M="$1"; P="$2"; B="$3"; shift 3 2>/dev/null', 'M="$1"; P="$2"; B="${3:-}"; if [ $# -ge 3 ]; then shift 3; else shift 2; fi')
@@ -2410,13 +2410,11 @@ A=poc/case-01/probe.sh; Z=00000000-0000-0000-0000-000000000000
             shell_write_targets(command),
             vec!["poc/case-01/resp/01-get-matrix.txt".to_string()]
         );
-        let decision = EngagementPolicy::new(PathBuf::from(
-            "/home/alice/engagements/acme",
-        ))
-        .authorize(&Invocation {
-            tool: "shell",
-            args: &json!({ "command": command }),
-        });
+        let decision = EngagementPolicy::new(PathBuf::from("/home/alice/engagements/acme"))
+            .authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": command }),
+            });
         assert_eq!(decision.effect, Effect::Allow);
     }
 
@@ -2438,8 +2436,8 @@ A=poc/case-01/probe.sh; Z=00000000-0000-0000-0000-000000000000
     }
 
     #[test]
-    fn live_cwd_redirect_false_positive_is_regressed_without_execution() {
-        // Exact persisted D9l tool input. It is parser-only test data: no shell,
+    fn cwd_redirect_false_positive_is_regressed_without_execution() {
+        // Synthetic equivalent of the D9l tool input. Parser-only test data: no shell,
         // `gh`, Python, filesystem probe, or network request is ever dispatched.
         let command = r###"cd /home/alice/engagements/acme/poc/case-02/repo-audit && umask 077 && gh api 'repos/example-org/sample-repo/git/trees/main?recursive=1' > tree.json 2>../gh.err; python3 -I - <<'EOF'
 import json
@@ -2455,19 +2453,13 @@ for c in d: print("  ",c["sha"][:10],c["commit"]["author"]["date"]," ".join(c["c
 EOF"###;
         let workspace = "/home/alice/engagements/acme";
         let paths = known_shell_write_paths(command, workspace);
-        let gh_dir = PathBuf::from(
-            "/home/alice/engagements/acme/poc/case-02/repo-audit",
-        );
-        let session_dir =
-            PathBuf::from("/home/alice/engagements/acme/poc/case-02");
+        let audit_dir = PathBuf::from("/home/alice/engagements/acme/poc/case-02/repo-audit");
+        let case_dir = PathBuf::from("/home/alice/engagements/acme/poc/case-02");
         assert!(
-            paths.contains(&gh_dir.join("tree.json")),
+            paths.contains(&audit_dir.join("tree.json")),
             "paths: {paths:?}"
         );
-        assert!(
-            paths.contains(&session_dir.join("gh.err")),
-            "paths: {paths:?}"
-        );
+        assert!(paths.contains(&case_dir.join("gh.err")), "paths: {paths:?}");
 
         let decision = EngagementPolicy::new(PathBuf::from(workspace))
             .shell_sandbox_active(true)
@@ -2568,8 +2560,8 @@ EOF"###;
     }
 
     #[test]
-    fn live_rm_false_positive_is_regressed_verbatim_without_execution() {
-        // Captured from the persisted assistant tool call that motivated D9k.
+    fn compound_rm_false_positive_is_regressed_without_execution() {
+        // Synthetic equivalent of the compound command that motivated D9k.
         // This string is policy-parser input only; the test never dispatches it.
         let command = r###"cd /tmp/rns-fix && rm -rf new-all && ./runall.sh new-all python3 /home/alice/tools/triage/scripts/rank.py; awk '{print $1}' new-all/_exit.txt | sort | uniq -c; cat new-all/*.err | sort | uniq -c; echo "--- candidate-kind counts: before -> after (all programs)"; for k in 'SUBMIT (verified live)' 'RE-VERIFY LIVE NOW' 'Shelved draft' 'Disclosure-shape draft' 'Resume in-progress (proven)' 'Resume in-progress:' 'Queued to-do' 'Operator-gated item' 'Blocked item' 'Re-hunt action item' 'Dead action item'; do printf '%-30s %5s -> %5s\n' "$k" "$(cat base-all/*.txt | grep -c "^\[.\] \[[ 0-9]*\] $k")" "$(cat new-all/*.txt | grep -c "^\[.\] \[[ 0-9]*\] $k")"; done; echo "--- 'Unblock:' / operator decision usage in open [ ]/[~] first lines, corpus-wide"; grep -rhoiE '^\s*[-*]\s*\[[ ~]\].*' /home/alice/engagements/*/action-items.md /home/alice/engagements/*/plan/action-items.md 2>/dev/null | grep -ioE 'unblock\s*:|operator[- ](decision|determination|gated|browser|unlock|console|run)\b|\(operator\)' | tr 'A-Z' 'a-z' | sort | uniq -c"###;
 

@@ -2128,7 +2128,7 @@ Slice 7d below. The native provider (Slice 7d) is ON HOLD.** Reason: no direct H
 Mythos. With the Claude Code login key, `POST /v1/messages` returns HTTP 429 `rate_limit_error`
 ("Error") with no `retry-after` and no rate-limit headers, with or without the workspace header,
 while the model lookup succeeds. The same key works through the Agent SDK
-(`the standalone SDK spike`), which is the only path proven to bill the promo credit. The
+(the standalone SDK spike), which is the only path proven to bill promotional credit. The
 operator delegated the choice (2026-11-18), Claude chose the bridge, and the operator confirmed it
 as the main plan, skipping further native probing. Slice 7d stays as reference
 and comes back only if some credential is shown to reach Mythos over raw HTTP.
@@ -2160,9 +2160,9 @@ coverage; the remaining Slice 7e-vi gate is the capped operator-run real-bounty 
 
 **Slice 7d — Anthropic / Mythos provider (the first non-OpenAI-compatible backend).**
 *(Planned 2026-11-18; plan-first — inspect before code.)* **Context:** the operator's
-`the standalone SDK spike` (committed `8a4a4c0`) proved **Claude Mythos 5.2** runs
-through the Claude Agent SDK, billed to a **promotional evaluation credit** (Console-verified: promo
-balance moved, paid balance untouched). Mythos = the same model as Fable 5.2 **minus the
+the standalone SDK spike (committed `8a4a4c0`) proved **Claude Mythos 5.2** runs
+through the Claude Agent SDK, billed to promotional evaluation credit (Console-verified:
+promotional balance moved, paid balance untouched). Mythos = the same model as Fable 5.2 **minus the
 dual-use safety measures** (approved-org only) → the ideal brain for berserker's §1 anti-refusal
 thesis, and the free credit answers the §2 cost constraint that made DeepSeek the default.
 **The hard-won auth recipe (from that harness):** the plain env `ANTHROPIC_API_KEY` reaches the
@@ -2213,7 +2213,7 @@ first today, `config.rs:237`) must not silently apply to it.
    opaque per-message provider payload (7d-iii).
 2. **Prompt caching is not optional at these prices.** $8 in / $40 out per MTok; cache read $0.20;
    5-minute cache write $10 (1-hour $16); 512-token minimum. A 200k-token context costs $1.60 per
-   turn uncached and about $0.04 cached — the difference between the evaluation credit lasting one hunt
+   turn uncached and about $0.04 cached — the difference between an evaluation credit lasting one hunt
    or dozens. Anthropic's `usage.input_tokens` is the **uncached remainder only**: total prompt =
    `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`.
 3. **Request surface.** `anthropic-version: 2026-10-21` (current; every reference example uses it).
@@ -2467,14 +2467,14 @@ gates, the TUI, redaction, sessions, Telegram, and the loop/goal/hunt orchestrat
 the berserker process:** the sidecar registers berserker's tool list with the SDK as custom tools
 whose handlers only forward the call over the pipe; berserker runs it through the existing
 `decide` → `execute_one` path and sends the result back. All SDK built-in tools are disabled, so
-nothing bypasses the gates. **Auth is the proven recipe** from `sdk-spike/src/
-agent_sdk_harness/repl.py`: remove `ANTHROPIC_API_KEY` from the sidecar's environment so the SDK
+nothing bypasses the gates. **Auth is the proven recipe** from the standalone SDK
+spike: remove `ANTHROPIC_API_KEY` from the sidecar's environment so the SDK
 uses the Claude Code login key, and pass `anthropic-workspace-id` through `ANTHROPIC_CUSTOM_HEADERS`.
 **The workspace id is configuration, never hardcoded in a tracked file:** `[provider] workspace_id`
 or an environment variable, defaulting to the `workspace_id` in
 `~/.config/anthropic/configs/default.json`.
-**Do not guess SDK names** — read the installed package (`the installed SDK package`) and its docs
-first; only the calls used in `repl.py` are verified.
+**Do not guess SDK names** — read the installed SDK package and its docs
+first; only the verified SDK calls are used.
 
   **Slice 7e-i — sidecar + protocol, text only.** Runnable: `berserker --mythos chat "hi"` streams
   a Mythos answer through the sidecar.
@@ -3111,7 +3111,7 @@ first; only the calls used in `repl.py` are verified.
   **7e-vi-d9d - live in-flight Mythos cost estimate - ✅ DONE (2026-11-21).** The
   d8 context repair passed its live acceptance test: the footer's context numerator and percentage
   now move with each top-level Mythos response. The adjacent dollar value does not move at the same
-  cadence. Journal run `00000000-0000-0000-0000-000000000001` recorded repeated authoritative
+  cadence. A live diagnostic journal run recorded repeated authoritative
   `context` events as the active work context grew from 9,483 to 58,336 tokens, but every intermediate
   tool boundary had `usage_present=false` and `cost_present=false`. This matches the bridge code:
   `AssistantMessage.usage` currently produces only a context event, while aggregate usage and exact
@@ -3181,8 +3181,7 @@ first; only the calls used in `repl.py` are verified.
 
   **7e-vi-d9f - quote/heredoc-aware shell write-target detection - ✅ DONE
   (2026-11-24).** Live acceptance found a second false positive in the catastrophic-write floor.
-  In diagnostic run `00000000-0000-0000-0000-000000000002`, session
-  `00000000-0000-0000-0000-000000000003`, tool round 25 was rejected at 0 ms as a protected
+  In a live diagnostic session, tool round 25 was rejected at 0 ms as a protected
   device write. The command was editing an in-workspace shell script from a Python heredoc; the
   only `/dev` text was inert source data inside
   `s.replace('... shift 3 2>/dev/null', '...')`. Its real destinations were
@@ -3225,10 +3224,8 @@ first; only the calls used in `repl.py` are verified.
   clean. No live model call was performed.
 
   **7e-vi-d9g - Mythos authentication-expiry recovery and local `/login` interception - ✅ DONE
-  (implemented 2026-11-26; committed 2026-11-27).** Live use hit an expired/invalid Claude Code Console credential in
-  diagnostic run
-  `00000000-0000-0000-0000-000000000004`, session
-  `00000000-0000-0000-0000-000000000005`. The SDK connected and initialized, then returned
+  (implemented 2026-11-26; committed 2026-11-27).** Live use hit an expired/invalid Claude Code Console credential in a
+  live diagnostic session. The SDK connected and initialized, then returned
   `Not logged in · Please run /login` as an error result with zero tokens and `$0.00`. Berserker
   surfaced it as a generic Mythos stream error. Because `/login` is a Claude Code UI command but is
   not a Berserker command, the operator's next `/login` line was sent to Mythos as a normal user
@@ -3325,9 +3322,8 @@ first; only the calls used in `repl.py` are verified.
   checksum verification, and diff checks are clean. No live or paid model call was made.
 
   **7e-vi-d9j - truthful live context/I/O accounting and SDK-response deduplication - ✅ DONE
-  (committed as `5b94861`, installed, 2026-11-27).** Live acceptance in diagnostic run
-  `00000000-0000-0000-0000-000000000006`, session
-  `00000000-0000-0000-0000-000000000007`, showed a stable/rising context total beside an
+  (committed as `5b94861`, installed, 2026-11-27).** Live acceptance in a diagnostic session
+  showed a stable/rising context total beside an
   apparently random output count: for example, successive top-level Mythos responses reported
   `28 -> 3 -> 2 -> 7` output tokens while the provider-measured context reached `113234` tokens.
   The arithmetic is valid for one API response, but the footer contract is not: an
@@ -3418,16 +3414,13 @@ first; only the calls used in `repl.py` are verified.
   clean. No captured command, live hunt, or paid model call was executed.
 
   **7e-vi-d9l - cwd-aware shell write-target authorization - ✅ COMPLETE
-  (2026-11-28; live acceptance pending).** Live acceptance found another shell-policy false positive in
-  diagnostic run `00000000-0000-0000-0000-000000000008`, session
-  `00000000-0000-0000-0000-000000000009`, correlation
-  `00000000-0000-0000-0000-00000000000a`, tool round 30, call fingerprint
-  `sha256:0000000000000000`. The journal recorded a policy block in 0 ms, before the shell or
-  Landlock child ran. The persisted call began by changing directory to
+  (2026-11-28; live acceptance pending).** Live acceptance found another shell-policy false positive at
+  tool round 30 of a diagnostic session. The journal recorded a policy block in 0 ms, before the shell or
+  Landlock child ran. The call began by changing directory to
   `/home/alice/engagements/acme/poc/case-02/repo-audit`, then ran
   `gh api ... > tree.json 2>../gh.err` (and a second equivalent redirect later in the compound
   command). The shell would resolve that stderr target to
-  ` .../acme/poc/case-02/gh.err`, inside the workspace. The policy instead reported
+  `.../acme/poc/case-02/gh.err`, inside the workspace. The policy instead reported
   `/home/alice/engagements/gh.err`, outside the workspace.
 
   Root cause at failure time: D9f/D9k's lexer correctly recognized `../gh.err` as a real redirect,
@@ -3493,7 +3486,7 @@ first; only the calls used in `repl.py` are verified.
   posture, and the catastrophic floor still evaluates every known/conditional path. A configured
   shell now also fails closed if Landlock disappears between startup and dispatch.
 
-  The exact persisted D9l command is parser-only regression data: under the reported active-Landlock
+  The synthetic D9l regression command is parser-only test data: under the reported active-Landlock
   posture it allows, with `tree.json` under `repo-audit` and `../gh.err` under `case-02`; its
   real later `cd`-failure branch still asks on the parser-only fallback. Mirrored tests cover an
   outside cwd, `/etc` in default/slayer, a protected conditional branch, relative chained `cd`,

@@ -1,6 +1,6 @@
 # Prior art — ARTEX
 
-A read-only study of **ARTEX** (`local checkout`) to inform berserker.
+A read-only study of **ARTEX** (local checkout) to inform berserker.
 Anchors are `path:line` **into the ARTEX tree**, for when we want to open a
 specific mechanism. Nothing here is berserker code.
 

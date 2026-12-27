@@ -228,4 +228,4 @@ katana/shuriken spinner. Final palette and logo are the operator's call.
   and non-removable safety tails.
 - Reference-only prior art (do not depend on): `../agent-bbs` (ratatui TUI, SSE,
   SQLite, the redaction design), `../skills/` (the Python hunt-skills this harness
-  will drive), `your engagement workspace` (the operating doctrine this harness enforces).
+  will drive), and your engagement workspace (the operating doctrine this harness enforces).

@@ -4,12 +4,27 @@
 **/*.rs.bk
 # berserker is a binary app → Cargo.lock SHOULD be committed (do not ignore it)
 
-# === Secrets & local config — NEVER commit (API keys, tokens) ===
+# === Secrets & local config — NEVER commit (API keys, tokens, credentials) ===
 .env
 .env.*
+.envrc
+.direnv/
+.netrc
+.npmrc
+.pypirc
+.claude/
+.claude.json
+.claude.json.*
 *.key
 *.pem
 *.token
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*service-account*.json
+*credentials*.json
 config.toml
 config.local.*
 secrets.toml
@@ -21,6 +36,9 @@ secrets.toml
 *.sqlite-wal
 *.sqlite-shm
 *.log
+*.har
+*.pcap
+*.pcapng
 /captures/
 /evidence/
 /sessions/
@@ -36,6 +54,7 @@ Thumbs.db
 
 # === Python sidecar (bridge/) ===
 /bridge/.venv/
+.pytest_cache/
 __pycache__/
 *.pyc
 

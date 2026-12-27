@@ -20,8 +20,7 @@ which prove reasoning occurred but contain no text for Berserker to render.
 ## Authentication
 
 The sidecar uses the credential stored by Claude Code, not `ANTHROPIC_API_KEY`,
-matching the proven recipe in
-`the standalone SDK spike`. Rust clears the child
+matching the proven recipe from the standalone Agent SDK spike. Rust clears the child
 environment, then restores only the non-secret process settings needed to find
 `uv`, the stored login, locale/temp directories, and certificate bundles.
 Provider keys, tokens, proxy credentials, and caller
