@@ -91,6 +91,7 @@ Source of truth: `src/cli.rs` (clap derive) and `src/slash.rs`
 | `--context-window <TOKENS>` | Override context window (0 = unknown, disables auto-compaction) |
 | `--compact-at <TOKENS>` | Fold context at N tokens (capped by window ceiling; 0 = ceiling only) |
 | `--max-tool-rounds <N>` | Tool-bearing model responses per `Agent::run` (default 400; 0 = unlimited; a batch counts as one) |
+| `--tool-timeout <SECS>` | Default wall-clock timeout for `shell` commands in seconds (default 1800 = 30 min; 0 = unlimited; also `$BERSERKER_TOOL_TIMEOUT` / `[agent].tool_timeout_secs`) |
 | `--theme <NAME>` | Built-in palette (`evildojo` \| `colorblind`); overrides live in `~/.config/berserker/theme.toml` |
 
 ## Tools exposed to every model-facing mode

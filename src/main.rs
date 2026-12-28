@@ -140,6 +140,7 @@ async fn run() -> Result<()> {
         context_window: cli.context_window,
         compact_at: cli.compact_at,
         max_tool_rounds: cli.max_tool_rounds,
+        tool_timeout_secs: cli.tool_timeout,
         rate: cli.rate,
         skills_dirs: cli.skills_dir,
         allow_write: cli.allow_write,
@@ -675,6 +676,7 @@ fn mythos_bridge_config(cfg: &Config) -> Result<BridgeConfig> {
     bridge.effort = cfg.effort.clone();
     bridge.context_window = cfg.context_window;
     bridge.compact_at = cfg.compact_at;
+    bridge.tool_timeout_secs = cfg.tool_timeout_secs;
     bridge.ledger = ledger;
     Ok(bridge)
 }
@@ -698,6 +700,7 @@ fn mythos_bridge_config_for_store(cfg: &Config, store: &Store) -> Result<BridgeC
     bridge.effort = cfg.effort.clone();
     bridge.context_window = cfg.context_window;
     bridge.compact_at = cfg.compact_at;
+    bridge.tool_timeout_secs = cfg.tool_timeout_secs;
     bridge.ledger = ledger;
     Ok(bridge)
 }
@@ -1753,7 +1756,7 @@ fn build_agent(
     let ctx = ToolCtx {
         workdir: workdir.clone(),
         shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
-        default_timeout: Duration::from_secs(120),
+        default_timeout: Duration::from_secs(cfg.tool_timeout_secs),
     };
     if cfg.slayer {
         eprintln!(

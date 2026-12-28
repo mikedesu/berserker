@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::agent::DEFAULT_MAX_TOOL_ROUNDS;
 use crate::provider::{EFFORT_LEVELS, Profile};
+use crate::tools::shell::DEFAULT_TOOL_TIMEOUT_SECS;
 
 /// Fully-resolved runtime configuration.
 #[derive(Debug, Clone)]
@@ -62,6 +63,9 @@ pub struct Config {
     /// Tool-bearing model responses allowed per `Agent::run`. Batched calls
     /// consume one round; `0` removes this per-run cap.
     pub max_tool_rounds: usize,
+    /// Default wall-clock timeout in seconds for `shell` tool calls (`0` =
+    /// unlimited; default 1800 = 30 minutes).
+    pub tool_timeout_secs: u64,
     /// Directories scanned for `SKILL.md` skills (see [`crate::skills`]). The union
     /// of `--skills-dir`, `$BERSERKER_SKILLS_DIR` (colon-separated), and
     /// `[skills].dirs`, deduped. Empty ⇒ the `skill` tool is not registered.
@@ -231,6 +235,8 @@ pub struct PromptFile {
 pub struct AgentFile {
     /// Per-run tool-round cap; `0` = unlimited.
     pub max_tool_rounds: Option<usize>,
+    /// Default wall-clock timeout for `shell` commands in seconds; `0` = unlimited.
+    pub tool_timeout_secs: Option<u64>,
 }
 
 /// CLI overrides passed into resolution.
@@ -249,6 +255,8 @@ pub struct Overrides {
     pub compact_at: Option<u64>,
     /// `--max-tool-rounds <N>`; `0` = unlimited.
     pub max_tool_rounds: Option<usize>,
+    /// `--tool-timeout <SECS>`; `0` = unlimited.
+    pub tool_timeout_secs: Option<u64>,
     pub rate: Option<f64>,
     /// `--skills-dir` (repeatable); unioned with env + file dirs during resolution.
     pub skills_dirs: Vec<PathBuf>,
@@ -416,6 +424,14 @@ impl Config {
             .or(file.agent.max_tool_rounds)
             .unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
 
+        // Default shell wall-clock timeout in seconds (0 = unlimited).
+        // CLI > env > file > documented default (1800s = 30 min).
+        let tool_timeout_secs = cli
+            .tool_timeout_secs
+            .or_else(|| get_env("BERSERKER_TOOL_TIMEOUT").and_then(|s| s.parse().ok()))
+            .or(file.agent.tool_timeout_secs)
+            .unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS);
+
         // Skill dirs are **additive** (unlike scope's replace): a skill is a
         // capability, so every configured source contributes. Union CLI (`--skills-dir`)
         // + env (`$BERSERKER_SKILLS_DIR`, colon-separated) + file (`[skills].dirs`),
@@ -574,6 +590,7 @@ impl Config {
             llama_discover_context_window,
             compact_at,
             max_tool_rounds,
+            tool_timeout_secs,
             skills_dirs,
             allow_write,
             slayer,
@@ -652,6 +669,7 @@ mod tests {
         let file = FileConfig {
             agent: AgentFile {
                 max_tool_rounds: Some(64),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -661,6 +679,7 @@ mod tests {
         let file = FileConfig {
             agent: AgentFile {
                 max_tool_rounds: Some(64),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1085,6 +1104,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.compact_at, 123_456);
+    }
+
+    #[test]
+    fn tool_timeout_defaults_to_1800s_and_honors_precedence() {
+        let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.tool_timeout_secs, 1_800);
+
+        let file = FileConfig {
+            agent: AgentFile {
+                tool_timeout_secs: Some(600),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.tool_timeout_secs, 600);
+
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_TOOL_TIMEOUT", "3600")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.tool_timeout_secs, 3_600);
+
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_TOOL_TIMEOUT", "3600")]),
+            Overrides {
+                tool_timeout_secs: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.tool_timeout_secs, 0);
     }
 
     #[test]

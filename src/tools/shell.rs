@@ -23,6 +23,8 @@ use tokio::task::JoinHandle;
 use super::{Tool, ToolCtx, ToolError, ToolOutput, ToolOutputMeta};
 use crate::sandbox::WriteSandbox;
 
+/// Default wall-clock limit for `shell` commands (30 minutes; `0` = unlimited).
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1_800;
 /// Commands get this long to handle SIGTERM before the group is force-killed.
 const TERMINATE_GRACE: Duration = Duration::from_millis(150);
 /// Pipes should close immediately after SIGKILL. Do not let an escaped process
@@ -77,7 +79,7 @@ impl Tool for ShellTool {
                 },
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "Optional wall-clock timeout in seconds; defaults to the harness setting."
+                    "description": "Optional wall-clock timeout in seconds; defaults to the harness setting (0 disables the timeout)."
                 }
             },
             "required": ["command"],
@@ -102,10 +104,12 @@ impl ShellTool {
     async fn run(&self, args: serde_json::Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolError> {
         let args: Args =
             serde_json::from_value(args).map_err(|e| ToolError::BadArgs(e.to_string()))?;
-        let timeout = args
-            .timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(ctx.default_timeout);
+        let timeout = match args.timeout_secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None if ctx.default_timeout.is_zero() => None,
+            None => Some(ctx.default_timeout),
+        };
 
         let mut command = Command::new(&ctx.shell);
         command
@@ -180,12 +184,15 @@ impl ShellTool {
         let mut stderr_task = spawn_capture(stderr, stderr_capture.clone());
         let started = Instant::now();
 
-        let completed = tokio::time::timeout(timeout, async {
+        let wait_fut = async {
             let status = child.wait().await?;
             finish_captures(&mut stdout_task, &mut stderr_task).await?;
             Ok::<_, io::Error>(status)
-        })
-        .await;
+        };
+        let completed = match timeout {
+            Some(limit) => tokio::time::timeout(limit, wait_fut).await,
+            None => Ok(wait_fut.await),
+        };
 
         match completed {
             Ok(Ok(status)) => {
@@ -199,6 +206,7 @@ impl ShellTool {
             }
             Ok(Err(error)) => Err(ToolError::Exec(error.to_string())),
             Err(_) => {
+                let limit = timeout.unwrap_or(Duration::ZERO);
                 // Measure the deadline before cleanup so a 280s timeout reports
                 // ~280s, not 280s plus the TERM/KILL grace period.
                 let elapsed = started.elapsed();
@@ -211,7 +219,7 @@ impl ShellTool {
                 let partial_output =
                     render_partial(&snapshot(&stdout_capture), &snapshot(&stderr_capture));
                 Err(ToolError::Timeout {
-                    limit: timeout,
+                    limit,
                     elapsed,
                     partial_output,
                 })
@@ -346,12 +354,12 @@ fn process_group_exists(pgid: Pid) -> bool {
     }
 }
 
-fn process_meta(status: &std::process::ExitStatus, timeout: Duration) -> ToolOutputMeta {
+fn process_meta(status: &std::process::ExitStatus, timeout: Option<Duration>) -> ToolOutputMeta {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
 
     ToolOutputMeta {
-        timeout: Some(timeout),
+        timeout,
         exit_code: status.code(),
         #[cfg(unix)]
         signal: status.signal(),
@@ -458,6 +466,29 @@ mod tests {
         assert_eq!(out.meta.exit_code, Some(3));
         assert_eq!(out.meta.signal, None);
         assert_eq!(out.meta.timeout, Some(Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_disables_wall_clock_limit() {
+        let out = ShellTool::new(None)
+            .execute_detailed(
+                serde_json::json!({"command": "printf ok"}),
+                &ctx_with("sh", Duration::ZERO),
+            )
+            .await
+            .unwrap();
+        assert!(out.text.contains("ok"), "output was: {:?}", out.text);
+        assert_eq!(out.meta.timeout, None);
+
+        let out2 = ShellTool::new(None)
+            .execute_detailed(
+                serde_json::json!({"command": "printf ok2", "timeout_secs": 0}),
+                &ctx_with("sh", Duration::from_millis(1)),
+            )
+            .await
+            .unwrap();
+        assert!(out2.text.contains("ok2"), "output was: {:?}", out2.text);
+        assert_eq!(out2.meta.timeout, None);
     }
 
     #[tokio::test]

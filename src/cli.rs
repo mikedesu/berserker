@@ -265,6 +265,12 @@ pub struct Cli {
     #[arg(long = "max-tool-rounds", global = true, value_name = "N")]
     pub max_tool_rounds: Option<usize>,
 
+    /// Default wall-clock timeout in seconds for `shell` commands (default 1800
+    /// = 30 min; 0 = unlimited; also `$BERSERKER_TOOL_TIMEOUT` /
+    /// `[agent].tool_timeout_secs`).
+    #[arg(long = "tool-timeout", global = true, value_name = "SECS")]
+    pub tool_timeout: Option<u64>,
+
     /// Color theme: a built-in palette name (`evildojo` | `colorblind`). Overrides
     /// individual role glyphs/colors live in `~/.config/berserker/theme.toml`. Glyph-first,
     /// so output stays readable in monochrome; `NO_COLOR` is still honored.

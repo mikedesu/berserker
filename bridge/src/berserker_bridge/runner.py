@@ -18,6 +18,9 @@ DEFAULT_MODEL = "claude-mythos-5-2"
 DEFAULT_EFFORT = "high"
 DEFAULT_MAX_BUDGET_USD = 50.0
 MIN_SDK_AUTOCOMPACT_WINDOW = 100_000
+DEFAULT_MCP_TOOL_TIMEOUT_MS = 1_800_000
+UNLIMITED_MCP_TOOL_TIMEOUT_MS = 86_400_000
+MCP_TOOL_TIMEOUT_HEADROOM_SECS = 60
 MAX_RESPONSE_IDENTITIES = 4_096
 WORKSPACE_CONFIG = Path.home() / ".config" / "anthropic" / "configs" / "default.json"
 SECRET_KEY_RE = re.compile(r"(?i)\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}")
@@ -111,6 +114,7 @@ class Bridge:
         context_window = _context_window(request.get("context_window"))
         compact_at = _compact_at(request.get("compact_at"))
         auto_compact_window = _sdk_auto_compact_window(context_window, compact_at)
+        tool_timeout_secs = _tool_timeout_secs(request.get("tool_timeout_secs"))
 
         specs = _tool_specs(request.get("tools") or [])
         # text_chat is the existing saved-chat protocol mode.
@@ -182,9 +186,12 @@ class Bridge:
 
         system_prompt = _string(request.get("system_prompt"))
         # A tool result can take as long as berserker's own tool timeout (shell
-        # commands especially). Raise the CLI's per-call MCP wall clock so a slow
-        # but legitimate tool is not cancelled out from under the Rust side.
-        tool_timeout = os.environ.get("MCP_TOOL_TIMEOUT") or "1800000"
+        # commands especially). Raise the CLI's per-call MCP wall clock with
+        # headroom above Rust's shell timeout so Rust always owns clean timeout
+        # teardown and partial output rather than the CLI cutting the pipe early.
+        tool_timeout = os.environ.get("MCP_TOOL_TIMEOUT") or str(
+            _mcp_tool_timeout_ms(tool_timeout_secs)
+        )
         sdk_env = {
             "ANTHROPIC_CUSTOM_HEADERS": _custom_headers(workspace_id),
             "MCP_TOOL_TIMEOUT": tool_timeout,
@@ -781,6 +788,29 @@ def _sdk_auto_compact_window(context_window: int, compact_at: int) -> int | None
     if target < MIN_SDK_AUTOCOMPACT_WINDOW:
         return None
     return target
+
+
+def _tool_timeout_secs(value: Any) -> int | None:
+    """`init.tool_timeout_secs`: non-negative seconds (`0` = unlimited), null = default."""
+
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    raise BridgeError("tool_timeout_secs must be a non-negative integer or null")
+
+
+def _mcp_tool_timeout_ms(tool_timeout_secs: int | None) -> int:
+    """Compute the CLI's `MCP_TOOL_TIMEOUT` in ms with headroom over Rust's shell timeout."""
+
+    if tool_timeout_secs is None:
+        return DEFAULT_MCP_TOOL_TIMEOUT_MS
+    if tool_timeout_secs == 0:
+        return UNLIMITED_MCP_TOOL_TIMEOUT_MS
+    return max(
+        DEFAULT_MCP_TOOL_TIMEOUT_MS,
+        (tool_timeout_secs + MCP_TOOL_TIMEOUT_HEADROOM_SECS) * 1000,
+    )
 
 
 def _tool_specs(tools: Any) -> list[tuple[str, str, dict[str, Any]]]:

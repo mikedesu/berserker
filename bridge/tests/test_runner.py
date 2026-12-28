@@ -118,6 +118,20 @@ class ContextWindowTests(unittest.TestCase):
         self.assertIsNone(runner._sdk_auto_compact_window(1_000_000, 50_000))
         self.assertIsNone(runner._sdk_auto_compact_window(64_000, 0))
 
+    def test_tool_timeout_secs_and_mcp_timeout_headroom(self):
+        self.assertIsNone(runner._tool_timeout_secs(None))
+        self.assertEqual(runner._tool_timeout_secs(0), 0)
+        self.assertEqual(runner._tool_timeout_secs(1_800), 1_800)
+        for bad in (-1, 1.5, "1800", True, []):
+            with self.assertRaises(runner.BridgeError):
+                runner._tool_timeout_secs(bad)
+
+        self.assertEqual(runner._mcp_tool_timeout_ms(None), 1_800_000)
+        self.assertEqual(runner._mcp_tool_timeout_ms(120), 1_800_000)
+        self.assertEqual(runner._mcp_tool_timeout_ms(1_800), 1_860_000)
+        self.assertEqual(runner._mcp_tool_timeout_ms(3_600), 3_660_000)
+        self.assertEqual(runner._mcp_tool_timeout_ms(0), 86_400_000)
+
 
 class HeaderTests(unittest.TestCase):
     def test_workspace_header_is_the_only_custom_header(self):

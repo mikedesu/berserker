@@ -79,6 +79,9 @@ pub struct BridgeConfig {
     /// Optional explicit auto-compact window override in tokens (`0` = use full
     /// `context_window`, letting the SDK compact near ~96.7%).
     pub compact_at: u64,
+    /// Configured `shell` wall-clock timeout in seconds (`0` = unlimited).
+    /// Forwarded so the sidecar's `MCP_TOOL_TIMEOUT` stays above Rust's timeout.
+    pub tool_timeout_secs: u64,
     /// Best-effort spend ledger; `None` in tests and when the DB is unavailable.
     pub ledger: Option<SpendLedger>,
     /// `None` uses the `uv run --project <bridge>` recipe. Tests inject a fake
@@ -99,6 +102,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("effort", &self.effort)
             .field("context_window", &self.context_window)
             .field("compact_at", &self.compact_at)
+            .field("tool_timeout_secs", &self.tool_timeout_secs)
             .field("command", &self.command)
             .field("bridge_dir", &self.bridge_dir)
             .finish_non_exhaustive()
@@ -115,6 +119,7 @@ impl BridgeConfig {
             effort: DEFAULT_EFFORT.into(),
             context_window: 0,
             compact_at: 0,
+            tool_timeout_secs: crate::tools::shell::DEFAULT_TOOL_TIMEOUT_SECS,
             ledger: None,
             command: None,
             bridge_dir: None,
@@ -349,6 +354,7 @@ impl Inner {
             "effort": cfg.effort,
             "context_window": cfg.context_window,
             "compact_at": cfg.compact_at,
+            "tool_timeout_secs": cfg.tool_timeout_secs,
             "credential_source": "stored",
             "text_chat": cfg.text_chat,
             "resume": resume.map(|saved| saved.sdk_id.to_string()),

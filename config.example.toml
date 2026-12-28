@@ -19,6 +19,7 @@
 
 [agent]
 # max_tool_rounds = 400       # per-run tool-bearing turn cap; 0 = unlimited
+# tool_timeout_secs = 1800    # default shell command timeout in seconds (30 min); 0 = unlimited
 
 [engagement]
 # scope = ["target.example", "*.target.example"]  # advisory redaction seeds
