@@ -592,7 +592,9 @@ class _ResultMessage:
 
 
 class _StreamEvent:
-    pass
+    def __init__(self, event=None, parent_tool_use_id=None):
+        self.event = event
+        self.parent_tool_use_id = parent_tool_use_id
 
 
 class _TextBlock:
@@ -806,6 +808,108 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertNotIn(private_identity, encoded)
 
+    async def test_message_delta_updates_context_and_emits_incremental_output_usage(
+        self,
+    ):
+        events = []
+
+        async def emit(message):
+            events.append(message)
+
+        async def messages():
+            # Top-level response starts with small Block-1 output_tokens=2.
+            yield _StreamEvent(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg-live",
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_read_input_tokens": 144_383,
+                            "output_tokens": 2,
+                        },
+                    },
+                }
+            )
+            yield _AssistantMessage(
+                [],
+                usage={
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 144_383,
+                    "output_tokens": 2,
+                },
+                message_id="msg-live",
+            )
+            # Subagent stream event must be ignored.
+            sub_ev = _StreamEvent(
+                {"type": "message_delta", "usage": {"output_tokens": 99_999}}
+            )
+            sub_ev.parent_tool_use_id = "toolu_sub"
+            yield sub_ev
+            # Final message_delta delivers the real cumulative output_tokens=3420.
+            yield _StreamEvent(
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 3_420},
+                }
+            )
+            # Duplicate trailing AssistantMessage with same final count emits nothing.
+            yield _AssistantMessage(
+                [],
+                usage={
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 144_383,
+                    "output_tokens": 3_420,
+                },
+                message_id="msg-live",
+            )
+            yield _ResultMessage(
+                usage={
+                    "input_tokens": 100,
+                    "cache_read_input_tokens": 144_383,
+                    "output_tokens": 3_420,
+                }
+            )
+
+        client = SimpleNamespace(
+            query=mock.AsyncMock(),
+            receive_response=mock.Mock(side_effect=messages),
+        )
+        sdk = SimpleNamespace(
+            AssistantMessage=_AssistantMessage,
+            ResultMessage=_ResultMessage,
+            StreamEvent=_StreamEvent,
+            TextBlock=_TextBlock,
+            ThinkingBlock=_ThinkingBlock,
+        )
+        bridge = runner.Bridge(emit)
+        bridge._client = client
+        bridge.context_window = 1_000_000
+
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            await bridge.turn("streamed response")
+
+        contexts = [event for event in events if event["type"] == "context"]
+        response_usages = [
+            event for event in events if event["type"] == "response_usage"
+        ]
+        self.assertEqual(len(contexts), 2)
+        self.assertEqual(contexts[-1]["used"], 147_903)
+        self.assertEqual(contexts[-1]["input_tokens"], 144_483)
+        self.assertEqual(contexts[-1]["output_tokens"], 3_420)
+        # Prompt/cache tokens counted once; output tokens sum to exact 3420.
+        self.assertEqual(
+            sum(e["usage"]["uncached_input_tokens"] for e in response_usages), 100
+        )
+        self.assertEqual(
+            sum(e["usage"]["cache_read_input_tokens"] for e in response_usages),
+            144_383,
+        )
+        self.assertEqual(
+            sum(e["usage"]["output_tokens"] for e in response_usages), 3_420
+        )
+
     async def test_response_identity_scope_resets_for_the_next_sdk_turn(self):
         events = []
 
@@ -869,11 +973,10 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
         seen = {}
         with mock.patch.object(runner, "MAX_RESPONSE_IDENTITIES", 2):
             for message_id in ("one", "two", "three"):
-                self.assertTrue(
-                    runner._mark_response_once(
-                        seen, _AssistantMessage([], message_id=message_id)
-                    )
+                identity = runner._assistant_response_identity(
+                    _AssistantMessage([], message_id=message_id)
                 )
+                runner._record_response_output(seen, identity, 1)
         self.assertEqual(list(seen), [("message_id", "two"), ("message_id", "three")])
 
     async def test_sdk_owned_tool_block_without_handler_completes(self):

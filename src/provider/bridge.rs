@@ -906,6 +906,10 @@ impl Provider for MythosBridge {
     fn diagnostic_kind(&self) -> crate::diagnostics::ProviderKind {
         crate::diagnostics::ProviderKind::Mythos
     }
+
+    fn manages_own_context(&self) -> bool {
+        true
+    }
 }
 
 impl MythosBridge {

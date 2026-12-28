@@ -400,20 +400,73 @@ class Bridge:
         raw_stop_reason = None
         refusal_category = None
         saw_refusal = False
-        # The SDK can surface the same top-level AssistantMessage more than
-        # once around tool continuations.  Its usage is one API response, not a
-        # new charge each time it is observed.  Keep the identity set local to
-        # this SDK query so a later operator turn may legitimately reuse an id,
-        # and cap it so a malformed stream cannot grow the sidecar forever.
-        seen_response_identities: dict[tuple[str, str | int], None] = {}
+        # Track active top-level streaming message usage across message_start ->
+        # message_delta so ctx and provisional usage reflect the true final
+        # output_tokens instead of freezing at Block 1's initial 2..8 tokens.
+        active_stream_id: str | None = None
+        active_stream_usage: dict[str, Any] | None = None
+        # Highest output_tokens already emitted per response identity. First
+        # observation emits full context + response_usage; later observations
+        # with higher output_tokens refresh the idempotent context gauge and
+        # emit only the incremental output_tokens delta (never double-counting
+        # prompt/cache tokens).
+        seen_response_outputs: dict[tuple[str, str | int], int] = {}
+
+        async def _emit_response_metrics(
+            identity: tuple[str, str | int], raw_usage: Any
+        ) -> None:
+            context = protocol.context_from_sdk(raw_usage, self.context_window)
+            response_usage = protocol.response_usage_from_sdk(raw_usage)
+            if context is None and response_usage is None:
+                return
+            out_tokens = (
+                response_usage["usage"]["output_tokens"]
+                if response_usage is not None
+                else 0
+            )
+            prev_out = seen_response_outputs.get(identity)
+            if prev_out is None:
+                _record_response_output(
+                    seen_response_outputs, identity, out_tokens
+                )
+                if context is not None:
+                    await self._emit(context)
+                if response_usage is not None:
+                    await self._emit(response_usage)
+            elif out_tokens > prev_out:
+                seen_response_outputs[identity] = out_tokens
+                if context is not None:
+                    await self._emit(context)
+                delta = protocol.response_usage_from_sdk(
+                    {"output_tokens": out_tokens - prev_out}
+                )
+                if delta is not None:
+                    await self._emit(delta)
 
         async for message in self._client.receive_response():
             if isinstance(message, StreamEvent):
                 # The raw Anthropic stream event deliberately is not logged or
-                # forwarded: only the delta text and the refusal signal cross
-                # the bridge.
+                # forwarded: only the delta text, refusal signal, and sanitized
+                # top-level usage totals cross the bridge.
                 event = message.event or {}
-                if event.get("type") == "message_delta":
+                ev_type = event.get("type")
+                is_top_level = getattr(message, "parent_tool_use_id", None) is None
+                if ev_type == "message_start":
+                    if is_top_level:
+                        msg_obj = event.get("message")
+                        if isinstance(msg_obj, dict):
+                            msg_id = msg_obj.get("id")
+                            active_stream_id = (
+                                msg_id if isinstance(msg_id, str) and msg_id else None
+                            )
+                            start_usage = msg_obj.get("usage")
+                            active_stream_usage = (
+                                dict(start_usage)
+                                if isinstance(start_usage, dict)
+                                else None
+                            )
+                    continue
+                if ev_type == "message_delta":
                     delta = event.get("delta") or {}
                     if isinstance(delta.get("stop_reason"), str):
                         raw_stop_reason = delta["stop_reason"]
@@ -422,8 +475,24 @@ class Bridge:
                         category = details.get("category")
                         if isinstance(category, str) and category:
                             refusal_category = category
+                    if is_top_level and active_stream_usage is not None:
+                        delta_usage = event.get("usage")
+                        if isinstance(delta_usage, dict):
+                            merged = dict(active_stream_usage)
+                            for k, v in delta_usage.items():
+                                if v is not None:
+                                    merged[k] = v
+                            active_stream_usage = merged
+                            if active_stream_id is not None:
+                                identity: tuple[str, str | int] = (
+                                    "message_id",
+                                    active_stream_id,
+                                )
+                            else:
+                                identity = ("stream", id(active_stream_usage))
+                            await _emit_response_metrics(identity, merged)
                     continue
-                if event.get("type") != "content_block_delta":
+                if ev_type != "content_block_delta":
                     continue
                 delta = event.get("delta") or {}
                 kind = delta.get("type")
@@ -451,17 +520,8 @@ class Bridge:
                 # Ignore nested/subagent messages (SDK built-ins are disabled,
                 # but the top-level check keeps the protocol truthful).
                 if message.parent_tool_use_id is None:
-                    context = protocol.context_from_sdk(
-                        message.usage, self.context_window
-                    )
-                    response_usage = protocol.response_usage_from_sdk(message.usage)
-                    if (context is not None or response_usage is not None) and (
-                        _mark_response_once(seen_response_identities, message)
-                    ):
-                        if context is not None:
-                            await self._emit(context)
-                        if response_usage is not None:
-                            await self._emit(response_usage)
+                    identity = _assistant_response_identity(message)
+                    await _emit_response_metrics(identity, message.usage)
             elif isinstance(message, ResultMessage):
                 if self._pending or self._unannounced:
                     raise BridgeError(
@@ -711,18 +771,16 @@ def _assistant_response_identity(message: Any) -> tuple[str, str | int]:
     return ("object", id(message))
 
 
-def _mark_response_once(
-    seen: dict[tuple[str, str | int], None], message: Any
-) -> bool:
-    identity = _assistant_response_identity(message)
-    if identity in seen:
-        return False
+def _record_response_output(
+    seen: dict[tuple[str, str | int], int],
+    identity: tuple[str, str | int],
+    output_tokens: int,
+) -> None:
     if len(seen) >= MAX_RESPONSE_IDENTITIES:
         # dict preserves insertion order.  Eviction keeps memory bounded while
         # retaining the identities most likely to be replayed near a tool pause.
         seen.pop(next(iter(seen)))
-    seen[identity] = None
-    return True
+    seen[identity] = output_tokens
 
 
 def _is_auth_required(message: str | None) -> bool:

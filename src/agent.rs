@@ -393,6 +393,10 @@ pub struct Agent<P: Provider> {
     /// in what each turn sends. Seeded by `with_fold` (resume); `run` reads it at
     /// the top and writes it back on every fold.
     fold: Mutex<FoldState>,
+    /// Last measured provider usage + message count anchor persisted across
+    /// interactive `run` calls on stateless HTTP providers, so follow-up turns
+    /// anchor on real provider usage instead of dropping back to `len/4`.
+    context_anchor: Mutex<(Option<Usage>, usize)>,
     /// Manual-compaction signals shared with the model-facing tools (Slice 7a-ii).
     signals: CompactSignals,
 }
@@ -482,6 +486,7 @@ impl<P: Provider> Agent<P> {
             budget: Budget::new(0),
             keep: DEFAULT_KEEP_TOKENS,
             fold: Mutex::new(FoldState::default()),
+            context_anchor: Mutex::new((None, 0)),
             signals: CompactSignals::default(),
         }
     }
@@ -555,6 +560,31 @@ impl<P: Provider> Agent<P> {
         let mut f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
         f.covers = covers;
         f.digest = digest;
+        self.clear_context_anchor();
+    }
+
+    fn load_context_anchor(&self, messages_len: usize) -> (Option<Usage>, usize) {
+        let mut guard = self
+            .context_anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.1 > messages_len {
+            // Transcript shrank (e.g. `/clear` or history reset): drop stale anchor.
+            *guard = (None, 0);
+        }
+        *guard
+    }
+
+    fn store_context_anchor(&self, usage: Option<Usage>, anchor_len: usize) {
+        let mut guard = self
+            .context_anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = (usage, anchor_len);
+    }
+
+    fn clear_context_anchor(&self) {
+        self.store_context_anchor(None, 0);
     }
 
     /// Select the tool-call protocol (native vs prompted text fallback).
@@ -945,11 +975,15 @@ impl<P: Provider> Agent<P> {
         let mut wrap_up_tool_requests = 0usize;
         let mut restart_text_only = false;
         let mut auto_continuations = 0usize;
+        let manages_own_context = self.provider.manages_own_context();
         // Context budgeting: anchor on the last turn's measured usage (which
         // already counts the system prompt + history up to there) and estimate
         // only the messages appended since (`messages[anchor_len..]`).
-        let mut last_usage: Option<Usage> = None;
-        let mut anchor_len = 0usize;
+        let (mut last_usage, mut anchor_len) = if manages_own_context {
+            (None, 0)
+        } else {
+            self.load_context_anchor(messages.len())
+        };
         // Compaction state: raw messages `0..covers` are represented by `digest`
         // in what we send; the raw messages themselves are never dropped.
         let (mut covers, mut digest) = {
@@ -988,103 +1022,104 @@ impl<P: Provider> Agent<P> {
             };
             crate::diagnostics::set_tool_round(steps);
 
-            // Estimate context use every iteration and publish it for the
-            // `context_usage` tool (the model can't see the display-only `[context]`
-            // line). Report pressure to the display only when a window is configured.
-            // Then fold when the budget is due OR a manual compaction was requested —
-            // the request forces a fold at this turn boundary even when the window is
-            // unknown (Slice 2b + 7a).
-            let used = estimate_now(
-                messages,
-                covers,
-                digest_tokens,
-                last_usage,
-                anchor_len,
-                system_tokens,
-            );
-            self.signals.last_used.store(used, Ordering::Relaxed);
-            if self.budget.is_active() {
-                sink.on_context_estimate(used, self.budget.threshold(), self.budget.window);
-            }
-            if !wrap_up {
-                let due = self.budget.is_active() && self.budget.is_due(used);
-                let requested = self.signals.requested.swap(false, Ordering::Relaxed);
-                if due || requested {
-                    let attempt = self
-                        .try_fold(
-                            messages,
-                            covers,
-                            digest.as_ref(),
-                            &system_message,
-                            summary_tools,
-                            Some(&mut *sink),
-                        )
-                        .await;
-                    if usage_present(&attempt.usage) {
-                        usage = add_usage(usage, attempt.usage);
-                    }
-                    if let Some(spent) = attempt.cost_usd {
-                        cost_usd = Some(spent);
-                        sink.on_cost(spent, attempt.cost_cap_usd);
-                        if let (Some(cap), Some(percent)) =
-                            (attempt.cost_cap_usd, attempt.cost_warning_percent)
-                        {
-                            sink.on_cost_warning(spent, cap, percent);
+            // Estimate context use every iteration for stateless providers and
+            // publish it for `context_usage`. SDK-managed providers (Mythos)
+            // report authoritative `StreamEvent::Context` readings and own
+            // their own compaction, so skip local `len/4` estimates and local
+            // auto-folds that would clobber the real gauge.
+            if !manages_own_context {
+                let used = estimate_now(
+                    messages,
+                    covers,
+                    digest_tokens,
+                    last_usage,
+                    anchor_len,
+                    system_tokens,
+                );
+                self.signals.last_used.store(used, Ordering::Relaxed);
+                if self.budget.is_active() {
+                    sink.on_context_estimate(used, self.budget.threshold(), self.budget.window);
+                }
+                if !wrap_up {
+                    let due = self.budget.is_active() && self.budget.is_due(used);
+                    let requested = self.signals.requested.swap(false, Ordering::Relaxed);
+                    if due || requested {
+                        let attempt = self
+                            .try_fold(
+                                messages,
+                                covers,
+                                digest.as_ref(),
+                                &system_message,
+                                summary_tools,
+                                Some(&mut *sink),
+                            )
+                            .await;
+                        if usage_present(&attempt.usage) {
+                            usage = add_usage(usage, attempt.usage);
                         }
-                    }
-                    if attempt.auth_required {
-                        let outcome = RunOutcome {
-                            final_text: String::new(),
-                            steps,
-                            stop: StopReason::AuthRequired,
-                            usage,
-                            cost_usd,
-                            refusal: None,
-                        };
-                        diagnose_outcome(&outcome);
-                        return Ok(outcome);
-                    }
-                    if let Some((text, b, n)) = attempt.folded {
-                        self.recorder.on_digest(
-                            (b - 1) as i64,
-                            &text,
-                            context::estimate(&text) as i64,
-                        );
-                        let mut wrapped_text = crate::prompt::wrap_digest(&text);
-                        if self.tools.get("kiroku_boot").is_some() {
-                            wrapped_text.push_str(
-                                "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
-                            );
+                        if let Some(spent) = attempt.cost_usd {
+                            cost_usd = Some(spent);
+                            sink.on_cost(spent, attempt.cost_cap_usd);
+                            if let (Some(cap), Some(percent)) =
+                                (attempt.cost_cap_usd, attempt.cost_warning_percent)
+                            {
+                                sink.on_cost_warning(spent, cap, percent);
+                            }
                         }
-                        let wrapped = Message::user(wrapped_text);
-                        digest_tokens = context::estimate_message(&wrapped);
-                        digest = Some(wrapped);
-                        covers = b;
-                        // Thread the fold into the shared state so the next turn (and a
-                        // manual `/compact`) start from it, not this turn's locals.
-                        self.store_fold(covers, digest.clone());
-                        last_usage = None; // folded request is smaller; re-anchor next turn
-                        sink.on_compaction(n, context::estimate(&text));
-                        crate::diagnostics::emit(
-                            crate::diagnostics::EventKind::Compaction,
-                            crate::diagnostics::Fields::new()
-                                .with_compaction(n, context::estimate(&text)),
-                        );
-                        let used = estimate_now(
-                            messages,
-                            covers,
-                            digest_tokens,
-                            last_usage,
-                            anchor_len,
-                            system_tokens,
-                        );
-                        self.signals.last_used.store(used, Ordering::Relaxed);
-                        if self.budget.is_active() {
-                            sink.on_context_estimate(
-                                used,
-                                self.budget.threshold(),
-                                self.budget.window,
+                        if attempt.auth_required {
+                            let outcome = RunOutcome {
+                                final_text: String::new(),
+                                steps,
+                                stop: StopReason::AuthRequired,
+                                usage,
+                                cost_usd,
+                                refusal: None,
+                            };
+                            diagnose_outcome(&outcome);
+                            return Ok(outcome);
+                        }
+                        if let Some((text, b, n)) = attempt.folded {
+                            self.recorder.on_digest(
+                                (b - 1) as i64,
+                                &text,
+                                context::estimate(&text) as i64,
                             );
+                            let mut wrapped_text = crate::prompt::wrap_digest(&text);
+                            if self.tools.get("kiroku_boot").is_some() {
+                                wrapped_text.push_str(
+                                    "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
+                                );
+                            }
+                            let wrapped = Message::user(wrapped_text);
+                            digest_tokens = context::estimate_message(&wrapped);
+                            digest = Some(wrapped);
+                            covers = b;
+                            // Thread the fold into the shared state so the next turn (and a
+                            // manual `/compact`) start from it, not this turn's locals.
+                            self.store_fold(covers, digest.clone());
+                            last_usage = None; // folded request is smaller; re-anchor next turn
+                            sink.on_compaction(n, context::estimate(&text));
+                            crate::diagnostics::emit(
+                                crate::diagnostics::EventKind::Compaction,
+                                crate::diagnostics::Fields::new()
+                                    .with_compaction(n, context::estimate(&text)),
+                            );
+                            let used = estimate_now(
+                                messages,
+                                covers,
+                                digest_tokens,
+                                last_usage,
+                                anchor_len,
+                                system_tokens,
+                            );
+                            self.signals.last_used.store(used, Ordering::Relaxed);
+                            if self.budget.is_active() {
+                                sink.on_context_estimate(
+                                    used,
+                                    self.budget.threshold(),
+                                    self.budget.window,
+                                );
+                            }
                         }
                     }
                 }
@@ -1102,7 +1137,7 @@ impl<P: Provider> Agent<P> {
             // ceiling, even if a fold failed or the estimate lagged — drop oldest
             // sent messages to fit. The stored transcript is untouched.
             let head = 1 + usize::from(digest.is_some());
-            if let Some(ceiling) = self.budget.ceiling() {
+            if !manages_own_context && let Some(ceiling) = self.budget.ceiling() {
                 let dropped = context::trim_to_fit(&mut full, head, ceiling);
                 if dropped > 0 {
                     sink.on_trim(dropped);
@@ -1240,6 +1275,8 @@ impl<P: Provider> Agent<P> {
                                 .with_context(*used, *window)
                                 .with_context_split(split.as_ref()),
                         );
+                        // Keep `context_usage` aligned with the SDK's real reading.
+                        self.signals.last_used.store(*used, Ordering::Relaxed);
                         // Mythos reports the latest individual SDK request.
                         // It supersedes the pre-request estimate for display,
                         // but never drives Rust compaction (the SDK owns that).
@@ -1325,9 +1362,26 @@ impl<P: Provider> Agent<P> {
             };
             if let Some(reason) = continuation_reason {
                 self.push_recorded(messages, turn.to_message());
-                if let Some(u) = turn.usage {
+                if !manages_own_context && let Some(u) = turn.usage {
                     last_usage = Some(u);
                     anchor_len = messages.len();
+                    self.store_context_anchor(Some(u), anchor_len);
+                    let measured = context::measured_total(u);
+                    if measured > 0 {
+                        self.signals.last_used.store(measured, Ordering::Relaxed);
+                        if self.budget.is_active() {
+                            sink.on_context(
+                                measured,
+                                self.budget.threshold(),
+                                self.budget.window,
+                                crate::provider::ContextSplit::checked(
+                                    measured,
+                                    u.prompt_tokens,
+                                    u.completion_tokens,
+                                ),
+                            );
+                        }
+                    }
                 }
                 if auto_continuations >= MAX_AUTO_CONTINUATIONS {
                     crate::diagnostics::emit_error(
@@ -1487,6 +1541,7 @@ impl<P: Provider> Agent<P> {
                 // request is no longer a sound context-estimation anchor.
                 last_usage = None;
                 anchor_len = messages.len();
+                self.clear_context_anchor();
                 continue;
             }
 
@@ -1494,12 +1549,31 @@ impl<P: Provider> Agent<P> {
             if !native_tool_turn {
                 self.push_recorded(messages, turn.to_message());
             }
-            // Advance the budgeting anchor to this measured turn.
-            if let Some(u) = turn.usage {
+            // Advance the budgeting anchor to this measured turn and publish
+            // exact provider occupancy for stateless HTTP providers (so the TUI
+            // footer immediately replaces the pre-request `len/4` estimate).
+            if !manages_own_context && let Some(u) = turn.usage {
                 last_usage = Some(u);
                 // A native tool exchange is published only after every tool
                 // finishes. Its measured assistant turn will be the first item.
                 anchor_len = messages.len() + usize::from(native_tool_turn);
+                self.store_context_anchor(Some(u), anchor_len);
+                let measured = context::measured_total(u);
+                if measured > 0 {
+                    self.signals.last_used.store(measured, Ordering::Relaxed);
+                    if self.budget.is_active() {
+                        sink.on_context(
+                            measured,
+                            self.budget.threshold(),
+                            self.budget.window,
+                            crate::provider::ContextSplit::checked(
+                                measured,
+                                u.prompt_tokens,
+                                u.completion_tokens,
+                            ),
+                        );
+                    }
+                }
             }
 
             if wrap_up {
@@ -4672,5 +4746,166 @@ mod tests {
         // The overflow was caught, the request trimmed, and the retry succeeded.
         assert_eq!(outcome.final_text, "recovered");
         assert_eq!(sink.trims, 1);
+    }
+
+    #[tokio::test]
+    async fn http_measured_usage_updates_context_and_anchors_next_run() {
+        #[derive(Default)]
+        struct RecordCtxSink {
+            estimates: Vec<u64>,
+            measured: Vec<(u64, Option<ContextSplit>)>,
+        }
+        impl EventSink for RecordCtxSink {
+            fn on_context_estimate(&mut self, used: u64, _ceiling: Option<u64>, _window: u64) {
+                self.estimates.push(used);
+            }
+            fn on_context(
+                &mut self,
+                used: u64,
+                _ceiling: Option<u64>,
+                _window: u64,
+                split: Option<ContextSplit>,
+            ) {
+                self.measured.push((used, split));
+            }
+        }
+
+        let signals = super::CompactSignals::default();
+        let agent = Agent::new(
+            FakeProvider::new(vec![
+                vec![
+                    StreamEvent::Content("turn one".into()),
+                    StreamEvent::Usage(crate::provider::Usage {
+                        prompt_tokens: 18_500,
+                        completion_tokens: 1_500,
+                        total_tokens: 20_000,
+                        ..Default::default()
+                    }),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+                vec![
+                    StreamEvent::Content("turn two".into()),
+                    StreamEvent::Usage(crate::provider::Usage {
+                        prompt_tokens: 20_200,
+                        completion_tokens: 800,
+                        total_tokens: 21_000,
+                        ..Default::default()
+                    }),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+                vec![
+                    StreamEvent::Content("after clear".into()),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ],
+            ]),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_window(1_048_576)
+        .with_compact_signals(signals.clone());
+
+        let mut messages = vec![Message::user("hello")];
+        let mut sink = RecordCtxSink::default();
+        agent.run(&mut messages, &mut sink).await.unwrap();
+        // Measured usage replaces the pre-request len/4 estimate immediately.
+        assert_eq!(sink.measured.len(), 1);
+        assert_eq!(sink.measured[0].0, 20_000);
+        assert_eq!(
+            sink.measured[0].1,
+            ContextSplit::checked(20_000, 18_500, 1_500)
+        );
+        assert_eq!(signals.last_used.load(Ordering::Relaxed), 20_000);
+
+        // Turn 2 anchors on Turn 1's 20_000 measured total rather than dropping to len/4.
+        messages.push(Message::user("follow up"));
+        let mut sink2 = RecordCtxSink::default();
+        agent.run(&mut messages, &mut sink2).await.unwrap();
+        assert!(
+            sink2.estimates[0] >= 20_000,
+            "expected turn 2 estimate anchored on 20_000, got {:?}",
+            sink2.estimates
+        );
+        assert_eq!(sink2.measured[0].0, 21_000);
+
+        // Clearing messages drops the stale anchor instead of carrying 21_000 forward.
+        messages.clear();
+        messages.push(Message::user("fresh"));
+        let mut sink3 = RecordCtxSink::default();
+        agent.run(&mut messages, &mut sink3).await.unwrap();
+        assert!(
+            sink3.estimates[0] < 5_000,
+            "expected cleared session to drop stale 21k anchor, got {:?}",
+            sink3.estimates
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_managed_provider_skips_local_estimates_and_updates_last_used() {
+        struct SdkProvider {
+            inner: FakeProvider,
+        }
+        impl Provider for SdkProvider {
+            async fn chat_stream(
+                &self,
+                m: &[Message],
+                t: &[ToolSpec],
+                c: ToolChoice,
+            ) -> Result<EventStream, ProviderError> {
+                self.inner.chat_stream(m, t, c).await
+            }
+            fn manages_own_context(&self) -> bool {
+                true
+            }
+        }
+        #[derive(Default)]
+        struct SdkSink {
+            estimates: usize,
+            measured: Vec<(u64, u64)>,
+        }
+        impl EventSink for SdkSink {
+            fn on_context_estimate(&mut self, _used: u64, _ceiling: Option<u64>, _window: u64) {
+                self.estimates += 1;
+            }
+            fn on_context(
+                &mut self,
+                used: u64,
+                _ceiling: Option<u64>,
+                window: u64,
+                _split: Option<ContextSplit>,
+            ) {
+                self.measured.push((used, window));
+            }
+        }
+
+        let signals = super::CompactSignals::default();
+        let agent = Agent::new(
+            SdkProvider {
+                inner: FakeProvider::new(vec![vec![
+                    StreamEvent::Context {
+                        used: 147_903,
+                        window: 1_000_000,
+                        split: ContextSplit::checked(147_903, 144_483, 3_420),
+                    },
+                    StreamEvent::Content("done".into()),
+                    StreamEvent::Finish(FinishReason::Stop),
+                ]]),
+            },
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_window(1_000_000)
+        .with_compact_signals(signals.clone());
+
+        let mut messages = vec![Message::user("work")];
+        let mut sink = SdkSink::default();
+        agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(
+            sink.estimates, 0,
+            "SDK provider must not emit len/4 estimates"
+        );
+        assert_eq!(sink.measured, vec![(147_903, 1_000_000)]);
+        assert_eq!(signals.last_used.load(Ordering::Relaxed), 147_903);
     }
 }

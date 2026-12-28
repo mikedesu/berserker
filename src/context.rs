@@ -49,7 +49,7 @@ pub fn estimate_message(m: &Message) -> u64 {
 
 /// The provider's measured total for a turn, tolerating providers that report
 /// only the split (prompt + completion) without a `total`.
-fn measured_total(u: Usage) -> u64 {
+pub fn measured_total(u: Usage) -> u64 {
     if u.total_tokens > 0 {
         u.total_tokens
     } else {

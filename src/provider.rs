@@ -436,6 +436,15 @@ pub trait Provider: Send + Sync {
     fn preserve_tools_on_summary(&self) -> bool {
         false
     }
+
+    /// Whether the provider manages its own conversation window, compaction,
+    /// and live `StreamEvent::Context` measurements (true for the Mythos SDK
+    /// bridge). When `true`, the Rust agent loop skips local `len/4`
+    /// `on_context_estimate` emissions and local auto-compaction/trimming so it
+    /// never overwrites the SDK's real occupancy gauge or trims out from under it.
+    fn manages_own_context(&self) -> bool {
+        false
+    }
 }
 
 /// The runtime-selected provider. OpenAI-compatible profiles keep the native
@@ -500,6 +509,13 @@ impl Provider for AnyProvider {
         match self {
             AnyProvider::OpenAi(provider) => provider.preserve_tools_on_summary(),
             AnyProvider::Mythos(provider) => provider.preserve_tools_on_summary(),
+        }
+    }
+
+    fn manages_own_context(&self) -> bool {
+        match self {
+            AnyProvider::OpenAi(provider) => provider.manages_own_context(),
+            AnyProvider::Mythos(provider) => provider.manages_own_context(),
         }
     }
 }

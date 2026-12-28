@@ -4323,7 +4323,7 @@ fn fmt_tokens(n: u64) -> String {
 
 /// Footer context occupancy keeps one decimal place (`47.6k`, not `47.6 k`).
 fn fmt_context_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 999_950 {
         format!("{:.1}m", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
@@ -5633,6 +5633,15 @@ mod tests {
         let footer = footer_str(&app);
         assert!(footer.contains("ctx 52.6k"), "missing fallback: {footer}");
         assert!(!footer.contains('%'), "fabricated percentage: {footer}");
+    }
+
+    #[test]
+    fn fmt_context_tokens_avoids_1000k_rounding() {
+        assert_eq!(fmt_context_tokens(999), "999");
+        assert_eq!(fmt_context_tokens(47_600), "47.6k");
+        assert_eq!(fmt_context_tokens(999_949), "999.9k");
+        assert_eq!(fmt_context_tokens(999_950), "1.0m");
+        assert_eq!(fmt_context_tokens(1_000_000), "1.0m");
     }
 
     #[test]
