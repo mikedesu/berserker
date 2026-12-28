@@ -640,8 +640,90 @@ pub fn config_path() -> Option<PathBuf> {
     ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().join("config.toml"))
 }
 
+/// Path to the optional `0600` dotenv secrets file for headless/daemon runs:
+/// `$BERSERKER_ENV_FILE` if set, else `~/.config/berserker/env`.
+/// Live process environment variables always take precedence over entries here.
+pub fn env_file_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BERSERKER_ENV_FILE") {
+        return Some(PathBuf::from(p));
+    }
+    ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().join("env"))
+}
+
+/// Parse a minimal `KEY=VALUE` (or `export KEY=VALUE`) dotenv body into a map.
+/// Ignores blank lines and `#` comments; strips one pair of matching single or
+/// double quotes around the value.
+fn parse_env_file(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim();
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let val = v.trim();
+        let unquoted = if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        if !unquoted.is_empty() {
+            map.insert(key.to_string(), unquoted.to_string());
+        }
+    }
+    map
+}
+
+/// Load key/value fallbacks from a private (`0600` on Unix) env file if present.
+/// Refuses symlinks or group/world-readable files (fail-closed with a stderr warning).
+fn load_env_file(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return std::collections::HashMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        eprintln!(
+            "[config] ignoring env file {} (must be a regular file, not a symlink)",
+            path.display()
+        );
+        return std::collections::HashMap::new();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            eprintln!(
+                "[config] ignoring env file {} with overly broad permissions (run: chmod 600 {})",
+                path.display(),
+                path.display()
+            );
+            return std::collections::HashMap::new();
+        }
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_env_file(&text),
+        Err(e) => {
+            eprintln!("[config] failed to read env file {}: {e}", path.display());
+            std::collections::HashMap::new()
+        }
+    }
+}
+
 /// Load and resolve configuration from disk + environment + CLI overrides.
-/// A missing config file is not an error (defaults are used).
+/// A missing config file is not an error (defaults are used). When a variable
+/// is absent from the live process environment (e.g. under a headless daemon),
+/// falls back to the strictly `0600` `~/.config/berserker/env` file if present.
 pub fn load(cli: Overrides) -> Result<Config> {
     let file = match config_path() {
         Some(path) if path.exists() => {
@@ -651,7 +733,14 @@ pub fn load(cli: Overrides) -> Result<Config> {
         }
         _ => FileConfig::default(),
     };
-    Config::resolve(file, |k| std::env::var(k).ok(), cli)
+    let env_file = env_file_path()
+        .map(|p| load_env_file(&p))
+        .unwrap_or_default();
+    Config::resolve(
+        file,
+        |k| std::env::var(k).ok().or_else(|| env_file.get(k).cloned()),
+        cli,
+    )
 }
 
 #[cfg(test)]
@@ -1677,5 +1766,47 @@ mod tests {
             .expect("kiroku must stay enabled under --kiroku-only");
         assert_eq!(kc.agent_id.as_deref(), Some("deepseek"));
         assert_eq!(kc.bin.as_deref(), Some("/usr/local/bin/kiroku"));
+    }
+
+    #[test]
+    fn env_file_parses_dotenv_and_rejects_world_readable_permissions() {
+        let parsed = parse_env_file(
+            "# comment\nDEEPSEEK_API_KEY=sk-one\nexport OPENAI_API_KEY=\"sk-two\"\nEMPTY=\nBAD-KEY=nope\nSINGLE='sk-three'\n",
+        );
+        assert_eq!(
+            parsed.get("DEEPSEEK_API_KEY").map(String::as_str),
+            Some("sk-one")
+        );
+        assert_eq!(
+            parsed.get("OPENAI_API_KEY").map(String::as_str),
+            Some("sk-two")
+        );
+        assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("sk-three"));
+        assert!(!parsed.contains_key("EMPTY"));
+        assert!(!parsed.contains_key("BAD-KEY"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("berserker-env-file-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("env");
+            std::fs::write(&p, "DEEPSEEK_API_KEY=sk-secret-test\n").unwrap();
+
+            // Group/world readable -> fail-closed (ignored)
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_env_file(&p).is_empty());
+
+            // 0600 -> loaded cleanly
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = load_env_file(&p);
+            assert_eq!(
+                loaded.get("DEEPSEEK_API_KEY").map(String::as_str),
+                Some("sk-secret-test")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
