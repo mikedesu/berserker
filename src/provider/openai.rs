@@ -3,12 +3,15 @@
 //! credit exhaustion (HTTP 402) — the distinction ARTEX draws so only genuine
 //! exhaustion would trigger failover, not rate-limiting.
 
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_stream::try_stream;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::Serialize;
+
+use crate::session::SpendLedger;
 
 use super::{
     EventStream, FinishReason, Message, Provider, ProviderError, StreamEvent, ToolChoice, ToolSpec,
@@ -23,6 +26,9 @@ pub struct OpenAiCompatible {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    profile: String,
+    ledger: Option<SpendLedger>,
+    session_id: Arc<StdMutex<Option<String>>>,
     reasoning_effort: Option<String>,
     replay_reasoning: bool,
     preserve_tools_on_summary: bool,
@@ -35,11 +41,28 @@ impl OpenAiCompatible {
             base_url,
             model,
             api_key,
+            profile: "openai".to_string(),
+            ledger: None,
+            session_id: Arc::new(StdMutex::new(None)),
             reasoning_effort: None,
             replay_reasoning: true,
             preserve_tools_on_summary: false,
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Attach a spend ledger so every completed HTTP response with non-zero
+    /// token usage is persisted into `sessions.db` (`spend` table) for
+    /// `berserker spend` and external trackers like `llm-stat-tracker`.
+    pub fn with_ledger(mut self, profile: impl Into<String>, ledger: SpendLedger) -> Self {
+        self.profile = profile.into();
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Attribute subsequent spend-ledger rows to this persisted session id.
+    pub fn set_session_id(&self, id: &str) {
+        *self.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
     }
 
     /// Add an OpenAI-format `reasoning_effort` request field. The runtime wires
@@ -155,6 +178,10 @@ impl Provider for OpenAiCompatible {
         };
 
         let resp = self.send_with_retry(&body).await?;
+        let ledger = self.ledger.clone();
+        let profile = self.profile.clone();
+        let model = self.model.clone();
+        let session_id = self.session_id.clone();
 
         let stream = try_stream! {
             let mut events = resp.bytes_stream().eventsource();
@@ -167,6 +194,13 @@ impl Provider for OpenAiCompatible {
                     .map_err(|e| ProviderError::Decode(format!("{e}: {}", event.data)))?;
 
                 if let Some(usage) = chunk.usage {
+                    record_http_usage(
+                        ledger.as_ref(),
+                        &profile,
+                        &model,
+                        &session_id,
+                        &usage,
+                    );
                     yield StreamEvent::Usage(usage);
                 }
                 for choice in chunk.choices {
@@ -206,6 +240,30 @@ impl Provider for OpenAiCompatible {
 
     fn preserve_tools_on_summary(&self) -> bool {
         self.preserve_tools_on_summary
+    }
+}
+
+fn record_http_usage(
+    ledger: Option<&SpendLedger>,
+    profile: &str,
+    model: &str,
+    session_id: &StdMutex<Option<String>>,
+    usage: &Usage,
+) {
+    let has_tokens = usage.prompt_tokens > 0
+        || usage.completion_tokens > 0
+        || usage.total_tokens > 0
+        || usage.prompt_cache_hit_tokens > 0;
+    if !has_tokens {
+        return;
+    }
+    let Some(ledger) = ledger else {
+        return;
+    };
+    let sid = session_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let cost = crate::pricing::estimate_usd(model, usage).unwrap_or(0.0);
+    if let Err(e) = ledger.record(profile, model, sid.as_deref(), usage, cost) {
+        tracing::warn!(error = %e, profile, model, "failed to record HTTP usage");
     }
 }
 
@@ -517,6 +575,60 @@ mod tests {
             chunk.choices[0].delta.reasoning_content.as_deref(),
             Some("think")
         );
+    }
+
+    #[test]
+    fn record_http_usage_persists_deepseek_tokens_cache_hits_and_estimated_cost() {
+        let store = crate::session::Store::open_memory().unwrap();
+        let ledger = SpendLedger::new(store.clone());
+        let sid = StdMutex::new(Some("sess-ds-1".to_string()));
+        let usage = Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 100_000,
+            total_tokens: 1_100_000,
+            prompt_cache_hit_tokens: 900_000,
+            prompt_cache_miss_tokens: 100_000,
+        };
+        record_http_usage(Some(&ledger), "deepseek", "deepseek-flash", &sid, &usage);
+        // Zero-token chunks must not pollute the spend table.
+        record_http_usage(
+            Some(&ledger),
+            "deepseek",
+            "deepseek-flash",
+            &sid,
+            &Usage::default(),
+        );
+        // Local llama profile records tokens with $0 cost.
+        let local_usage = Usage {
+            prompt_tokens: 2048,
+            completion_tokens: 256,
+            total_tokens: 2304,
+            prompt_cache_hit_tokens: 1024,
+            prompt_cache_miss_tokens: 1024,
+        };
+        record_http_usage(
+            Some(&ledger),
+            "llama",
+            "son-of-anton-v8",
+            &StdMutex::new(None),
+            &local_usage,
+        );
+
+        let rows = store.spend_rows(None, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].profile, "deepseek");
+        assert_eq!(rows[0].model, "deepseek-flash");
+        assert_eq!(rows[0].session_id.as_deref(), Some("sess-ds-1"));
+        assert_eq!(rows[0].prompt_tokens, 1_000_000);
+        assert_eq!(rows[0].cache_read_tokens, 900_000);
+        assert_eq!(rows[0].completion_tokens, 100_000);
+        assert!(rows[0].cost_usd > 0.0);
+
+        assert_eq!(rows[1].profile, "llama");
+        assert_eq!(rows[1].model, "son-of-anton-v8");
+        assert!(rows[1].session_id.is_none());
+        assert_eq!(rows[1].cache_read_tokens, 1024);
+        assert_eq!(rows[1].cost_usd, 0.0);
     }
 
     #[test]

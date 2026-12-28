@@ -457,11 +457,11 @@ pub enum AnyProvider {
 
 impl AnyProvider {
     /// Attach this run to a persisted session id (spend-ledger attribution).
-    /// A no-op for HTTP profiles.
     pub fn set_session_id(&self, id: &str) {
         crate::diagnostics::attach_session(id);
-        if let AnyProvider::Mythos(provider) = self {
-            provider.set_session_id(id);
+        match self {
+            AnyProvider::OpenAi(provider) => provider.set_session_id(id),
+            AnyProvider::Mythos(provider) => provider.set_session_id(id),
         }
     }
 

@@ -611,6 +611,13 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
             .with_preserve_tools_on_summary(true),
         _ => provider,
     };
+    let provider = match open_store() {
+        Ok(store) => provider.with_ledger(cfg.profile.as_str(), SpendLedger::new(store)),
+        Err(e) => {
+            tracing::debug!(error = %e, "spend ledger unavailable for HTTP profile");
+            provider
+        }
+    };
     Ok(AnyProvider::OpenAi(provider))
 }
 
@@ -712,7 +719,24 @@ fn build_provider_for_store(cfg: &Config, store: &Store) -> Result<AnyProvider> 
             mythos_bridge_config_for_store(cfg, store)?,
         )));
     }
-    build_provider(cfg)
+    if cfg.api_key.is_none() && cfg.profile.requires_key() {
+        let vars = cfg.profile.key_env_vars().join(" or ");
+        anyhow::bail!(
+            "no API key for profile '{}' — set {vars} (or BERSERKER_API_KEY)",
+            cfg.profile.as_str()
+        );
+    }
+    let provider =
+        OpenAiCompatible::new(cfg.base_url.clone(), cfg.model.clone(), cfg.api_key.clone());
+    let provider = match cfg.profile {
+        Profile::Deepseek => provider.with_reasoning_effort(cfg.effort.clone()),
+        Profile::Llama => provider
+            .with_reasoning_replay(false)
+            .with_preserve_tools_on_summary(true),
+        _ => provider,
+    }
+    .with_ledger(cfg.profile.as_str(), SpendLedger::new(store.clone()));
+    Ok(AnyProvider::OpenAi(provider))
 }
 
 /// Whether the startup banner should show for this invocation: the interactive / agentic

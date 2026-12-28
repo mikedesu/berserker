@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS spend (
   profile           TEXT NOT NULL,
   model             TEXT NOT NULL,
   prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   completion_tokens INTEGER NOT NULL DEFAULT 0,
   total_tokens      INTEGER NOT NULL DEFAULT 0,
   cost_usd          REAL NOT NULL DEFAULT 0
@@ -929,14 +930,15 @@ impl Store {
     pub fn record_spend(&self, row: &SpendRow) -> rusqlite::Result<()> {
         self.lock().execute(
             "INSERT INTO spend \
-             (created, session_id, profile, model, prompt_tokens, completion_tokens, total_tokens, cost_usd) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (created, session_id, profile, model, prompt_tokens, cache_read_tokens, completion_tokens, total_tokens, cost_usd) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 row.created,
                 row.session_id,
                 row.profile,
                 row.model,
                 row.prompt_tokens as i64,
+                row.cache_read_tokens as i64,
                 row.completion_tokens as i64,
                 row.total_tokens as i64,
                 row.cost_usd,
@@ -991,8 +993,8 @@ impl Store {
     ) -> rusqlite::Result<Vec<SpendRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT created, session_id, profile, model, prompt_tokens, completion_tokens, \
-                    total_tokens, cost_usd FROM spend \
+            "SELECT created, session_id, profile, model, prompt_tokens, cache_read_tokens, \
+                    completion_tokens, total_tokens, cost_usd FROM spend \
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR substr(created, 1, 7) = ?2) \
              ORDER BY id",
         )?;
@@ -1003,9 +1005,10 @@ impl Store {
                 profile: row.get(2)?,
                 model: row.get(3)?,
                 prompt_tokens: row.get::<_, i64>(4)? as u64,
-                completion_tokens: row.get::<_, i64>(5)? as u64,
-                total_tokens: row.get::<_, i64>(6)? as u64,
-                cost_usd: row.get(7)?,
+                cache_read_tokens: row.get::<_, i64>(5)? as u64,
+                completion_tokens: row.get::<_, i64>(6)? as u64,
+                total_tokens: row.get::<_, i64>(7)? as u64,
+                cost_usd: row.get(8)?,
             })
         })?;
         rows.collect()
@@ -1334,6 +1337,7 @@ pub struct SpendRow {
     pub profile: String,
     pub model: String,
     pub prompt_tokens: u64,
+    pub cache_read_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub cost_usd: f64,
@@ -1366,6 +1370,7 @@ impl SpendLedger {
             profile: profile.to_string(),
             model: model.to_string(),
             prompt_tokens: usage.prompt_tokens,
+            cache_read_tokens: usage.prompt_cache_hit_tokens,
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cost_usd,
@@ -1480,6 +1485,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !names.iter().any(|name| name == "promoted") {
         conn.execute(
             "ALTER TABLE mythos_chats ADD COLUMN promoted INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+
+    let mut spend_cols = conn.prepare("PRAGMA table_info(spend)")?;
+    let spend_names = spend_cols
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !spend_names.iter().any(|name| name == "cache_read_tokens") {
+        conn.execute(
+            "ALTER TABLE spend ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -2295,6 +2311,7 @@ mod tests {
             profile: profile.into(),
             model: "m".into(),
             prompt_tokens: 10,
+            cache_read_tokens: 4,
             completion_tokens: 5,
             total_tokens: 15,
             cost_usd: cost,
