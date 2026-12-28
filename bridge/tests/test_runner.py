@@ -98,6 +98,26 @@ class ContextWindowTests(unittest.TestCase):
             with self.assertRaises(runner.BridgeError):
                 runner._context_window(bad)
 
+    def test_compact_at_and_sdk_auto_compact_window(self):
+        self.assertEqual(runner._compact_at(800_000), 800_000)
+        self.assertEqual(runner._compact_at(0), 0)
+        self.assertEqual(runner._compact_at(None), 0)
+        for bad in (-1, 1.5, "800000", True, []):
+            with self.assertRaises(runner.BridgeError):
+                runner._compact_at(bad)
+
+        # Default Mythos (1M window, compact_at=0) forwards full 1M so SDK compacts near ~967k.
+        self.assertEqual(runner._sdk_auto_compact_window(1_000_000, 0), 1_000_000)
+        # Explicit compact_at overrides down; values above context_window are capped.
+        self.assertEqual(runner._sdk_auto_compact_window(1_000_000, 800_000), 800_000)
+        self.assertEqual(runner._sdk_auto_compact_window(1_000_000, 2_000_000), 1_000_000)
+        # Explicit compact_at without a known context_window still applies when >= 100k.
+        self.assertEqual(runner._sdk_auto_compact_window(0, 500_000), 500_000)
+        # Unknown/small values below CLI minimum (100k) omit the override.
+        self.assertIsNone(runner._sdk_auto_compact_window(0, 0))
+        self.assertIsNone(runner._sdk_auto_compact_window(1_000_000, 50_000))
+        self.assertIsNone(runner._sdk_auto_compact_window(64_000, 0))
+
 
 class HeaderTests(unittest.TestCase):
     def test_workspace_header_is_the_only_custom_header(self):
@@ -195,6 +215,43 @@ class TextChatTests(unittest.IsolatedAsyncioTestCase):
                 "MCP_TOOL_TIMEOUT": "1800000",
             },
         )
+        await bridge.close()
+
+    async def test_initialize_sets_sdk_auto_compact_window_env(self):
+        client = SimpleNamespace(connect=mock.AsyncMock(), disconnect=mock.AsyncMock())
+        options = mock.Mock()
+        sdk = SimpleNamespace(
+            ClaudeAgentOptions=options,
+            ClaudeSDKClient=mock.Mock(return_value=client),
+        )
+        bridge = runner.Bridge(mock.AsyncMock())
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}), mock.patch.dict(
+            os.environ, {}, clear=True
+        ):
+            await bridge.initialize(
+                {
+                    "workspace_id": "fixture-workspace",
+                    "credential_source": "stored",
+                    "context_window": 1_000_000,
+                    "compact_at": 0,
+                }
+            )
+            self.assertEqual(
+                options.call_args.kwargs["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
+                "1000000",
+            )
+            await bridge.initialize(
+                {
+                    "workspace_id": "fixture-workspace",
+                    "credential_source": "stored",
+                    "context_window": 1_000_000,
+                    "compact_at": 800_000,
+                }
+            )
+            self.assertEqual(
+                options.call_args.kwargs["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
+                "800000",
+            )
         await bridge.close()
 
     async def test_environment_credential_source_is_rejected(self):

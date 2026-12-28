@@ -604,7 +604,7 @@ impl<P: Provider> Agent<P> {
         sink: Option<&mut dyn EventSink>,
     ) -> FoldAttempt {
         // Keep less verbatim when the threshold is small, so the fold actually
-        // drops `used` below it (the 800k default leaves `keep` untouched).
+        // drops `used` below it (a 1M ceiling leaves `keep` untouched).
         let keep = match self.budget.threshold() {
             Some(t) => self.keep.min(t / 2),
             None => self.keep,
@@ -4084,7 +4084,7 @@ mod tests {
         agent.run(&mut messages, &mut sink).await.unwrap();
         assert_eq!(sink.calls, 1);
         assert_eq!(sink.window, 128_000);
-        assert_eq!(sink.ceiling, Some(108_800));
+        assert_eq!(sink.ceiling, Some(112_000));
         assert!(sink.used > 0);
 
         // A configured compact_at below the ceiling is reported as the threshold.

@@ -674,6 +674,7 @@ fn mythos_bridge_config(cfg: &Config) -> Result<BridgeConfig> {
     bridge.max_budget_usd = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
     bridge.effort = cfg.effort.clone();
     bridge.context_window = cfg.context_window;
+    bridge.compact_at = cfg.compact_at;
     bridge.ledger = ledger;
     Ok(bridge)
 }
@@ -696,6 +697,7 @@ fn mythos_bridge_config_for_store(cfg: &Config, store: &Store) -> Result<BridgeC
     bridge.max_budget_usd = effective_cost_cap(cfg.max_cost_usd, cfg.monthly_cap_usd, month_spent)?;
     bridge.effort = cfg.effort.clone();
     bridge.context_window = cfg.context_window;
+    bridge.compact_at = cfg.compact_at;
     bridge.ledger = ledger;
     Ok(bridge)
 }

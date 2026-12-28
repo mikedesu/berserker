@@ -133,14 +133,15 @@ impl Profile {
     }
 
     /// Default `compact_at`: the token threshold at which context is folded,
-    /// capped by the window ceiling. `0` = unset (fold only at the ceiling). On
-    /// deepseek-flash the 1M window's ~891k ceiling rarely fires and a near-window
-    /// request is costly, so fold earlier by default. Overridable in config.
-    /// Mythos: the SDK compacts its own conversation, so berserker does not.
+    /// capped by the window ceiling. `0` = unset (fold only at the ~97% window
+    /// ceiling; on Mythos, the bridge sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to
+    /// the full context window so the SDK compacts near ~96.7% / ~967k rather
+    /// than Anthropic's lower server-pushed default). Overridable via
+    /// `--compact-at`, `$BERSERKER_COMPACT_AT`, or `config.toml`.
     pub fn default_compact_at(self) -> u64 {
         match self {
-            Profile::Deepseek => 800_000,
-            Profile::Openai
+            Profile::Deepseek
+            | Profile::Openai
             | Profile::Openrouter
             | Profile::Local
             | Profile::Llama
@@ -192,6 +193,7 @@ mod tests {
             "https://api.deepseek.com"
         );
         assert_eq!(Profile::default().default_effort(), "max");
+        assert_eq!(Profile::default().default_compact_at(), 0);
     }
 
     #[test]

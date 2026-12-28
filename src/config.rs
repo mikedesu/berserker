@@ -1053,20 +1053,27 @@ mod tests {
 
     #[test]
     fn compact_at_defaults_to_profile_and_overrides() {
-        // deepseek default 800k
+        // all profiles default to 0 (unset => fold only at the ~97% context ceiling)
         let cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default()).unwrap();
-        assert_eq!(cfg.compact_at, 800_000);
-        // openai default is 0 (unset ⇒ ceiling only)
+        assert_eq!(cfg.compact_at, 0);
         let cfg = Config::resolve(
             FileConfig::default(),
             |_| None,
             Overrides {
-                profile: Some("openai".into()),
+                profile: Some("mythos".into()),
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(cfg.compact_at, 0);
+        // env beats default
+        let cfg = Config::resolve(
+            FileConfig::default(),
+            env_from(&[("BERSERKER_COMPACT_AT", "500000")]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.compact_at, 500_000);
         // cli beats env beats default
         let cfg = Config::resolve(
             FileConfig::default(),

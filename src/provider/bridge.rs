@@ -73,8 +73,12 @@ pub struct BridgeConfig {
     pub max_budget_usd: Option<f64>,
     pub effort: String,
     /// Model context window selected by the Rust config. `0` means unknown;
-    /// forwarded to the sidecar only as the denominator for SDK usage updates.
+    /// forwarded to the sidecar as the live gauge denominator and default SDK
+    /// auto-compact window (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`).
     pub context_window: u64,
+    /// Optional explicit auto-compact window override in tokens (`0` = use full
+    /// `context_window`, letting the SDK compact near ~96.7%).
+    pub compact_at: u64,
     /// Best-effort spend ledger; `None` in tests and when the DB is unavailable.
     pub ledger: Option<SpendLedger>,
     /// `None` uses the `uv run --project <bridge>` recipe. Tests inject a fake
@@ -94,6 +98,7 @@ impl std::fmt::Debug for BridgeConfig {
             .field("max_budget_usd", &self.max_budget_usd)
             .field("effort", &self.effort)
             .field("context_window", &self.context_window)
+            .field("compact_at", &self.compact_at)
             .field("command", &self.command)
             .field("bridge_dir", &self.bridge_dir)
             .finish_non_exhaustive()
@@ -109,6 +114,7 @@ impl BridgeConfig {
             max_budget_usd: Some(DEFAULT_MAX_BUDGET_USD),
             effort: DEFAULT_EFFORT.into(),
             context_window: 0,
+            compact_at: 0,
             ledger: None,
             command: None,
             bridge_dir: None,
@@ -342,6 +348,7 @@ impl Inner {
             "max_budget_usd": remaining,
             "effort": cfg.effort,
             "context_window": cfg.context_window,
+            "compact_at": cfg.compact_at,
             "credential_source": "stored",
             "text_chat": cfg.text_chat,
             "resume": resume.map(|saved| saved.sdk_id.to_string()),

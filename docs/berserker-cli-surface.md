@@ -132,9 +132,9 @@ Plain REPL (`repl`) slash commands: `/exit`, `/quit`, `/reset`, `/login`.
 - Diagnostic journal (schema v2, default under `~/.local/state/berserker/debug/`, mode `0600` in `0700` dir): metadata only (IDs, phases, tool rounds, opaque call IDs, sanitized tool names, outcome/error kinds, timings, numeric token/cost buckets). Never records prompts, reasoning, replies, tool arguments/results, paths, or credentials.
 - Interactive `run`/`resume` TUI sessions surface a `y`/`n` approval popup for out-of-workspace writes (session exact-path whitelist); denied shell commands show a single-line, redaction-routed, 240-character `command: ...` preview on the operator surface only.
 - Provider profile defaults (`src/provider/profile.rs`):
-  - `deepseek`: `https://api.deepseek.com` / `deepseek-flash` (`effort=max`, 1M window, `compact_at=800k`, replays wire reasoning)
+  - `deepseek`: `https://api.deepseek.com` / `deepseek-flash` (`effort=max`, 1M window, `compact_at=0` -> ~97% ceiling, replays wire reasoning)
   - `openrouter`: `https://openrouter.ai/api/v1` / `deepseek/deepseek-chat`
-  - `openai`: `https://api.openai.com/v1` / `gpt-4o-mini` (128K window)
+  - `openai`: `https://api.openai.com/v1` / `gpt-4o-mini` (128K window, 16K reserve ceiling)
   - `local`: `http://localhost:11434/v1` / `llama3` (no key required)
-  - `llama`: `http://127.0.0.1:8081/v1` / `auto` (no key required unless server auth enabled via `BERSERKER_API_KEY`; discovers alias & `n_ctx`; strips wire reasoning replay; preserves tools & live tail on compaction)
-  - `mythos`: `sdk://anthropic` / `claude-mythos-5-2` (`effort=high`, 1M window, default $50 per-run cap, Claude Code Console credential via Python sidecar)
+  - `llama`: `http://127.0.0.1:8081/v1` / `auto` (no key required unless server auth enabled via `BERSERKER_API_KEY`; discovers alias & `n_ctx`; ~97% ceiling; strips wire reasoning replay; preserves tools & live tail on compaction)
+  - `mythos`: `sdk://anthropic` / `claude-mythos-5-2` (`effort=high`, 1M window, `compact_at=0` -> forwards `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000` so SDK compacts near ~96.7% / ~967k, default $50 per-run cap, Claude Code Console credential via Python sidecar)

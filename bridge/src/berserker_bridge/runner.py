@@ -17,6 +17,7 @@ from . import protocol
 DEFAULT_MODEL = "claude-mythos-5-2"
 DEFAULT_EFFORT = "high"
 DEFAULT_MAX_BUDGET_USD = 50.0
+MIN_SDK_AUTOCOMPACT_WINDOW = 100_000
 MAX_RESPONSE_IDENTITIES = 4_096
 WORKSPACE_CONFIG = Path.home() / ".config" / "anthropic" / "configs" / "default.json"
 SECRET_KEY_RE = re.compile(r"(?i)\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}")
@@ -108,6 +109,8 @@ class Bridge:
         budget = request.get("max_budget_usd")
         sdk_budget = _sdk_budget(budget)
         context_window = _context_window(request.get("context_window"))
+        compact_at = _compact_at(request.get("compact_at"))
+        auto_compact_window = _sdk_auto_compact_window(context_window, compact_at)
 
         specs = _tool_specs(request.get("tools") or [])
         # text_chat is the existing saved-chat protocol mode.
@@ -182,6 +185,12 @@ class Bridge:
         # commands especially). Raise the CLI's per-call MCP wall clock so a slow
         # but legitimate tool is not cancelled out from under the Rust side.
         tool_timeout = os.environ.get("MCP_TOOL_TIMEOUT") or "1800000"
+        sdk_env = {
+            "ANTHROPIC_CUSTOM_HEADERS": _custom_headers(workspace_id),
+            "MCP_TOOL_TIMEOUT": tool_timeout,
+        }
+        if auto_compact_window is not None:
+            sdk_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(auto_compact_window)
         options = ClaudeAgentOptions(
             model=model,
             max_budget_usd=sdk_budget,
@@ -204,10 +213,7 @@ class Bridge:
             effort=effort,
             resume=resume,
             verbatim_prompts=text_chat,
-            env={
-                "ANTHROPIC_CUSTOM_HEADERS": _custom_headers(workspace_id),
-                "MCP_TOOL_TIMEOUT": tool_timeout,
-            },
+            env=sdk_env,
             system_prompt=system_prompt,
         )
         client = ClaudeSDKClient(options=options)
@@ -749,6 +755,32 @@ def _context_window(value: Any) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     raise BridgeError("context_window must be a positive integer, 0, or null")
+
+
+def _compact_at(value: Any) -> int:
+    """`init.compact_at`: positive tokens, `0`/null = full context_window."""
+
+    if value is None or value == 0:
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    raise BridgeError("compact_at must be a positive integer, 0, or null")
+
+
+def _sdk_auto_compact_window(context_window: int, compact_at: int) -> int | None:
+    """Resolve `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for the bundled Claude CLI.
+
+    The CLI enforces a 100k minimum and caps to the model's window, compacting
+    near ~96.7% of the configured window (e.g. ~967k on a 1,000,000 window).
+    Setting this overrides Anthropic's lower server-pushed default (~33%).
+    """
+
+    target = compact_at if compact_at > 0 else context_window
+    if context_window > 0 and target > context_window:
+        target = context_window
+    if target < MIN_SDK_AUTOCOMPACT_WINDOW:
+        return None
+    return target
 
 
 def _tool_specs(tools: Any) -> list[tuple[str, str, dict[str, Any]]]:

@@ -16,8 +16,8 @@ use crate::provider::{Message, Usage};
 
 /// opencode's heuristic: ~4 characters per token.
 const CHARS_PER_TOKEN: u64 = 4;
-/// Share of the window kept free for the reply before compaction.
-const RESERVE_SHARE: f64 = 0.15;
+/// Share of the window kept free for the reply before compaction (3% -> ~97% ceiling).
+const RESERVE_SHARE: f64 = 0.03;
 /// Floor on that reserve, unless the window is too small to give it up.
 const RESERVE_MIN: u64 = 16_000;
 
@@ -163,8 +163,9 @@ impl Budget {
     }
 
     /// The window-derived safety ceiling: the window minus a reply reserve of
-    /// `max(15%, 16k)` (just 15% when the window is too small to give up 16k).
-    /// `None` when the window is unknown. Matches opencode's `calculateCeiling`.
+    /// `max(3%, 16k)` (just 3% when the window is too small to give up 16k).
+    /// `None` when the window is unknown. Gives ~97% on 1M+ windows while keeping
+    /// a 16k reply floor on smaller windows.
     pub fn ceiling(&self) -> Option<u64> {
         if self.window == 0 {
             return None;
@@ -239,22 +240,26 @@ mod tests {
     }
 
     #[test]
-    fn ceiling_reserves_15pct_or_16k() {
-        // 128k window: 15% = 19200 > 16k, so reserve 19200 → ceiling 108800.
-        assert_eq!(Budget::new(128_000).ceiling(), Some(108_800));
-        // 40k window: 15% = 6000 < 16k but window ≥ 32k, so reserve 16k → 24000.
+    fn ceiling_reserves_3pct_or_16k() {
+        // 1M binary window: 3% = 31457 > 16k, so reserve 31457 -> ceiling 1_017_119 (~97%).
+        assert_eq!(Budget::new(1_048_576).ceiling(), Some(1_017_119));
+        // 1M decimal window: 3% = 30000 > 16k -> ceiling 970_000 (97%).
+        assert_eq!(Budget::new(1_000_000).ceiling(), Some(970_000));
+        // 128k window: 3% = 3840 < 16k, so reserve 16k -> ceiling 112_000.
+        assert_eq!(Budget::new(128_000).ceiling(), Some(112_000));
+        // 40k window: 3% = 1200 < 16k and window >= 32k, so reserve 16k -> 24_000.
         assert_eq!(Budget::new(40_000).ceiling(), Some(24_000));
-        // 10k window: too small to give up 16k, so reserve 15% = 1500 → 8500.
-        assert_eq!(Budget::new(10_000).ceiling(), Some(8_500));
+        // 10k window: too small to give up 16k, so reserve 3% = 300 -> 9_700.
+        assert_eq!(Budget::new(10_000).ceiling(), Some(9_700));
         // Unknown window: no ceiling.
         assert_eq!(Budget::new(0).ceiling(), None);
     }
 
     #[test]
     fn is_due_only_with_a_known_window() {
-        let b = Budget::new(128_000); // ceiling 108_800
-        assert!(!b.is_due(108_799));
-        assert!(b.is_due(108_800));
+        let b = Budget::new(128_000); // ceiling 112_000
+        assert!(!b.is_due(111_999));
+        assert!(b.is_due(112_000));
         assert!(b.is_due(200_000));
         // Unknown window never compacts, however large the estimate.
         assert!(!Budget::new(0).is_due(10_000_000));
@@ -313,15 +318,15 @@ mod tests {
 
     #[test]
     fn threshold_is_min_of_ceiling_and_compact_at() {
-        // 1M window (ceiling 891_290) + compact_at 800k → fold at 800k.
+        // 1M window (ceiling 1_017_119) + compact_at 800k -> fold at 800k.
         let b = Budget::new(1_048_576).with_compact_at(800_000);
-        assert_eq!(b.ceiling(), Some(891_290));
+        assert_eq!(b.ceiling(), Some(1_017_119));
         assert_eq!(b.threshold(), Some(800_000));
         assert!(b.is_due(800_000));
         assert!(!b.is_due(799_999));
         // A small window's ceiling still caps a large compact_at.
         let b = Budget::new(128_000).with_compact_at(800_000);
-        assert_eq!(b.threshold(), Some(108_800));
+        assert_eq!(b.threshold(), Some(112_000));
         // Unknown window + explicit threshold → fold at that threshold.
         let b = Budget::new(0).with_compact_at(200_000);
         assert_eq!(b.ceiling(), None);
