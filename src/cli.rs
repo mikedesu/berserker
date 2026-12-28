@@ -195,6 +195,18 @@ pub struct Cli {
     #[arg(long = "read-only", global = true)]
     pub read_only: bool,
 
+    /// Restrict tools strictly to Kiroku autobiographical memory (`kiroku_*`,
+    /// including write tools for consolidation) and disable shell, filesystem,
+    /// network, remember, skills, agent-bbs, Telegram, and project-context
+    /// pickup. Used by Kiroku unattended Pass 1 sleep consolidation for
+    /// prompt-injection isolation.
+    #[arg(
+        long = "kiroku-only",
+        global = true,
+        conflicts_with_all = ["no_kiroku", "slayer", "read_only"]
+    )]
+    pub kiroku_only: bool,
+
     /// Zero-nag autonomous mode: the agent may write **anywhere**, no asking — project
     /// write-confinement is off, for the file tools and `shell` alike. The hard floors
     /// still apply: never `rm -rf /` or clobber `/etc`/`/boot`/system paths (the
@@ -594,5 +606,31 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn kiroku_only_parses_globally_and_conflicts_with_incompatible_modes() {
+        let cli = Cli::try_parse_from([
+            "berserker",
+            "--profile",
+            "deepseek",
+            "--kiroku-only",
+            "--kiroku-agent",
+            "deepseek",
+            "--no-tui",
+            "--no-stream",
+            "run",
+            "consolidate",
+        ])
+        .unwrap();
+        assert!(cli.kiroku_only);
+        assert_eq!(cli.kiroku_agent.as_deref(), Some("deepseek"));
+
+        for conflict in ["--no-kiroku", "--slayer", "--read-only"] {
+            assert!(
+                Cli::try_parse_from(["berserker", "--kiroku-only", conflict, "run", "hi"]).is_err(),
+                "--kiroku-only must conflict with {conflict}"
+            );
+        }
     }
 }

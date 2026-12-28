@@ -511,6 +511,14 @@ impl<P: Provider> Agent<P> {
         self.max_tool_rounds
     }
 
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tools
+            .specs()
+            .into_iter()
+            .map(|spec| spec.function.name)
+            .collect()
+    }
+
     /// Interrupt any provider-owned turn that outlived a dropped `run` future.
     /// Callers use this after operator cancellation before checkpointing or
     /// accepting another instruction.

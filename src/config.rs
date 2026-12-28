@@ -102,6 +102,10 @@ pub struct Config {
     /// active whenever the `kiroku` binary is found on disk; `None` ⇒ disabled
     /// via `--no-kiroku`, `$BERSERKER_NO_KIROKU`, or `[kiroku].enabled = false`.
     pub kiroku: Option<KirokuConfig>,
+    /// Mechanically lock the tool registry to Kiroku memory tools only (`--kiroku-only`):
+    /// drops shell, filesystem, network, remember, skills, agent-bbs, Telegram,
+    /// slayer mode, and working-directory project context pickup.
+    pub kiroku_only: bool,
 }
 
 /// Resolved Kiroku settings. Lineage defaults to inference from `(model, profile)`
@@ -285,6 +289,8 @@ pub struct Overrides {
     pub no_kiroku: bool,
     /// `--kiroku-agent <id>`; override the Kiroku lineage ID for this session.
     pub kiroku_agent: Option<String>,
+    /// `--kiroku-only`; mechanically restrict tools strictly to Kiroku memory.
+    pub kiroku_only: bool,
 }
 
 impl Config {
@@ -523,21 +529,33 @@ impl Config {
             })
         };
 
-        // Slayer mode (zero-nag): on if any source requests it (CLI / env / file).
-        // OR semantics — a boolean "on" switch, not a precedence value.
-        let slayer = cli.slayer
-            || get_env("BERSERKER_SLAYER").is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            || file.engagement.slayer.unwrap_or(false);
+        let kiroku_only = cli.kiroku_only;
+
+        // Under `--kiroku-only`, strip all non-Kiroku ambient surfaces regardless
+        // of config file or environment variables so unattended sleep Pass 1 stays
+        // mechanically isolated from shell, filesystem, network, and chat relays.
+        let skills_dirs = if kiroku_only { Vec::new() } else { skills_dirs };
+        let allow_write = if kiroku_only { Vec::new() } else { allow_write };
+        let agent_bbs = if kiroku_only { None } else { agent_bbs };
+        let telegram = if kiroku_only { None } else { telegram };
+
+        // Slayer mode (zero-nag): on if any source requests it (CLI / env / file),
+        // except `--kiroku-only` always forces it off.
+        let slayer = !kiroku_only
+            && (cli.slayer
+                || get_env("BERSERKER_SLAYER").is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                || file.engagement.slayer.unwrap_or(false));
 
         // Project-context files: on by default, disabled by ANY source (CLI
-        // `--no-project-context`, `$BERSERKER_NO_PROJECT_CONTEXT`, or
-        // `[prompt].project_context = false`).
-        let project_context = !cli.no_project_context
+        // `--no-project-context`, `--kiroku-only`, `$BERSERKER_NO_PROJECT_CONTEXT`,
+        // or `[prompt].project_context = false`).
+        let project_context = !kiroku_only
+            && !cli.no_project_context
             && !get_env("BERSERKER_NO_PROJECT_CONTEXT").is_some_and(|v| {
                 matches!(
                     v.trim().to_ascii_lowercase().as_str(),
@@ -547,15 +565,17 @@ impl Config {
             && file.prompt.project_context != Some(false);
 
         // Kiroku memory: active by default when the binary is installed; disabled
-        // by `--no-kiroku`, `$BERSERKER_NO_KIROKU`, or `[kiroku].enabled = false`.
-        let kiroku_disabled = cli.no_kiroku
-            || get_env("BERSERKER_NO_KIROKU").is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            || file.kiroku.enabled == Some(false);
+        // by `--no-kiroku`, `$BERSERKER_NO_KIROKU`, or `[kiroku].enabled = false`
+        // unless `--kiroku-only` explicitly demands Kiroku.
+        let kiroku_disabled = !kiroku_only
+            && (cli.no_kiroku
+                || get_env("BERSERKER_NO_KIROKU").is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                || file.kiroku.enabled == Some(false));
         let kiroku = if kiroku_disabled {
             None
         } else {
@@ -599,6 +619,7 @@ impl Config {
             telegram,
             project_context,
             kiroku,
+            kiroku_only,
         })
     }
 }
@@ -1597,5 +1618,64 @@ mod tests {
         .kiroku
         .unwrap();
         assert_eq!(k_cli.agent_id.as_deref(), Some("cli_agent"));
+    }
+
+    #[test]
+    fn kiroku_only_strips_ambient_surfaces_and_forces_kiroku_on() {
+        let file = FileConfig {
+            engagement: EngagementFile {
+                slayer: Some(true),
+                allow_write: vec!["/tmp/extra".into()],
+                ..Default::default()
+            },
+            skills: SkillsFile {
+                dirs: vec!["/tmp/skills".into()],
+            },
+            agent_bbs: AgentBbsFile {
+                endpoint: Some("127.0.0.1:8008".into()),
+                user: None,
+            },
+            telegram: TelegramFile {
+                enabled: Some(true),
+                inbound: Some(true),
+                ..Default::default()
+            },
+            prompt: PromptFile {
+                project_context: Some(true),
+            },
+            kiroku: KirokuFile {
+                enabled: Some(false),
+                bin: Some("/usr/local/bin/kiroku".into()),
+                agent_id: None,
+            },
+            ..Default::default()
+        };
+        let cfg = Config::resolve(
+            file,
+            env_from(&[
+                ("BERSERKER_SLAYER", "1"),
+                ("BERSERKER_NO_KIROKU", "1"),
+                ("BERSERKER_AGENT_BBS", "127.0.0.1:9000"),
+                ("BERSERKER_SKILLS_DIR", "/tmp/env-skills"),
+            ]),
+            Overrides {
+                kiroku_only: true,
+                kiroku_agent: Some("deepseek".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cfg.kiroku_only);
+        assert!(!cfg.slayer);
+        assert!(!cfg.project_context);
+        assert!(cfg.telegram.is_none());
+        assert!(cfg.agent_bbs.is_none());
+        assert!(cfg.skills_dirs.is_empty());
+        assert!(cfg.allow_write.is_empty());
+        let kc = cfg
+            .kiroku
+            .expect("kiroku must stay enabled under --kiroku-only");
+        assert_eq!(kc.agent_id.as_deref(), Some("deepseek"));
+        assert_eq!(kc.bin.as_deref(), Some("/usr/local/bin/kiroku"));
     }
 }

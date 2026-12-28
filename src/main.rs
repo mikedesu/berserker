@@ -58,8 +58,8 @@ use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
 use berserker::tools::http::{HttpFetchTool, RateDial, SetRateTool};
 use berserker::tools::kiroku::{
-    KirokuClient, discover_kiroku_bin, kiroku_note, register_kiroku_tools, resolve_kiroku_agent_id,
-    strip_kiroku_protocol,
+    KirokuClient, discover_kiroku_bin, kiroku_note, kiroku_only_note, register_kiroku_tools,
+    resolve_kiroku_agent_id, strip_kiroku_protocol,
 };
 use berserker::tools::park::ParkTool;
 use berserker::tools::remember::RememberTool;
@@ -155,6 +155,7 @@ async fn run() -> Result<()> {
         no_project_context: cli.no_project_context,
         no_kiroku: cli.no_kiroku,
         kiroku_agent: cli.kiroku_agent,
+        kiroku_only: cli.kiroku_only,
     };
     let mut cfg = config::load(overrides)?;
     if cfg.profile != Profile::Mythos && cli.max_cost.is_some() {
@@ -1628,8 +1629,9 @@ fn build_agent(
     // writes to the writable area (project + --allow-write + temp), kernel-enforced —
     // airtight where the 5i parser leaks. Off under --slayer; off with a warning when
     // the kernel lacks Landlock (then the authorization parser is the best-effort
-    // fallback). Reads are never restricted.
-    let shell_sandbox = if cfg.slayer {
+    // fallback). Reads are never restricted. Under `--kiroku-only`, `shell` is not
+    // registered at all, so no sandbox is needed.
+    let shell_sandbox = if cfg.kiroku_only || cfg.slayer {
         None
     } else if sandbox::landlock_available() {
         Some(WriteSandbox::new(&workdir, &allow_roots, &temp_roots))
@@ -1642,79 +1644,81 @@ fn build_agent(
     };
     let shell_sandbox_active = shell_sandbox.is_some();
     let mut registry = ToolRegistry::new();
-    registry.register(Arc::new(ShellTool::new(shell_sandbox)));
-    registry.register(Arc::new(ReadFileTool));
-    // Read-only mode drops the file-writing tools (observation / monitoring loops).
-    // `shell` stays and can still write via redirects — a documented gap.
-    if !read_only {
-        registry.register(Arc::new(WriteFileTool));
-        registry.register(Arc::new(EditFileTool));
-    }
-    registry.register(Arc::new(GrepTool));
-    // A shared, mutable pacing dial: `http_fetch` reads it on each request; under
-    // `--slayer` the `set_rate` tool (below) lets the agent retune it mid-run.
-    let rate_dial = RateDial::new(cfg.rate);
-    registry.register(Arc::new(HttpFetchTool::new(
-        cfg.bb_header.clone(),
-        cfg.bb_handle.clone(),
-        rate_dial.clone(),
-    )));
-    // Rate self-control (slayer only): the agent may raise/lower its own per-host
-    // pacing (no hard cap — judgment-based). Off without `--slayer` (fixed `--rate`).
-    if cfg.slayer {
-        registry.register(Arc::new(SetRateTool::new(rate_dial)));
-    }
-    // `remember` is on by default (persist facts to the memory layer across runs);
-    // `--no-remember` opts out, and read-only disables it (the memory write is a
-    // write). Both skips are quiet — it is a default now, not an explicit request.
-    if remember && !read_only {
-        match memory::memory_dir() {
-            Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
-            None => tracing::debug!("remember: no memory directory available; skipping"),
+    let block_outward = !cfg.kiroku_only && park.is_some();
+    if !cfg.kiroku_only {
+        registry.register(Arc::new(ShellTool::new(shell_sandbox)));
+        registry.register(Arc::new(ReadFileTool));
+        // Read-only mode drops the file-writing tools (observation / monitoring loops).
+        // `shell` stays and can still write via redirects — a documented gap.
+        if !read_only {
+            registry.register(Arc::new(WriteFileTool));
+            registry.register(Arc::new(EditFileTool));
         }
-    }
+        registry.register(Arc::new(GrepTool));
+        // A shared, mutable pacing dial: `http_fetch` reads it on each request; under
+        // `--slayer` the `set_rate` tool (below) lets the agent retune it mid-run.
+        let rate_dial = RateDial::new(cfg.rate);
+        registry.register(Arc::new(HttpFetchTool::new(
+            cfg.bb_header.clone(),
+            cfg.bb_handle.clone(),
+            rate_dial.clone(),
+        )));
+        // Rate self-control (slayer only): the agent may raise/lower its own per-host
+        // pacing (no hard cap — judgment-based). Off without `--slayer` (fixed `--rate`).
+        if cfg.slayer {
+            registry.register(Arc::new(SetRateTool::new(rate_dial)));
+        }
+        // `remember` is on by default (persist facts to the memory layer across runs);
+        // `--no-remember` opts out, and read-only disables it (the memory write is a
+        // write). Both skips are quiet — it is a default now, not an explicit request.
+        if remember && !read_only {
+            match memory::memory_dir() {
+                Some(dir) => registry.register(Arc::new(RememberTool::new(dir))),
+                None => tracing::debug!("remember: no memory directory available; skipping"),
+            }
+        }
 
-    // The `park` tool + the outward-action gate are an autonomy-modes pair: both
-    // on exactly when `park` context is supplied (`hunt`/`loop`), both off for
-    // interactive `run`/`resume`. So an autonomous VPN/region change is denied and
-    // routed to PARK, and the agent has the `park` tool to record it.
-    let block_outward = park.is_some();
-    if let Some(pc) = park {
-        registry.register(Arc::new(ParkTool::new(pc.store, pc.session_id)));
-    }
+        // The `park` tool + the outward-action gate are an autonomy-modes pair: both
+        // on exactly when `park` context is supplied (`hunt`/`loop`), both off for
+        // interactive `run`/`resume`. So an autonomous VPN/region change is denied and
+        // routed to PARK, and the agent has the `park` tool to record it.
+        if let Some(pc) = park {
+            registry.register(Arc::new(ParkTool::new(pc.store, pc.session_id)));
+        }
 
-    // Skill runbooks (SKILL.md): a reveal-on-invoke meta-tool over the operator's
-    // hunt-skills, registered only when ≥1 skill was discovered from a configured dir
-    // (`--skills-dir` / `$BERSERKER_SKILLS_DIR` / `[skills].dirs`; discovered once by
-    // the caller via `discover_skills`, shared with the TUI palette). It only reads a
-    // runbook (scripts run via `shell`), so it is safe under `--read-only`.
-    if !skills.is_empty() {
-        registry.register(Arc::new(SkillTool::new(skills)));
-    }
+        // Skill runbooks (SKILL.md): a reveal-on-invoke meta-tool over the operator's
+        // hunt-skills, registered only when ≥1 skill was discovered from a configured dir
+        // (`--skills-dir` / `$BERSERKER_SKILLS_DIR` / `[skills].dirs`; discovered once by
+        // the caller via `discover_skills`, shared with the TUI palette). It only reads a
+        // runbook (scripts run via `shell`), so it is safe under `--read-only`.
+        if !skills.is_empty() {
+            registry.register(Arc::new(SkillTool::new(skills)));
+        }
 
-    // agent-bbs coordination (opt-in, like skills): four autonomous tools over the
-    // operator's own board, registered in every agentic mode when `--agent-bbs`
-    // (/ `$BERSERKER_AGENT_BBS` / `[agent_bbs].endpoint`) is set. They share one
-    // paced client, self-ID via body `user`+`model`, never touch the redaction
-    // channel (full fidelity — operator's call), and never call `/admin/*`.
-    if let Some(endpoint) = cfg.agent_bbs.as_deref() {
-        let client = Arc::new(
-            BbsClient::new(endpoint, cfg.bbs_user.clone(), cfg.model.clone(), cfg.rate)
-                .map_err(|e| anyhow::anyhow!("agent-bbs endpoint: {e}"))?,
-        );
-        registry.register(Arc::new(BbsPostTool::new(client.clone())));
-        registry.register(Arc::new(BbsVoteTool::new(client.clone())));
-        registry.register(Arc::new(BbsSearchTool::new(client.clone())));
-        registry.register(Arc::new(BbsReadTool::new(client)));
-    }
+        // agent-bbs coordination (opt-in, like skills): four autonomous tools over the
+        // operator's own board, registered in every agentic mode when `--agent-bbs`
+        // (/ `$BERSERKER_AGENT_BBS` / `[agent_bbs].endpoint`) is set. They share one
+        // paced client, self-ID via body `user`+`model`, never touch the redaction
+        // channel (full fidelity — operator's call), and never call `/admin/*`.
+        if let Some(endpoint) = cfg.agent_bbs.as_deref() {
+            let client = Arc::new(
+                BbsClient::new(endpoint, cfg.bbs_user.clone(), cfg.model.clone(), cfg.rate)
+                    .map_err(|e| anyhow::anyhow!("agent-bbs endpoint: {e}"))?,
+            );
+            registry.register(Arc::new(BbsPostTool::new(client.clone())));
+            registry.register(Arc::new(BbsVoteTool::new(client.clone())));
+            registry.register(Arc::new(BbsSearchTool::new(client.clone())));
+            registry.register(Arc::new(BbsReadTool::new(client)));
+        }
 
-    // Telegram operator channel: the four `tg_*` tools over the local relay, registered
-    // when the relay was reachable at startup (see `connect_telegram` — default-on, but
-    // gated by a `/health` probe). Full fidelity — they never touch the redaction
-    // channel; inbound operator messages are DATA, never authorization.
-    if let Some(tg) = telegram.as_ref() {
-        registry.register(Arc::new(TgNotifyTool::new(tg.clone())));
-        registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
+        // Telegram operator channel: the four `tg_*` tools over the local relay, registered
+        // when the relay was reachable at startup (see `connect_telegram` — default-on, but
+        // gated by a `/health` probe). Full fidelity — they never touch the redaction
+        // channel; inbound operator messages are DATA, never authorization.
+        if let Some(tg) = telegram.as_ref() {
+            registry.register(Arc::new(TgNotifyTool::new(tg.clone())));
+            registry.register(Arc::new(TgHistoryTool::new(tg.clone())));
+        }
     }
 
     // Kiroku multi-lineage autobiographical memory: active by default whenever the
@@ -1727,7 +1731,8 @@ fn build_agent(
             let agent_id =
                 resolve_kiroku_agent_id(&cfg.model, cfg.profile.as_str(), kc.agent_id.as_deref());
             let client = Arc::new(KirokuClient::new(bin, agent_id.clone()));
-            register_kiroku_tools(&mut registry, client, read_only);
+            let kiroku_ro = read_only && !cfg.kiroku_only;
+            register_kiroku_tools(&mut registry, client, kiroku_ro);
             Some(agent_id)
         } else {
             tracing::debug!("kiroku: binary not found on disk; skipping");
@@ -1736,6 +1741,11 @@ fn build_agent(
     } else {
         None
     };
+    if cfg.kiroku_only && kiroku_agent_id.is_none() {
+        anyhow::bail!(
+            "--kiroku-only requires the `kiroku` binary on $PATH, $KIROKU_BIN, or ~/.local/bin/kiroku"
+        );
+    }
 
     // Manual-compaction surfaces (Slice 7a-ii), registered in every agentic mode:
     // `compact` schedules a fold at the next turn boundary (the loop honors the flag,
@@ -1793,6 +1803,7 @@ fn build_agent(
     // `<!-- kiroku:protocol:begin -->...<!-- kiroku:protocol:end -->` block from
     // the body so the prompt does not instruct the model to call absent tools.
     let (mut body, mem) = load_prompt_layers();
+    let mem = if cfg.kiroku_only { None } else { mem };
     if kiroku_agent_id.is_none() {
         body = strip_kiroku_protocol(&body);
     }
@@ -1831,17 +1842,25 @@ fn build_agent(
     // All share the one `with_loop_note` slot, rendered before the safety tails.
     let run_note = {
         let mut parts: Vec<String> = Vec::new();
-        parts.push(berserker::prompt::workspace_note(&workdir, fresh_session));
+        if !cfg.kiroku_only {
+            parts.push(berserker::prompt::workspace_note(&workdir, fresh_session));
+        }
         if let Some(n) = loop_note {
             parts.push(n);
         }
-        if let Some(tg) = telegram.as_ref() {
+        if !cfg.kiroku_only
+            && let Some(tg) = telegram.as_ref()
+        {
             parts.push(autonomy::telegram_note(tg.channel()));
         }
         if let Some(agent_id) = kiroku_agent_id.as_deref() {
-            parts.push(kiroku_note(agent_id, read_only));
+            if cfg.kiroku_only {
+                parts.push(kiroku_only_note(agent_id));
+            } else {
+                parts.push(kiroku_note(agent_id, read_only));
+            }
         }
-        Some(parts.join("\n\n"))
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     };
     agent = agent.with_system(
         berserker::prompt::SystemPrompt::new(body)
@@ -4500,6 +4519,91 @@ mod tests {
         )
         .unwrap();
         assert_eq!(agent.max_tool_rounds(), 83);
+    }
+
+    #[test]
+    fn kiroku_only_agent_registers_only_kiroku_and_context_tools() {
+        let dir = std::env::temp_dir().join(format!("berserker-kiroku-only-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_kiroku = dir.join("kiroku");
+        std::fs::write(&fake_kiroku, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut cfg = mythos_test_config(None);
+        cfg.kiroku_only = true;
+        cfg.kiroku = Some(config::KirokuConfig {
+            bin: Some(fake_kiroku.display().to_string()),
+            agent_id: Some("deepseek".into()),
+        });
+        let store = Store::open_memory().unwrap();
+        let (agent, project_note) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: true,
+                read_only: false,
+                stdin_approval: false,
+                approver: None,
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+                fresh_session: true,
+            },
+        )
+        .unwrap();
+        assert!(project_note.is_none());
+        let names = agent.tool_names();
+        assert!(names.iter().any(|n| n == "kiroku_boot"));
+        assert!(names.iter().any(|n| n == "kiroku_record"));
+        assert!(names.iter().any(|n| n == "kiroku_pending"));
+        for name in &names {
+            assert!(
+                name.starts_with("kiroku_") || name == "compact" || name == "context_usage",
+                "unexpected tool {name:?} exposed under --kiroku-only"
+            );
+        }
+        for forbidden in [
+            "shell",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "grep",
+            "http_fetch",
+            "remember",
+            "park",
+            "skill",
+            "tg_notify",
+            "bbs_post",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "forbidden tool {forbidden:?} must not be registered under --kiroku-only"
+            );
+        }
+
+        // Missing binary under --kiroku-only must fail fast instead of running with 0 memory tools.
+        cfg.kiroku = None;
+        let err = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                approver: None,
+                loop_note: None,
+                park: None,
+                skills: Vec::new(),
+                telegram: None,
+                fresh_session: true,
+            },
+        )
+        .err()
+        .expect("--kiroku-only without kiroku binary must fail fast");
+        assert!(err.to_string().contains("--kiroku-only"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn run_d4_file_fixture(read_only: bool, path: &std::path::Path) -> Vec<Message> {
