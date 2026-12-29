@@ -11,7 +11,7 @@
 //! hands off to the operator for approval (low friction is the thesis — see
 //! `CLAUDE.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +48,17 @@ const EMPTY_RESPONSE_CONTINUATION: &str = "Your previous turn ended without a to
 const LENGTH_CONTINUATION: &str = "Your previous turn hit the provider output limit. Continue exactly where it stopped, preserving the active task and avoiding repetition. Use tools if more work remains; otherwise complete the final answer.";
 
 const TOOL_ROUND_BUDGET_DENIAL: &str = "[tool denied: tool-round budget reached] No tool was executed. Do not request more tools; provide a final answer using existing results.";
+
+/// Consecutive identical unchanged tool rounds allowed before the mechanical
+/// loop guard intercepts the next repeat without executing it.
+const LOOP_GUARD_P1_LIMIT: usize = 3;
+
+/// Consecutive unchanged alternating (A, B) tool-round cycles allowed before
+/// the mechanical loop guard intercepts the next repeat without executing it.
+const LOOP_GUARD_P2_CYCLES: usize = 3;
+
+const LOOP_GUARD_P1_DENIAL: &str = "[loop guard] identical tool call repeated 3 times in a row with unchanged output. No tool was executed; change arguments, try a different approach, or stop.";
+const LOOP_GUARD_P2_DENIAL: &str = "[loop guard] alternating between the same 2 tool calls for 3 cycles with unchanged output. No tool was executed; vary your approach, check state, or stop.";
 
 /// Maximum visible characters in the single-line shell command attached to a
 /// policy denial. Display sinks redact the full command before applying this cap.
@@ -983,6 +994,7 @@ impl<P: Provider> Agent<P> {
         let mut wrap_up_tool_requests = 0usize;
         let mut restart_text_only = false;
         let mut auto_continuations = 0usize;
+        let mut loop_guard = LoopGuard::new();
         let manages_own_context = self.provider.manages_own_context();
         // Context budgeting: anchor on the last turn's measured usage (which
         // already counts the system prompt + history up to there) and estimate
@@ -1633,7 +1645,18 @@ impl<P: Provider> Agent<P> {
                 // pending assistant tool id.
                 let mut exchange = Vec::with_capacity(turn.tool_calls.len() + 1);
                 exchange.push(turn.to_message());
-                exchange.extend(self.run_tool_calls(&turn.tool_calls, sink).await);
+                let call_fp = batch_fingerprint(&turn.tool_calls);
+                if let Some(notice) = loop_guard.check(call_fp) {
+                    exchange.extend(self.deny_loop_guard_tool_calls(
+                        &turn.tool_calls,
+                        notice,
+                        sink,
+                    ));
+                } else {
+                    let (tool_msgs, res_fp) = self.run_tool_calls(&turn.tool_calls, sink).await;
+                    loop_guard.record_executed(call_fp, res_fp);
+                    exchange.extend(tool_msgs);
+                }
                 crate::diagnostics::emit(
                     crate::diagnostics::EventKind::ToolResultsSettled,
                     crate::diagnostics::Fields::new()
@@ -1667,12 +1690,27 @@ impl<P: Provider> Agent<P> {
                                 .with_counts(None, Some(1), Some(1))
                                 .with_tool_batch([diagnostic_name.as_str()], [call.id.as_str()]),
                         );
-                        let outcome = match self.decide(&call, sink).await {
-                            Authz::Run => self.execute_one(&call).await,
-                            Authz::Blocked(reason) => CallResolution::denied(reason),
+                        let call_fp = batch_fingerprint(std::slice::from_ref(&call));
+                        let (text, ok) = if let Some(notice) = loop_guard.check(call_fp) {
+                            sink.on_tool_call(&call.function.name, &call.function.arguments);
+                            sink.on_blocked(&call.function.name, "loop guard");
+                            self.emit_tool_result(
+                                &call,
+                                &CallResolution::denied("loop guard".into()),
+                            );
+                            (notice.to_string(), false)
+                        } else {
+                            let outcome = match self.decide(&call, sink).await {
+                                Authz::Run => self.execute_one(&call).await,
+                                Authz::Blocked(reason) => CallResolution::denied(reason),
+                            };
+                            self.emit_tool_result(&call, &outcome);
+                            let (text, ok) =
+                                self.format_result(outcome.outcome, &std::env::temp_dir());
+                            let res_fp = single_result_fingerprint(ok, &text);
+                            loop_guard.record_executed(call_fp, res_fp);
+                            (text, ok)
                         };
-                        self.emit_tool_result(&call, &outcome);
-                        let (text, ok) = self.format_result(outcome.outcome, &std::env::temp_dir());
                         sink.on_tool_result(&call.function.name, &text, ok);
                         // No native tool-result role here; feed it back as user text.
                         self.push_recorded(
@@ -1860,7 +1898,13 @@ impl<P: Provider> Agent<P> {
 
     /// Authorize each call, execute the allowed ones concurrently, then append
     /// their results as `tool` messages in call order (native tool protocol).
-    async fn run_tool_calls(&self, calls: &[ToolCall], sink: &mut dyn EventSink) -> Vec<Message> {
+    /// Also returns a deterministic fingerprint over all `(ok, text)` results
+    /// for mechanical loop detection.
+    async fn run_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        sink: &mut dyn EventSink,
+    ) -> (Vec<Message>, u64) {
         let mut resolved: Vec<Option<CallResolution>> = Vec::new();
         resolved.resize_with(calls.len(), || None);
         let mut to_run: Vec<usize> = Vec::new();
@@ -1893,6 +1937,7 @@ impl<P: Provider> Agent<P> {
 
         let spill_dir = std::env::temp_dir();
         let mut messages = Vec::with_capacity(calls.len());
+        let mut res_hash = Fnv64::new();
         for (i, call) in calls.iter().enumerate() {
             let outcome = match resolved[i].take() {
                 Some(outcome) => outcome,
@@ -1906,6 +1951,9 @@ impl<P: Provider> Agent<P> {
                 }
             };
             let (text, ok) = self.format_result(outcome.outcome, &spill_dir);
+            res_hash.write_byte(u8::from(ok));
+            res_hash.write_bytes(text.as_bytes());
+            res_hash.write_byte(0xff);
             sink.on_tool_result(&call.function.name, &text, ok);
             messages.push(if ok {
                 Message::tool(call.id.as_str(), text)
@@ -1913,7 +1961,27 @@ impl<P: Provider> Agent<P> {
                 Message::tool_error(call.id.as_str(), text)
             });
         }
-        messages
+        (messages, res_hash.finish())
+    }
+
+    /// Resolve loop-guarded calls without authorization or execution so stuck
+    /// identical/alternating cycles cannot burn wall time or tokens.
+    fn deny_loop_guard_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        notice: &str,
+        sink: &mut dyn EventSink,
+    ) -> Vec<Message> {
+        calls
+            .iter()
+            .map(|call| {
+                sink.on_tool_call(&call.function.name, &call.function.arguments);
+                sink.on_blocked(&call.function.name, "loop guard");
+                self.emit_tool_result(call, &CallResolution::denied("loop guard".into()));
+                sink.on_tool_result(&call.function.name, notice, false);
+                Message::tool_error(call.id.as_str(), notice)
+            })
+            .collect()
     }
 
     /// Resolve post-budget calls without authorization or dispatch. This is a
@@ -2211,6 +2279,142 @@ fn usage_present(usage: &Usage) -> bool {
         || usage.total_tokens > 0
         || usage.prompt_cache_hit_tokens > 0
         || usage.prompt_cache_miss_tokens > 0
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_byte(&mut self, b: u8) {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_byte(b);
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn hash_canonical_json(h: &mut Fnv64, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => h.write_bytes(b"null"),
+        serde_json::Value::Bool(b) => h.write_bytes(if *b { b"true" } else { b"false" }),
+        serde_json::Value::Number(n) => h.write_bytes(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            h.write_byte(b'"');
+            h.write_bytes(s.as_bytes());
+            h.write_byte(b'"');
+        }
+        serde_json::Value::Array(items) => {
+            h.write_byte(b'[');
+            for item in items {
+                hash_canonical_json(h, item);
+                h.write_byte(b',');
+            }
+            h.write_byte(b']');
+        }
+        serde_json::Value::Object(map) => {
+            h.write_byte(b'{');
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for k in keys {
+                h.write_bytes(k.as_bytes());
+                h.write_byte(b':');
+                hash_canonical_json(h, &map[k]);
+                h.write_byte(b',');
+            }
+            h.write_byte(b'}');
+        }
+    }
+}
+
+fn batch_fingerprint(calls: &[ToolCall]) -> u64 {
+    let mut h = Fnv64::new();
+    for call in calls {
+        h.write_bytes(call.function.name.as_bytes());
+        h.write_byte(0x1f);
+        match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+            Ok(val) => hash_canonical_json(&mut h, &val),
+            Err(_) => h.write_bytes(call.function.arguments.trim().as_bytes()),
+        }
+        h.write_byte(0xff);
+    }
+    h.finish()
+}
+
+fn single_result_fingerprint(ok: bool, text: &str) -> u64 {
+    let mut h = Fnv64::new();
+    h.write_byte(u8::from(ok));
+    h.write_bytes(text.as_bytes());
+    h.write_byte(0xff);
+    h.finish()
+}
+
+/// Mechanical, non-coaching repeat-loop detector tracking recent executed
+/// `(call_fingerprint, result_fingerprint)` pairs. Legitimate polling loops
+/// whose results change never trigger; dead P1 (`A, A, A`) and P2
+/// (`A, B, A, B, A, B`) cycles with identical outputs are intercepted before
+/// the next wasted execution.
+struct LoopGuard {
+    history: VecDeque<(u64, u64)>,
+}
+
+impl LoopGuard {
+    const MAX_HISTORY: usize = 8;
+
+    fn new() -> Self {
+        Self {
+            history: VecDeque::with_capacity(Self::MAX_HISTORY),
+        }
+    }
+
+    fn check(&self, call_fp: u64) -> Option<&'static str> {
+        let len = self.history.len();
+        if len >= LOOP_GUARD_P1_LIMIT {
+            let tail: Vec<(u64, u64)> = self
+                .history
+                .iter()
+                .skip(len - LOOP_GUARD_P1_LIMIT)
+                .copied()
+                .collect();
+            let first = tail[0];
+            if first.0 == call_fp && tail.iter().all(|&entry| entry == first) {
+                return Some(LOOP_GUARD_P1_DENIAL);
+            }
+        }
+        let p2_len = LOOP_GUARD_P2_CYCLES * 2;
+        if len >= p2_len {
+            let tail: Vec<(u64, u64)> = self.history.iter().skip(len - p2_len).copied().collect();
+            let a = tail[0];
+            let b = tail[1];
+            if a.0 != b.0
+                && call_fp == a.0
+                && tail
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, &entry)| entry == if idx % 2 == 0 { a } else { b })
+            {
+                return Some(LOOP_GUARD_P2_DENIAL);
+            }
+        }
+        None
+    }
+
+    fn record_executed(&mut self, call_fp: u64, res_fp: u64) {
+        if self.history.len() == Self::MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((call_fp, res_fp));
+    }
 }
 
 #[cfg(test)]
@@ -4915,5 +5119,129 @@ mod tests {
         );
         assert_eq!(sink.measured, vec![(147_903, 1_000_000)]);
         assert_eq!(signals.last_used.load(Ordering::Relaxed), 147_903);
+    }
+
+    #[test]
+    fn loop_guard_blocks_p1_unchanged_and_resets_on_pivot() {
+        let mut g = super::LoopGuard::new();
+        let a = 111u64;
+        let b = 222u64;
+        let ra = 999u64;
+        let rb = 888u64;
+
+        for _ in 0..3 {
+            assert_eq!(g.check(a), None);
+            g.record_executed(a, ra);
+        }
+        assert_eq!(g.check(a), Some(super::LOOP_GUARD_P1_DENIAL));
+        // Still blocked until the model actually varies its call.
+        assert_eq!(g.check(a), Some(super::LOOP_GUARD_P1_DENIAL));
+        // Pivoting to a different call passes and clears the streak.
+        assert_eq!(g.check(b), None);
+        g.record_executed(b, rb);
+        assert_eq!(g.check(a), None);
+    }
+
+    #[test]
+    fn loop_guard_allows_polling_when_output_changes() {
+        let mut g = super::LoopGuard::new();
+        let poll = 42u64;
+        for step in 0..6u64 {
+            assert_eq!(g.check(poll), None, "changing output on step {step}");
+            g.record_executed(poll, 1000 + step);
+        }
+    }
+
+    #[test]
+    fn loop_guard_blocks_p2_alternating_cycle() {
+        let mut g = super::LoopGuard::new();
+        let (a, ra) = (10u64, 100u64);
+        let (b, rb) = (20u64, 200u64);
+
+        for _ in 0..3 {
+            assert_eq!(g.check(a), None);
+            g.record_executed(a, ra);
+            assert_eq!(g.check(b), None);
+            g.record_executed(b, rb);
+        }
+        assert_eq!(g.check(a), Some(super::LOOP_GUARD_P2_DENIAL));
+        // Breaking the alternation with a third call resets cleanly.
+        assert_eq!(g.check(30), None);
+        g.record_executed(30, 300);
+        assert_eq!(g.check(a), None);
+    }
+
+    #[tokio::test]
+    async fn agent_native_loop_guard_intercepts_stuck_repeat() {
+        struct CountingTool {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn description(&self) -> &str {
+                "test probe"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                args: serde_json::Value,
+                _ctx: &ToolCtx,
+            ) -> Result<String, ToolError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let target = args.get("x").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(format!("echo:{target}"))
+            }
+        }
+
+        let make_call = |id: &str, x: &str| {
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some(id.into()),
+                    name: Some("probe".into()),
+                    arguments: format!(r#"{{"x":"{x}"}}"#),
+                },
+                StreamEvent::Finish(FinishReason::ToolCalls),
+            ]
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(CountingTool {
+            calls: Arc::clone(&calls),
+        }));
+
+        // 4 identical calls ("same") -> first 3 run, 4th blocked; 5th pivots ("new") -> runs!
+        let provider = FakeProvider::new(vec![
+            make_call("c1", "same"),
+            make_call("c2", "same"),
+            make_call("c3", "same"),
+            make_call("c4", "same"),
+            make_call("c5", "new"),
+            vec![
+                StreamEvent::Content("pivoted".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, reg, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("go")];
+        let mut sink = NullSink;
+        let out = agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(out.final_text, "pivoted");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "3 identical calls + 1 pivoted call should execute; 4th identical must be blocked"
+        );
+        let c4_msg = messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c4"))
+            .expect("c4 tool error recorded");
+        assert_eq!(c4_msg.content.as_deref(), Some(super::LOOP_GUARD_P1_DENIAL));
     }
 }
