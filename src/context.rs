@@ -14,6 +14,42 @@
 
 use crate::provider::{Message, Usage};
 
+/// Strategy used when context reaches the compaction threshold or `/compact` is invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextMode {
+    /// Summarize the settled prefix via an LLM call into a structured digest.
+    #[default]
+    Summarize,
+    /// Losslessly close the current window in SQLite and open a fresh window
+    /// retaining `seq == 0`, pinned messages (up to 16k tokens), and a window header.
+    Rotate,
+}
+
+impl ContextMode {
+    pub const ALL: [&'static str; 2] = ["summarize", "rotate"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContextMode::Summarize => "summarize",
+            ContextMode::Rotate => "rotate",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "summarize" => Some(ContextMode::Summarize),
+            "rotate" => Some(ContextMode::Rotate),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ContextMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// opencode's heuristic: ~4 characters per token.
 const CHARS_PER_TOKEN: u64 = 4;
 /// Share of the window kept free for the reply before compaction (3% -> ~97% ceiling).
@@ -355,5 +391,19 @@ mod tests {
         );
         // No anchor yet → estimate the whole prompt, system included.
         assert_eq!(estimate_used(300, None, &tail), 300 + tail_est);
+    }
+
+    #[test]
+    fn context_mode_parses_and_formats() {
+        assert_eq!(ContextMode::default(), ContextMode::Summarize);
+        assert_eq!(
+            ContextMode::parse("summarize"),
+            Some(ContextMode::Summarize)
+        );
+        assert_eq!(ContextMode::parse("ROTATE"), Some(ContextMode::Rotate));
+        assert_eq!(ContextMode::parse("  rotate "), Some(ContextMode::Rotate));
+        assert_eq!(ContextMode::parse("bogus"), None);
+        assert_eq!(ContextMode::Summarize.as_str(), "summarize");
+        assert_eq!(ContextMode::Rotate.as_str(), "rotate");
     }
 }

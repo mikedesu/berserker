@@ -44,6 +44,10 @@ pub struct Message {
     /// to the SDK's `is_error`; the OpenAI wire serializer deliberately omits it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tool_result_error: bool,
+    /// Retained/pinned across lossless context-window rotations (`ContextMode::Rotate`).
+    /// Omitted from wire requests and persisted only when `true`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retained: bool,
     /// Thinking-mode trace (DeepSeek `reasoning_content`): captured on assistant
     /// turns and sent back on later requests. DeepSeek's thinking mode rejects a
     /// continuation whose prior assistant turn dropped it, so this must round-trip
@@ -61,6 +65,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             tool_result_error: false,
+            retained: false,
             reasoning_content: None,
         }
     }
@@ -71,6 +76,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             tool_result_error: false,
+            retained: false,
             reasoning_content: None,
         }
     }
@@ -82,6 +88,7 @@ impl Message {
             tool_calls: Some(tool_calls),
             tool_call_id: None,
             tool_result_error: false,
+            retained: false,
             reasoning_content: None,
         }
     }
@@ -93,6 +100,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             tool_result_error: false,
+            retained: false,
             reasoning_content: None,
         }
     }
@@ -111,8 +119,15 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             tool_result_error: false,
+            retained: false,
             reasoning_content: None,
         }
+    }
+
+    /// Mark this message as retained/pinned across lossless window rotations.
+    pub fn with_retained(mut self, retained: bool) -> Self {
+        self.retained = retained;
+        self
     }
 
     /// Attach a thinking-mode trace to this (assistant) message. Empty reasoning
@@ -413,6 +428,20 @@ pub trait Provider: Send + Sync {
         tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError>;
 
+    /// Stream a completion overriding the model identifier (used for
+    /// `[context].compact_model` fallback during summarization). Providers that
+    /// cannot override the active model fall back to [`Self::chat_stream`].
+    async fn chat_stream_with_model(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError> {
+        let _ = model;
+        self.chat_stream(messages, tools, tool_choice).await
+    }
+
     /// End any stateful provider turn that still owns unanswered tool calls.
     ///
     /// The agent invokes this after refusing a post-budget request, or after a
@@ -487,6 +516,27 @@ impl Provider for AnyProvider {
             }
             AnyProvider::Mythos(provider) => {
                 provider.chat_stream(messages, tools, tool_choice).await
+            }
+        }
+    }
+
+    async fn chat_stream_with_model(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError> {
+        match self {
+            AnyProvider::OpenAi(provider) => {
+                provider
+                    .chat_stream_with_model(model, messages, tools, tool_choice)
+                    .await
+            }
+            AnyProvider::Mythos(provider) => {
+                provider
+                    .chat_stream_with_model(model, messages, tools, tool_choice)
+                    .await
             }
         }
     }

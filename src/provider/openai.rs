@@ -148,17 +148,16 @@ impl OpenAiCompatible {
             });
         }
     }
-}
 
-impl Provider for OpenAiCompatible {
-    async fn chat_stream(
+    async fn stream_with_model(
         &self,
+        target_model: &str,
         messages: &[Message],
         tools: &[ToolSpec],
         tool_choice: ToolChoice,
     ) -> Result<EventStream, ProviderError> {
         let body = RequestBody {
-            model: &self.model,
+            model: target_model,
             reasoning_effort: self.reasoning_effort.as_deref(),
             messages: SerializedMessages {
                 messages,
@@ -180,7 +179,7 @@ impl Provider for OpenAiCompatible {
         let resp = self.send_with_retry(&body).await?;
         let ledger = self.ledger.clone();
         let profile = self.profile.clone();
-        let model = self.model.clone();
+        let model = target_model.to_string();
         let session_id = self.session_id.clone();
 
         let stream = try_stream! {
@@ -236,6 +235,29 @@ impl Provider for OpenAiCompatible {
         };
 
         Ok(Box::pin(stream))
+    }
+}
+
+impl Provider for OpenAiCompatible {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError> {
+        self.stream_with_model(&self.model, messages, tools, tool_choice)
+            .await
+    }
+
+    async fn chat_stream_with_model(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        tool_choice: ToolChoice,
+    ) -> Result<EventStream, ProviderError> {
+        self.stream_with_model(model, messages, tools, tool_choice)
+            .await
     }
 
     fn preserve_tools_on_summary(&self) -> bool {

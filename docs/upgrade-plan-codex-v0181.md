@@ -55,22 +55,22 @@ Current gap in `berserker`:
 - `Agent::run` supports only LLM-summarized folding (`digests` table). Summarization can drift on counts/IDs, blocks the active turn while waiting on a summary completion, and has no fallback model if the active model fails summarization.
 
 Implementation checklist:
-- [ ] Add `ContextMode` enum (`Summarize`, `Rotate`) in `src/context.rs` and wire into `Config` (`src/config.rs`), CLI (`--context-mode summarize|rotate`, `$BERSERKER_CONTEXT_MODE`, `[context].mode`), defaulting to `Summarize` for backward compatibility.
-- [ ] Add optional `[context].compact_model` fallback config (`Option<String>`) for `Summarize` mode when the primary summarization request fails.
-- [ ] Extend `src/session.rs` schema additively with a `windows` table: `(session_id TEXT, window_num INTEGER, window_id TEXT, start_seq INTEGER, end_seq INTEGER, created TEXT, PRIMARY KEY (session_id, window_num))`, plus `Store` helpers `record_window()`, `list_windows()`, and `latest_window()`.
-- [ ] Implement `Agent::rotate_window()` in `src/agent.rs`:
+- [x] Add `ContextMode` enum (`Summarize`, `Rotate`) in `src/context.rs` and wire into `Config` (`src/config.rs`), CLI (`--context-mode summarize|rotate`, `$BERSERKER_CONTEXT_MODE`, `[context].mode`), defaulting to `Summarize` for backward compatibility.
+- [x] Add optional `[context].compact_model` fallback config (`Option<String>`) for `Summarize` mode when the primary summarization request fails.
+- [x] Extend `src/session.rs` schema additively with a `windows` table: `(session_id TEXT, window_num INTEGER, window_id TEXT, start_seq INTEGER, end_seq INTEGER, created TEXT, PRIMARY KEY (session_id, window_num))`, plus `Store` helpers `record_window()`, `list_windows()`, and `latest_window()`.
+- [x] Implement `Agent::rotate_window()` in `src/agent.rs`:
   - Skip any LLM summarization call.
   - Close the current window `[start_seq..end_seq]` in SQLite (raw `messages` remain 100% untouched).
   - Open `window_num + 1` with a new UUID `window_id`, retaining only: (a) the original user task message (`seq == 0`), (b) any messages tagged retained/pinned up to a `16_000`-token cap, and (c) a compact structured window header reporting `first_window_id`, `previous_window_id`, `current_window_id`, and a pointer to `history_*` / `note_*` tools.
   - Reset `last_usage = None`, update `anchor_len`, emit `sink.on_compaction(...)`, and persist the new window boundary so `berserker resume` reloads directly into the active window.
-- [ ] Route both auto-threshold triggers (`budget.should_compact`) and manual triggers (`/compact`, `CompactTool`) through `rotate_window()` when `ContextMode::Rotate` is active.
-- [ ] Ensure `SDK`-managed providers (`manages_own_context() == true`) remain unaffected.
+- [x] Route both auto-threshold triggers (`budget.should_compact`) and manual triggers (`/compact`, `CompactTool`) through `rotate_window()` when `ContextMode::Rotate` is active.
+- [x] Ensure `SDK`-managed providers (`manages_own_context() == true`) remain unaffected.
 
 Acceptance tests (`src/agent.rs`, `src/session.rs`, `src/cli.rs`):
-- [ ] Rotation opens window 2 with zero extra provider completions and drops active request tokens below threshold.
-- [ ] All raw messages from window 1 remain queryable in SQLite `messages` and untouched.
-- [ ] `berserker resume` after a rotation reconstructs window 2 cleanly without replaying window 1 verbatim and preserves tool-call / tool-result pairing.
-- [ ] `Summarize` mode falls back to `compact_model` when the primary summarization call errors.
+- [x] Rotation opens window 2 with zero extra provider completions and drops active request tokens below threshold.
+- [x] All raw messages from window 1 remain queryable in SQLite `messages` and untouched.
+- [x] `berserker resume` after a rotation reconstructs window 2 cleanly without replaying window 1 verbatim and preserves tool-call / tool-result pairing.
+- [x] `Summarize` mode falls back to `compact_model` when the primary summarization call errors.
 
 ---
 

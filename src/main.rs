@@ -139,6 +139,8 @@ async fn run() -> Result<()> {
         bb_handle: cli.bb_handle,
         context_window: cli.context_window,
         compact_at: cli.compact_at,
+        context_mode: cli.context_mode.clone(),
+        compact_model: None,
         max_tool_rounds: cli.max_tool_rounds,
         tool_timeout_secs: cli.tool_timeout,
         rate: cli.rate,
@@ -920,13 +922,7 @@ async fn run_agent_repl(
         ));
         agent = agent.with_recorder(sqlite.clone());
         recorder = Some(sqlite);
-        if let Some(digest) = store.latest_digest(id).ok().flatten() {
-            let covers = (digest.covers_through + 1).max(0) as usize;
-            agent = agent.with_fold(
-                covers,
-                Message::user(berserker::prompt::wrap_digest(&digest.text)),
-            );
-        }
+        agent = agent.restore_from_store(store, id, &messages);
         if let Err(error) = store.snapshot_body(&effective_body(), None) {
             tracing::warn!(error = %error, "failed to snapshot prompt body");
         }
@@ -1276,13 +1272,8 @@ async fn run_agent(
         if let Err(e) = store.snapshot_body(&effective_body(), None) {
             tracing::warn!(error = %e, "failed to snapshot prompt body");
         }
-        // Resume an existing fold: send the saved digest + the raw tail after it,
-        // instead of replaying (and re-summarizing) the folded prefix.
-        if let Some(dg) = store.latest_digest(id).ok().flatten() {
-            let covers = (dg.covers_through + 1).max(0) as usize;
-            let wrapped = Message::user(berserker::prompt::wrap_digest(&dg.text));
-            agent = agent.with_fold(covers, wrapped);
-        }
+        // Resume an existing rotated window or summary fold from SQLite.
+        agent = agent.restore_from_store(store, id, &messages);
     }
 
     // Default to the full-screen TUI for the agentic loop, but fall back to the
@@ -1816,6 +1807,8 @@ fn build_agent(
         .with_max_tool_rounds(cfg.max_tool_rounds)
         .with_context_window(cfg.context_window)
         .with_compact_at(cfg.compact_at)
+        .with_context_mode(cfg.context_mode)
+        .with_compact_model(cfg.compact_model.clone())
         .with_compact_signals(compact_signals);
     if prompted {
         agent = agent.with_protocol(ToolProtocol::Prompted);

@@ -14,6 +14,7 @@ use directories::ProjectDirs;
 use serde::Deserialize;
 
 use crate::agent::DEFAULT_MAX_TOOL_ROUNDS;
+use crate::context::ContextMode;
 use crate::provider::{EFFORT_LEVELS, Profile};
 use crate::tools::shell::DEFAULT_TOOL_TIMEOUT_SECS;
 
@@ -60,6 +61,12 @@ pub struct Config {
     /// Token threshold at which context is folded (capped by the window ceiling);
     /// `0` = unset (fold only at the ceiling).
     pub compact_at: u64,
+    /// Compaction strategy (`--context-mode` / `$BERSERKER_CONTEXT_MODE` /
+    /// `[context].mode`; default `Summarize`).
+    pub context_mode: ContextMode,
+    /// Optional fallback model for `Summarize` mode when the primary summarization
+    /// call fails (`$BERSERKER_COMPACT_MODEL` / `[context].compact_model`).
+    pub compact_model: Option<String>,
     /// Tool-bearing model responses allowed per `Agent::run`. Batched calls
     /// consume one round; `0` removes this per-run cap.
     pub max_tool_rounds: usize,
@@ -154,6 +161,8 @@ pub struct FileConfig {
     pub prompt: PromptFile,
     #[serde(default)]
     pub agent: AgentFile,
+    #[serde(default)]
+    pub context: ContextFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -243,6 +252,14 @@ pub struct AgentFile {
     pub tool_timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ContextFile {
+    /// Compaction strategy: `summarize` (default) or `rotate`.
+    pub mode: Option<String>,
+    /// Optional fallback model name when `summarize` fails on the primary model.
+    pub compact_model: Option<String>,
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -257,6 +274,10 @@ pub struct Overrides {
     pub bb_handle: Option<String>,
     pub context_window: Option<u64>,
     pub compact_at: Option<u64>,
+    /// `--context-mode summarize|rotate`.
+    pub context_mode: Option<String>,
+    /// Optional fallback summarization model override.
+    pub compact_model: Option<String>,
     /// `--max-tool-rounds <N>`; `0` = unlimited.
     pub max_tool_rounds: Option<usize>,
     /// `--tool-timeout <SECS>`; `0` = unlimited.
@@ -422,6 +443,28 @@ impl Config {
             .or_else(|| get_env("BERSERKER_COMPACT_AT").and_then(|s| s.parse().ok()))
             .or(file.provider.compact_at)
             .unwrap_or_else(|| profile.default_compact_at());
+
+        // Context mode: CLI > env > [context].mode > default Summarize.
+        let context_mode_raw = cli
+            .context_mode
+            .or_else(|| get_env("BERSERKER_CONTEXT_MODE"))
+            .or(file.context.mode);
+        let context_mode = match context_mode_raw {
+            Some(raw) => ContextMode::parse(&raw).ok_or_else(|| {
+                anyhow!(
+                    "unknown context mode '{raw}' (expected one of: {})",
+                    ContextMode::ALL.join(", ")
+                )
+            })?,
+            None => ContextMode::Summarize,
+        };
+
+        let compact_model = cli
+            .compact_model
+            .or_else(|| get_env("BERSERKER_COMPACT_MODEL"))
+            .or(file.context.compact_model)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         // One tool-bearing model response is one round even when it contains a
         // batch. CLI > file > documented default; 0 deliberately means no cap.
@@ -609,6 +652,8 @@ impl Config {
             context_window,
             llama_discover_context_window,
             compact_at,
+            context_mode,
+            compact_model,
             max_tool_rounds,
             tool_timeout_secs,
             skills_dirs,
@@ -1808,5 +1853,59 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn context_mode_and_compact_model_precedence_and_validation() {
+        let default_cfg = Config::resolve(FileConfig::default(), |_| None, Overrides::default())
+            .expect("default config resolves");
+        assert_eq!(default_cfg.context_mode, ContextMode::Summarize);
+        assert_eq!(default_cfg.compact_model, None);
+
+        let parsed: FileConfig =
+            toml::from_str("[context]\nmode = \"rotate\"\ncompact_model = \"deepseek-chat\"\n")
+                .unwrap();
+        let from_file = Config::resolve(parsed, |_| None, Overrides::default()).unwrap();
+        assert_eq!(from_file.context_mode, ContextMode::Rotate);
+        assert_eq!(from_file.compact_model.as_deref(), Some("deepseek-chat"));
+
+        let from_env = Config::resolve(
+            FileConfig::default(),
+            env_from(&[
+                ("BERSERKER_CONTEXT_MODE", "rotate"),
+                ("BERSERKER_COMPACT_MODEL", "fallback-mini"),
+            ]),
+            Overrides::default(),
+        )
+        .unwrap();
+        assert_eq!(from_env.context_mode, ContextMode::Rotate);
+        assert_eq!(from_env.compact_model.as_deref(), Some("fallback-mini"));
+
+        let from_cli = Config::resolve(
+            FileConfig {
+                context: ContextFile {
+                    mode: Some("rotate".into()),
+                    compact_model: Some("file-model".into()),
+                },
+                ..Default::default()
+            },
+            env_from(&[("BERSERKER_CONTEXT_MODE", "rotate")]),
+            Overrides {
+                context_mode: Some("summarize".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.context_mode, ContextMode::Summarize);
+
+        let bad = Config::resolve(
+            FileConfig::default(),
+            |_| None,
+            Overrides {
+                context_mode: Some("invalid-mode".into()),
+                ..Default::default()
+            },
+        );
+        assert!(bad.is_err());
     }
 }

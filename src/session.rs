@@ -61,6 +61,15 @@ CREATE TABLE IF NOT EXISTS digests (
   created        TEXT NOT NULL,
   PRIMARY KEY (session_id, covers_through)
 );
+CREATE TABLE IF NOT EXISTS windows (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  window_num INTEGER NOT NULL,
+  window_id  TEXT NOT NULL,
+  start_seq  INTEGER NOT NULL,
+  end_seq    INTEGER NOT NULL,
+  created    TEXT NOT NULL,
+  PRIMARY KEY (session_id, window_num)
+);
 CREATE TABLE IF NOT EXISTS prompt_versions (
   version INTEGER PRIMARY KEY AUTOINCREMENT,
   body    TEXT NOT NULL,
@@ -194,6 +203,19 @@ pub struct Digest {
     pub covers_through: i64,
     pub text: String,
     pub tokens: i64,
+}
+
+/// One lossless context-window span recorded by `ContextMode::Rotate`.
+/// `end_seq` is the inclusive ending message `seq` for a closed window, or `-1`
+/// for the currently open active window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowRecord {
+    pub session_id: String,
+    pub window_num: i64,
+    pub window_id: String,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub created: String,
 }
 
 /// One saved revision of the editable system-prompt body (`BERSERKER.md`).
@@ -1049,6 +1071,55 @@ impl Store {
             .optional()
     }
 
+    /// Record or update a context window boundary (`end_seq = -1` while open,
+    /// replaced with the inclusive final `seq` when rotated closed).
+    pub fn record_window(
+        &self,
+        session_id: &str,
+        window_num: i64,
+        window_id: &str,
+        start_seq: i64,
+        end_seq: i64,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT OR REPLACE INTO windows
+             (session_id, window_num, window_id, start_seq, end_seq, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session_id,
+                window_num,
+                window_id,
+                start_seq,
+                end_seq,
+                now_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// All recorded context windows for a session, ordered by `window_num` ascending.
+    pub fn list_windows(&self, session_id: &str) -> rusqlite::Result<Vec<WindowRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, window_num, window_id, start_seq, end_seq, created
+             FROM windows WHERE session_id = ?1 ORDER BY window_num ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], window_from_row)?;
+        rows.collect()
+    }
+
+    /// The highest-numbered context window recorded for a session, if any.
+    pub fn latest_window(&self, session_id: &str) -> rusqlite::Result<Option<WindowRecord>> {
+        self.lock()
+            .query_row(
+                "SELECT session_id, window_num, window_id, start_seq, end_seq, created
+                 FROM windows WHERE session_id = ?1 ORDER BY window_num DESC LIMIT 1",
+                params![session_id],
+                window_from_row,
+            )
+            .optional()
+    }
+
     /// Record a new prompt-body version, unless it is identical to the latest
     /// one (dedup). Returns the new version number, or `None` if unchanged.
     pub fn snapshot_body(&self, body: &str, note: Option<&str>) -> rusqlite::Result<Option<i64>> {
@@ -1435,6 +1506,17 @@ fn prompt_version_from_row(row: &rusqlite::Row) -> rusqlite::Result<PromptVersio
     })
 }
 
+fn window_from_row(row: &rusqlite::Row) -> rusqlite::Result<WindowRecord> {
+    Ok(WindowRecord {
+        session_id: row.get(0)?,
+        window_num: row.get(1)?,
+        window_id: row.get(2)?,
+        start_seq: row.get(3)?,
+        end_seq: row.get(4)?,
+        created: row.get(5)?,
+    })
+}
+
 fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
     let status: String = row.get("status")?;
     Ok(SessionMeta {
@@ -1499,6 +1581,18 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS windows (
+           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+           window_num INTEGER NOT NULL,
+           window_id  TEXT NOT NULL,
+           start_seq  INTEGER NOT NULL,
+           end_seq    INTEGER NOT NULL,
+           created    TEXT NOT NULL,
+           PRIMARY KEY (session_id, window_num)
+         );",
+    )?;
     Ok(())
 }
 
@@ -1531,6 +1625,8 @@ pub trait Recorder: Send + Sync {
     /// Called when the loop folds raw messages `0..=covers_through` into a digest.
     /// Default no-op (non-persisting sessions keep nothing).
     fn on_digest(&self, _covers_through: i64, _text: &str, _tokens: i64) {}
+    /// Called when `ContextMode::Rotate` closes or opens a context window.
+    fn on_window(&self, _window_num: i64, _window_id: &str, _start_seq: i64, _end_seq: i64) {}
 }
 
 /// The default recorder: persists nothing. Used by chat/one-shot runs and tests.
@@ -1596,6 +1692,21 @@ impl Recorder for SqliteRecorder {
             .add_digest(&self.session_id, covers_through, text, tokens)
         {
             tracing::error!(session = %self.session_id, covers_through, error = %e, "failed to persist digest");
+        }
+    }
+    fn on_window(&self, window_num: i64, window_id: &str, start_seq: i64, end_seq: i64) {
+        if let Err(e) =
+            self.store
+                .record_window(&self.session_id, window_num, window_id, start_seq, end_seq)
+        {
+            tracing::error!(
+                session = %self.session_id,
+                window_num,
+                start_seq,
+                end_seq,
+                error = %e,
+                "failed to persist context window"
+            );
         }
     }
 }
@@ -2406,5 +2517,34 @@ mod tests {
             assert_eq!(SessionStatus::parse(status.as_str()), status);
         }
         assert_eq!(SessionStatus::parse("garbage"), SessionStatus::Running);
+    }
+
+    #[test]
+    fn windows_record_list_and_close_cleanly() {
+        let store = Store::open_memory().unwrap();
+        store.create_session("s1", "t", "m", "p").unwrap();
+        assert!(store.latest_window("s1").unwrap().is_none());
+        assert!(store.list_windows("s1").unwrap().is_empty());
+
+        store.record_window("s1", 1, "w-one", 0, 9).unwrap();
+        store.record_window("s1", 2, "w-two", 10, -1).unwrap();
+
+        let all = store.list_windows("s1").unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].window_num, 1);
+        assert_eq!(all[0].window_id, "w-one");
+        assert_eq!(all[0].start_seq, 0);
+        assert_eq!(all[0].end_seq, 9);
+        assert_eq!(all[1].window_num, 2);
+        assert_eq!(all[1].end_seq, -1);
+
+        // Closing window 2 updates its end_seq in place.
+        store.record_window("s1", 2, "w-two", 10, 24).unwrap();
+        store.record_window("s1", 3, "w-three", 25, -1).unwrap();
+        let latest = store.latest_window("s1").unwrap().unwrap();
+        assert_eq!(latest.window_num, 3);
+        assert_eq!(latest.window_id, "w-three");
+        assert_eq!(latest.start_seq, 25);
+        assert_eq!(store.list_windows("s1").unwrap()[1].end_seq, 24);
     }
 }

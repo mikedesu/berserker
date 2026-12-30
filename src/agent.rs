@@ -20,15 +20,16 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 
 use crate::authorize::{Approver, Authorizer, Effect, Invocation};
-use crate::context::{self, Budget};
+use crate::context::{self, Budget, ContextMode};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
     ContextSplit, FinishReason, FunctionCall, Message, Provider, ProviderHandoff, ResponseUsage,
     StreamEvent, ToolCall, ToolChoice, ToolSpec, Usage,
 };
-use crate::session::{NullRecorder, Recorder};
+use crate::session::{NullRecorder, Recorder, Store, WindowRecord};
 use crate::tools::output::{OutputLimits, bound_output};
 use crate::tools::{ToolCtx, ToolError, ToolOutput, ToolRegistry};
+use uuid::Uuid;
 
 /// Default number of tool-bearing model responses allowed per [`Agent::run`].
 /// A response containing a batch of calls consumes one round. `0` disables the
@@ -104,6 +105,10 @@ pub fn tool_round_budget_line(max_tool_rounds: usize) -> String {
 
 /// Default verbatim tail kept beside a compaction digest (tokens).
 const DEFAULT_KEEP_TOKENS: u64 = 15_000;
+
+/// Maximum tokens of retained/pinned message groups carried across a lossless
+/// context-window rotation (`ContextMode::Rotate`).
+const RETAINED_PINNED_CAP_TOKENS: u64 = 16_000;
 
 /// Live view of a run so a UI (stderr today, a TUI later) can render streaming
 /// text and tool activity without the loop knowing how it is displayed.
@@ -395,14 +400,15 @@ pub struct Agent<P: Provider> {
     protocol: ToolProtocol,
     recorder: Arc<dyn Recorder>,
     budget: Budget,
+    context_mode: ContextMode,
+    compact_model: Option<String>,
     /// Verbatim tail kept beside a compaction digest (tokens).
     keep: u64,
-    /// Compaction fold state, shared between `run` and `compact_now` behind a
-    /// `Mutex` so a fold threads across turns — the TUI holds `&Agent`, so a fold
-    /// done inside one turn must still be visible to the next (and to a manual
-    /// `/compact` between turns). Messages `0..covers` are represented by `digest`
-    /// in what each turn sends. Seeded by `with_fold` (resume); `run` reads it at
-    /// the top and writes it back on every fold.
+    /// Compaction fold/window state, shared between `run` and `compact_now` behind a
+    /// `Mutex` so a fold or window rotation threads across turns — the TUI holds
+    /// `&Agent`, so a fold done inside one turn must still be visible to the next
+    /// (and to a manual `/compact` between turns). Messages `0..covers` are
+    /// represented by `lead` in what each turn sends.
     fold: Mutex<FoldState>,
     /// Last measured provider usage + message count anchor persisted across
     /// interactive `run` calls on stateless HTTP providers, so follow-up turns
@@ -412,13 +418,30 @@ pub struct Agent<P: Provider> {
     signals: CompactSignals,
 }
 
-/// The settled-prefix fold: messages `0..covers` are represented by `digest` (a
-/// ready-to-send message). Guarded by a `Mutex` on [`Agent`]; the digest is cloned
-/// out under the lock so no `.await` is held across it.
-#[derive(Default)]
+/// The settled-prefix fold or rotated window lead: messages `0..covers` are
+/// represented by `lead` (one wrapped digest in `Summarize` mode, or
+/// `[messages[0], ...retained, window_header]` in `Rotate` mode).
 struct FoldState {
     covers: usize,
-    digest: Option<Message>,
+    lead: Vec<Message>,
+    window_num: i64,
+    first_window_id: String,
+    previous_window_id: Option<String>,
+    current_window_id: String,
+}
+
+impl Default for FoldState {
+    fn default() -> Self {
+        let initial_id = Uuid::new_v4().to_string();
+        Self {
+            covers: 0,
+            lead: Vec::new(),
+            window_num: 1,
+            first_window_id: initial_id.clone(),
+            previous_window_id: None,
+            current_window_id: initial_id,
+        }
+    }
 }
 
 /// Shared handles that connect the model-facing compaction tools to the run loop
@@ -495,6 +518,8 @@ impl<P: Provider> Agent<P> {
             recorder: Arc::new(NullRecorder),
             // Unknown window by default ⇒ no budgeting/compaction until configured.
             budget: Budget::new(0),
+            context_mode: ContextMode::Summarize,
+            compact_model: None,
             keep: DEFAULT_KEEP_TOKENS,
             fold: Mutex::new(FoldState::default()),
             context_anchor: Mutex::new((None, 0)),
@@ -556,6 +581,38 @@ impl<P: Provider> Agent<P> {
         self
     }
 
+    /// Select the context compaction strategy (`Summarize` vs lossless `Rotate`).
+    pub fn with_context_mode(mut self, mode: ContextMode) -> Self {
+        self.context_mode = mode;
+        self
+    }
+
+    /// Configure an optional fallback model for `Summarize` mode when the primary
+    /// summarization call fails.
+    pub fn with_compact_model(mut self, model: Option<String>) -> Self {
+        self.compact_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Active context-window UUID (tracked across `Rotate` transitions).
+    pub fn current_window_id(&self) -> String {
+        self.fold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_window_id
+            .clone()
+    }
+
+    /// Active 1-based context-window number.
+    pub fn current_window_num(&self) -> i64 {
+        self.fold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .window_num
+    }
+
     /// Set the verbatim tail kept beside a digest (tokens).
     pub fn with_keep(mut self, keep: u64) -> Self {
         self.keep = keep;
@@ -565,11 +622,72 @@ impl<P: Provider> Agent<P> {
     /// Resume with an existing fold: messages `0..covers` are already represented
     /// by `digest` (a ready-to-send message). The loop sends `digest` + the raw
     /// messages from `covers` on, and folds further from there.
-    pub fn with_fold(mut self, covers: usize, digest: Message) -> Self {
-        self.fold = Mutex::new(FoldState {
+    pub fn with_fold(self, covers: usize, digest: Message) -> Self {
+        {
+            let mut f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+            f.covers = covers;
+            f.lead = vec![digest];
+        }
+        self
+    }
+
+    /// Restore saved context state (either the active rotated window from `windows`
+    /// or the latest summary `digest`) when resuming a persisted session.
+    pub fn restore_from_store(self, store: &Store, session_id: &str, messages: &[Message]) -> Self {
+        let windows = store.list_windows(session_id).unwrap_or_default();
+        let digest = store.latest_digest(session_id).ok().flatten();
+        let win_covers = windows
+            .last()
+            .filter(|w| w.window_num >= 2 && w.start_seq > 0)
+            .map(|w| w.start_seq as usize);
+        let dig_covers = digest
+            .as_ref()
+            .map(|d| (d.covers_through + 1).max(0) as usize);
+
+        if let Some(wc) = win_covers
+            && wc >= dig_covers.unwrap_or(0)
+        {
+            return self.with_rotated_windows(messages, &windows);
+        }
+        if let Some(dg) = digest {
+            let covers = (dg.covers_through + 1).max(0) as usize;
+            let wrapped = Message::user(crate::prompt::wrap_digest(&dg.text));
+            return self.with_fold(covers, wrapped);
+        }
+        self
+    }
+
+    fn with_rotated_windows(self, messages: &[Message], windows: &[WindowRecord]) -> Self {
+        let Some(latest) = windows.last() else {
+            return self;
+        };
+        if latest.window_num < 2 || latest.start_seq <= 0 {
+            return self;
+        }
+        let covers = (latest.start_seq as usize).min(messages.len());
+        let first_id = windows
+            .first()
+            .map(|w| w.window_id.clone())
+            .unwrap_or_else(|| latest.window_id.clone());
+        let prev_id = (windows.len() >= 2).then(|| windows[windows.len() - 2].window_id.clone());
+        let lead = self.build_rotated_lead(
+            messages,
             covers,
-            digest: Some(digest),
-        });
+            latest.window_num,
+            &first_id,
+            prev_id.as_deref().unwrap_or(&first_id),
+            &latest.window_id,
+        );
+        {
+            let mut f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+            f.covers = covers;
+            f.lead = lead;
+            f.window_num = latest.window_num;
+            f.first_window_id = first_id;
+            f.previous_window_id = prev_id;
+            f.current_window_id = latest.window_id.clone();
+        }
+        self.clear_context_anchor();
         self
     }
 
@@ -578,7 +696,7 @@ impl<P: Provider> Agent<P> {
     fn store_fold(&self, covers: usize, digest: Option<Message>) {
         let mut f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
         f.covers = covers;
-        f.digest = digest;
+        f.lead = digest.into_iter().collect();
         self.clear_context_anchor();
     }
 
@@ -699,15 +817,48 @@ impl<P: Provider> Agent<P> {
     }
 
     /// One text-only provider call (`ToolChoice::None`), collecting content plus
-    /// paid usage and spend. `text` is `None` on error or empty output, while any
-    /// accounting already reported remains available; a failed compaction never
-    /// aborts the run. Local llama.cpp profiles may pass `summary_tools` so the
-    /// rendered `<tools>` system prefix stays identical for KV-cache reuse.
+    /// paid usage and spend. When the primary model fails (`text` is `None` and
+    /// `!auth_required`) and `self.compact_model` is configured, falls back once
+    /// to `chat_stream_with_model(fallback, ...)`.
     async fn summarize(
         &self,
         ctx: &[Message],
         summary_tools: &[ToolSpec],
         mut sink: Option<&mut dyn EventSink>,
+    ) -> SummaryOutcome {
+        let mut primary = self
+            .summarize_once(None, ctx, summary_tools, &mut sink)
+            .await;
+        if primary.text.is_none()
+            && !primary.auth_required
+            && let Some(fallback_model) = self.compact_model.as_deref()
+        {
+            tracing::warn!(
+                fallback_model,
+                "primary compaction summary failed; retrying with compact_model fallback"
+            );
+            let mut fallback = self
+                .summarize_once(Some(fallback_model), ctx, summary_tools, &mut sink)
+                .await;
+            if usage_present(&primary.usage) {
+                fallback.usage = add_usage(primary.usage, fallback.usage);
+            }
+            if fallback.cost_usd.is_none() {
+                fallback.cost_usd = primary.cost_usd;
+                fallback.cost_cap_usd = primary.cost_cap_usd;
+                fallback.cost_warning_percent = primary.cost_warning_percent;
+            }
+            primary = fallback;
+        }
+        primary
+    }
+
+    async fn summarize_once(
+        &self,
+        override_model: Option<&str>,
+        ctx: &[Message],
+        summary_tools: &[ToolSpec],
+        sink: &mut Option<&mut dyn EventSink>,
     ) -> SummaryOutcome {
         let provider_kind = self.provider.diagnostic_kind();
         let system = ctx
@@ -728,11 +879,19 @@ impl<P: Provider> Agent<P> {
             .with_counts(Some(ctx.len()), Some(summary_tools.len()), None)
             .with_fingerprints(system.as_bytes(), &tool_fp),
         );
-        let mut stream = match self
-            .provider
-            .chat_stream(ctx, summary_tools, ToolChoice::None)
-            .await
-        {
+        let stream_res = match override_model {
+            Some(model) => {
+                self.provider
+                    .chat_stream_with_model(model, ctx, summary_tools, ToolChoice::None)
+                    .await
+            }
+            None => {
+                self.provider
+                    .chat_stream(ctx, summary_tools, ToolChoice::None)
+                    .await
+            }
+        };
+        let mut stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
                 crate::diagnostics::emit_provider_error(provider_kind, &e);
@@ -849,11 +1008,195 @@ impl<P: Provider> Agent<P> {
         self.compact_now_inner(messages, Some(sink)).await
     }
 
+    /// Losslessly rotate to `window_num + 1` without making any LLM call.
+    ///
+    /// Closes the current window `[start_seq..end_seq]` in SQLite (`messages` stay
+    /// 100% untouched), opens a fresh UUID window, retains `messages[0]`, any
+    /// `retained` message groups up to 16,000 tokens, and a compact structured
+    /// window header pointing to `history_*` / `note_*` tools.
+    pub fn rotate_window(
+        &self,
+        messages: &[Message],
+        sink: Option<&mut dyn EventSink>,
+    ) -> FoldReport {
+        if self.provider.manages_own_context() {
+            return FoldReport {
+                folded: 0,
+                before: 0,
+                after: 0,
+                usage: Usage::default(),
+                cost_usd: None,
+                cost_cap_usd: None,
+                cost_warning_percent: None,
+                auth_required: false,
+            };
+        }
+
+        let specs = self.tools.specs();
+        let native = self.protocol == ToolProtocol::Native;
+        let system_text = if native {
+            self.system.render()
+        } else {
+            format!(
+                "{}\n\n{}",
+                self.system.render(),
+                crate::prompt::prompted_tools_preamble(&specs)
+            )
+        };
+        let system_tokens = context::estimate(&system_text);
+
+        let (covers, prev_lead_tokens, closed_num, first_id, closed_id) = {
+            let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+            let c = f.covers.min(messages.len());
+            let lt = f.lead.iter().map(context::estimate_message).sum::<u64>();
+            (
+                c,
+                lt,
+                f.window_num,
+                f.first_window_id.clone(),
+                f.current_window_id.clone(),
+            )
+        };
+        let before = estimate_now(messages, covers, prev_lead_tokens, None, 0, system_tokens);
+
+        let Some(b) = rotation_boundary(messages, covers) else {
+            return FoldReport {
+                folded: 0,
+                before,
+                after: before,
+                usage: Usage::default(),
+                cost_usd: None,
+                cost_cap_usd: None,
+                cost_warning_percent: None,
+                auth_required: false,
+            };
+        };
+
+        let rotated = b.saturating_sub(covers);
+        let closed_start = covers as i64;
+        let closed_end = (b - 1) as i64;
+        let next_num = closed_num + 1;
+        let next_id = Uuid::new_v4().to_string();
+
+        self.recorder
+            .on_window(closed_num, &closed_id, closed_start, closed_end);
+        self.recorder.on_window(next_num, &next_id, b as i64, -1);
+
+        let new_lead =
+            self.build_rotated_lead(messages, b, next_num, &first_id, &closed_id, &next_id);
+        let new_lead_tokens = new_lead.iter().map(context::estimate_message).sum::<u64>();
+
+        {
+            let mut f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+            f.covers = b;
+            f.lead = new_lead;
+            f.window_num = next_num;
+            f.first_window_id = first_id;
+            f.previous_window_id = Some(closed_id);
+            f.current_window_id = next_id;
+        }
+        self.clear_context_anchor();
+
+        if let Some(sink) = sink {
+            sink.on_compaction(rotated, new_lead_tokens);
+        }
+        crate::diagnostics::emit(
+            crate::diagnostics::EventKind::Compaction,
+            crate::diagnostics::Fields::new().with_compaction(rotated, new_lead_tokens),
+        );
+
+        let after = estimate_now(messages, b, new_lead_tokens, None, 0, system_tokens);
+        FoldReport {
+            folded: rotated,
+            before,
+            after,
+            usage: Usage::default(),
+            cost_usd: None,
+            cost_cap_usd: None,
+            cost_warning_percent: None,
+            auth_required: false,
+        }
+    }
+
+    fn build_rotated_lead(
+        &self,
+        messages: &[Message],
+        covers: usize,
+        window_num: i64,
+        first_window_id: &str,
+        previous_window_id: &str,
+        current_window_id: &str,
+    ) -> Vec<Message> {
+        let mut lead = Vec::new();
+        let bound = covers.min(messages.len());
+        if bound > 0 {
+            lead.push(messages[0].clone());
+        }
+
+        // Collect atomic message groups in `1..bound` (keeping each assistant turn
+        // paired with any immediately following `tool` result messages) that are
+        // tagged `retained`, newest-first within the 16,000-token cap, then emit
+        // them in chronological order.
+        let mut groups: Vec<(usize, usize, u64)> = Vec::new();
+        let mut idx = 1usize;
+        while idx < bound {
+            let start = idx;
+            idx += 1;
+            while idx < bound && messages[idx].role == "tool" {
+                idx += 1;
+            }
+            if messages[start..idx].iter().any(|m| m.retained) {
+                let toks: u64 = messages[start..idx]
+                    .iter()
+                    .map(context::estimate_message)
+                    .sum();
+                groups.push((start, idx, toks));
+            }
+        }
+        let mut selected: Vec<(usize, usize)> = Vec::new();
+        let mut used_retained = 0u64;
+        for &(start, end, toks) in groups.iter().rev() {
+            if used_retained.saturating_add(toks) <= RETAINED_PINNED_CAP_TOKENS {
+                used_retained += toks;
+                selected.push((start, end));
+            }
+        }
+        selected.reverse();
+        for (start, end) in selected {
+            lead.extend_from_slice(&messages[start..end]);
+        }
+
+        let mut header = format!(
+            "[context window rotated]\n\
+             window_num: {window_num}\n\
+             first_window_id: {first_window_id}\n\
+             previous_window_id: {previous_window_id}\n\
+             current_window_id: {current_window_id}\n\
+             closed_through_seq: {}\n\
+             All raw messages from earlier windows remain untouched in SQLite. \
+             Use `history_list_windows`, `history_search`, and `history_read_item` \
+             to retrieve prior window outputs, and `note_list` / `note_read` / \
+             `note_write` / `note_append` / `note_search` to maintain persistent \
+             scratchpad notes across rotations. Continue the original task.",
+            bound.saturating_sub(1)
+        );
+        if self.tools.get("kiroku_boot").is_some() {
+            header.push_str(
+                "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
+            );
+        }
+        lead.push(Message::user(header));
+        lead
+    }
+
     async fn compact_now_inner(
         &self,
         messages: &[Message],
         sink: Option<&mut dyn EventSink>,
     ) -> FoldReport {
+        if self.context_mode == ContextMode::Rotate {
+            return self.rotate_window(messages, sink);
+        }
         // Mirror run's system build (editable body + non-removable tails, plus the
         // prompted tool preamble) so the summary shares the run's framing.
         let specs = self.tools.specs();
@@ -875,11 +1218,12 @@ impl<P: Provider> Agent<P> {
             &[]
         };
 
-        let (covers, digest) = {
+        let (covers, lead) = {
             let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
-            (f.covers.min(messages.len()), f.digest.clone())
+            (f.covers.min(messages.len()), f.lead.clone())
         };
-        let digest_tokens = digest.as_ref().map(context::estimate_message).unwrap_or(0);
+        let digest = lead.last().cloned();
+        let digest_tokens = lead.iter().map(context::estimate_message).sum::<u64>();
         let before = estimate_now(messages, covers, digest_tokens, None, 0, system_tokens);
 
         let attempt = self
@@ -1004,13 +1348,13 @@ impl<P: Provider> Agent<P> {
         } else {
             self.load_context_anchor(messages.len())
         };
-        // Compaction state: raw messages `0..covers` are represented by `digest`
-        // in what we send; the raw messages themselves are never dropped.
-        let (mut covers, mut digest) = {
+        // Compaction / window state: raw messages `0..covers` are represented by
+        // `lead` in what we send; the raw messages themselves are never dropped.
+        let (mut covers, mut lead) = {
             let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
-            (f.covers.min(messages.len()), f.digest.clone())
+            (f.covers.min(messages.len()), f.lead.clone())
         };
-        let mut digest_tokens = digest.as_ref().map(context::estimate_message).unwrap_or(0);
+        let mut lead_tokens = lead.iter().map(context::estimate_message).sum::<u64>();
 
         loop {
             // At a finite tool-round cap, force a final text-only turn. Keep the
@@ -1051,7 +1395,7 @@ impl<P: Provider> Agent<P> {
                 let used = estimate_now(
                     messages,
                     covers,
-                    digest_tokens,
+                    lead_tokens,
                     last_usage,
                     anchor_len,
                     system_tokens,
@@ -1064,99 +1408,129 @@ impl<P: Provider> Agent<P> {
                     let due = self.budget.is_active() && self.budget.is_due(used);
                     let requested = self.signals.requested.swap(false, Ordering::Relaxed);
                     if due || requested {
-                        let attempt = self
-                            .try_fold(
-                                messages,
-                                covers,
-                                digest.as_ref(),
-                                &system_message,
-                                summary_tools,
-                                Some(&mut *sink),
-                            )
-                            .await;
-                        if usage_present(&attempt.usage) {
-                            usage = add_usage(usage, attempt.usage);
-                        }
-                        if let Some(spent) = attempt.cost_usd {
-                            cost_usd = Some(spent);
-                            sink.on_cost(spent, attempt.cost_cap_usd);
-                            if let (Some(cap), Some(percent)) =
-                                (attempt.cost_cap_usd, attempt.cost_warning_percent)
-                            {
-                                sink.on_cost_warning(spent, cap, percent);
-                            }
-                        }
-                        if attempt.auth_required {
-                            let outcome = RunOutcome {
-                                final_text: String::new(),
-                                steps,
-                                stop: StopReason::AuthRequired,
-                                usage,
-                                cost_usd,
-                                refusal: None,
-                            };
-                            diagnose_outcome(&outcome);
-                            return Ok(outcome);
-                        }
-                        if let Some((text, b, n)) = attempt.folded {
-                            self.recorder.on_digest(
-                                (b - 1) as i64,
-                                &text,
-                                context::estimate(&text) as i64,
-                            );
-                            let mut wrapped_text = crate::prompt::wrap_digest(&text);
-                            if self.tools.get("kiroku_boot").is_some() {
-                                wrapped_text.push_str(
-                                    "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
+                        if self.context_mode == ContextMode::Rotate {
+                            let report = self.rotate_window(messages, Some(&mut *sink));
+                            if report.folded > 0 {
+                                let reloaded = {
+                                    let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+                                    (f.covers.min(messages.len()), f.lead.clone())
+                                };
+                                covers = reloaded.0;
+                                lead = reloaded.1;
+                                lead_tokens =
+                                    lead.iter().map(context::estimate_message).sum::<u64>();
+                                last_usage = None;
+                                anchor_len = messages.len();
+                                let used = estimate_now(
+                                    messages,
+                                    covers,
+                                    lead_tokens,
+                                    last_usage,
+                                    anchor_len,
+                                    system_tokens,
                                 );
+                                self.signals.last_used.store(used, Ordering::Relaxed);
+                                if self.budget.is_active() {
+                                    sink.on_context_estimate(
+                                        used,
+                                        self.budget.threshold(),
+                                        self.budget.window,
+                                    );
+                                }
                             }
-                            let wrapped = Message::user(wrapped_text);
-                            digest_tokens = context::estimate_message(&wrapped);
-                            digest = Some(wrapped);
-                            covers = b;
-                            // Thread the fold into the shared state so the next turn (and a
-                            // manual `/compact`) start from it, not this turn's locals.
-                            self.store_fold(covers, digest.clone());
-                            last_usage = None; // folded request is smaller; re-anchor next turn
-                            sink.on_compaction(n, context::estimate(&text));
-                            crate::diagnostics::emit(
-                                crate::diagnostics::EventKind::Compaction,
-                                crate::diagnostics::Fields::new()
-                                    .with_compaction(n, context::estimate(&text)),
-                            );
-                            let used = estimate_now(
-                                messages,
-                                covers,
-                                digest_tokens,
-                                last_usage,
-                                anchor_len,
-                                system_tokens,
-                            );
-                            self.signals.last_used.store(used, Ordering::Relaxed);
-                            if self.budget.is_active() {
-                                sink.on_context_estimate(
-                                    used,
-                                    self.budget.threshold(),
-                                    self.budget.window,
+                        } else {
+                            let attempt = self
+                                .try_fold(
+                                    messages,
+                                    covers,
+                                    lead.last(),
+                                    &system_message,
+                                    summary_tools,
+                                    Some(&mut *sink),
+                                )
+                                .await;
+                            if usage_present(&attempt.usage) {
+                                usage = add_usage(usage, attempt.usage);
+                            }
+                            if let Some(spent) = attempt.cost_usd {
+                                cost_usd = Some(spent);
+                                sink.on_cost(spent, attempt.cost_cap_usd);
+                                if let (Some(cap), Some(percent)) =
+                                    (attempt.cost_cap_usd, attempt.cost_warning_percent)
+                                {
+                                    sink.on_cost_warning(spent, cap, percent);
+                                }
+                            }
+                            if attempt.auth_required {
+                                let outcome = RunOutcome {
+                                    final_text: String::new(),
+                                    steps,
+                                    stop: StopReason::AuthRequired,
+                                    usage,
+                                    cost_usd,
+                                    refusal: None,
+                                };
+                                diagnose_outcome(&outcome);
+                                return Ok(outcome);
+                            }
+                            if let Some((text, b, n)) = attempt.folded {
+                                self.recorder.on_digest(
+                                    (b - 1) as i64,
+                                    &text,
+                                    context::estimate(&text) as i64,
                                 );
+                                let mut wrapped_text = crate::prompt::wrap_digest(&text);
+                                if self.tools.get("kiroku_boot").is_some() {
+                                    wrapped_text.push_str(
+                                        "\n\n[KIROKU POST-COMPACTION REMINDER: Call `kiroku_boot` before continuing so your autobiographical memory stays verbatim in context.]",
+                                    );
+                                }
+                                let wrapped = Message::user(wrapped_text);
+                                lead_tokens = context::estimate_message(&wrapped);
+                                lead = vec![wrapped.clone()];
+                                covers = b;
+                                // Thread the fold into the shared state so the next turn (and a
+                                // manual `/compact`) start from it, not this turn's locals.
+                                self.store_fold(covers, Some(wrapped));
+                                last_usage = None; // folded request is smaller; re-anchor next turn
+                                sink.on_compaction(n, context::estimate(&text));
+                                crate::diagnostics::emit(
+                                    crate::diagnostics::EventKind::Compaction,
+                                    crate::diagnostics::Fields::new()
+                                        .with_compaction(n, context::estimate(&text)),
+                                );
+                                let used = estimate_now(
+                                    messages,
+                                    covers,
+                                    lead_tokens,
+                                    last_usage,
+                                    anchor_len,
+                                    system_tokens,
+                                );
+                                self.signals.last_used.store(used, Ordering::Relaxed);
+                                if self.budget.is_active() {
+                                    sink.on_context_estimate(
+                                        used,
+                                        self.budget.threshold(),
+                                        self.budget.window,
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // One attempt: system + (digest) + the raw messages since `covers`.
-            let mut full = Vec::with_capacity(messages.len() - covers + 2);
+            // One attempt: system + lead + the raw messages since `covers`.
+            let mut full = Vec::with_capacity(messages.len() - covers + lead.len() + 1);
             full.push(system_message.clone());
-            if let Some(d) = &digest {
-                full.push(d.clone());
-            }
+            full.extend(lead.iter().cloned());
             full.extend_from_slice(&messages[covers.min(messages.len())..]);
 
             // Tier-1 guarantee (when the window is known): never send over the
             // ceiling, even if a fold failed or the estimate lagged — drop oldest
             // sent messages to fit. The stored transcript is untouched.
-            let head = 1 + usize::from(digest.is_some());
+            let head = 1 + lead.len();
             if !manages_own_context && let Some(ceiling) = self.budget.ceiling() {
                 let dropped = context::trim_to_fit(&mut full, head, ceiling);
                 if dropped > 0 {
@@ -2245,6 +2619,34 @@ fn diagnose_outcome(outcome: &RunOutcome) {
 /// (no fold since the last measured turn), the provider's measured total plus a
 /// `len/4` estimate of the messages appended since; otherwise the system prompt
 /// plus the current digest plus a `len/4` estimate of the sent tail.
+fn rotation_boundary(messages: &[Message], covers: usize) -> Option<usize> {
+    let len = messages.len();
+    if len <= covers {
+        return None;
+    }
+    let mut b = len;
+    if b > covers && messages[b - 1].role == "user" {
+        b -= 1;
+    }
+    while b > covers {
+        if b < len && messages[b].role == "tool" {
+            b -= 1;
+            continue;
+        }
+        if messages[b - 1].role == "assistant"
+            && messages[b - 1]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+        {
+            b -= 1;
+            continue;
+        }
+        break;
+    }
+    (b > covers).then_some(b)
+}
+
 fn estimate_now(
     messages: &[Message],
     covers: usize,
@@ -5243,5 +5645,290 @@ mod tests {
             .find(|m| m.tool_call_id.as_deref() == Some("c4"))
             .expect("c4 tool error recorded");
         assert_eq!(c4_msg.content.as_deref(), Some(super::LOOP_GUARD_P1_DENIAL));
+    }
+
+    #[tokio::test]
+    async fn rotate_window_opens_window_2_with_zero_provider_calls_and_preserves_sqlite_history() {
+        use crate::context::ContextMode;
+        use crate::session::{SqliteRecorder, Store};
+
+        let store = Store::open_memory().unwrap();
+        store
+            .create_session("s-rot", "original user task", "son-of-anton-v8", "llama")
+            .unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // Only ONE scripted response: the post-rotation turn in window 2!
+        // If rotation attempted any LLM summary call, FakeProvider would panic or
+        // consume this single response prematurely.
+        let provider = FakeProvider::with_seen(
+            vec![vec![
+                StreamEvent::Content("window 2 answer".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ]],
+            seen.clone(),
+        );
+
+        let mut messages = vec![
+            Message::user("original user task"),
+            Message::assistant("pinned discovery").with_retained(true),
+            Message::assistant(format!(
+                "large unpinned window-1 body {}",
+                "discarded detail ".repeat(120)
+            )),
+            Message::user("window 2 question"),
+        ];
+        for (seq, m) in messages.iter().enumerate() {
+            store.append_message("s-rot", seq as i64, m).unwrap();
+        }
+        let recorder: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+            store.clone(),
+            "s-rot",
+            messages.len() as i64,
+        ));
+
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_mode(ContextMode::Rotate)
+        .with_context_window(10_000)
+        .with_compact_at(300)
+        .with_recorder(recorder);
+
+        let mut sink = NullSink;
+        let out = agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(out.final_text, "window 2 answer");
+        assert_eq!(agent.current_window_num(), 2);
+
+        // Seen holds the messages of the single post-rotation provider request.
+        let wire_msgs = seen.lock().unwrap();
+        // Retained original task (seq 0) + pinned discovery + structured window header + window 2 question.
+        assert!(
+            wire_msgs
+                .iter()
+                .any(|m| m.content.as_deref() == Some("original user task"))
+        );
+        assert!(
+            wire_msgs
+                .iter()
+                .any(|m| m.content.as_deref() == Some("pinned discovery"))
+        );
+        assert!(
+            !wire_msgs.iter().any(|m| m
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("large unpinned window-1 body")),
+            "unpinned window-1 messages must not be replayed in window 2"
+        );
+        assert!(
+            wire_msgs.iter().any(|m| {
+                let c = m.content.as_deref().unwrap_or("");
+                c.contains("[context window rotated]")
+                    && c.contains("first_window_id:")
+                    && c.contains("previous_window_id:")
+                    && c.contains("current_window_id:")
+                    && c.contains("history_search")
+                    && c.contains("note_")
+            }),
+            "structured window header missing"
+        );
+
+        // All raw messages from window 1 + window 2 remain 100% untouched in SQLite!
+        let stored = store.load_messages("s-rot").unwrap();
+        assert_eq!(stored.len(), 5);
+        assert!(
+            stored[2]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("large unpinned window-1 body")
+        );
+        let windows = store.list_windows("s-rot").unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].window_num, 1);
+        assert_eq!(windows[0].start_seq, 0);
+        assert_eq!(windows[0].end_seq, 2);
+        assert_eq!(windows[1].window_num, 2);
+        assert_eq!(windows[1].start_seq, 3);
+    }
+
+    #[tokio::test]
+    async fn resume_after_rotation_reconstructs_window_2_and_preserves_tool_pairing() {
+        use crate::context::ContextMode;
+        use crate::provider::{FunctionCall, ToolCall};
+        use crate::session::{SqliteRecorder, Store};
+
+        let store = Store::open_memory().unwrap();
+        store
+            .create_session("s-res", "audit target", "son-of-anton-v8", "llama")
+            .unwrap();
+
+        let tc1 = ToolCall {
+            id: "w1-call".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "shell".into(),
+                arguments: r#"{"command":"echo w1"}"#.into(),
+            },
+        };
+        let tc2 = ToolCall {
+            id: "w2-call".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "shell".into(),
+                arguments: r#"{"command":"echo w2"}"#.into(),
+            },
+        };
+        let initial = vec![
+            Message::user("audit target"),
+            Message::assistant_tool_calls(None, vec![tc1]),
+            Message::tool("w1-call", "window-1-secret-output"),
+        ];
+        for (seq, m) in initial.iter().enumerate() {
+            store.append_message("s-res", seq as i64, m).unwrap();
+        }
+        let rec1: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+            store.clone(),
+            "s-res",
+            initial.len() as i64,
+        ));
+
+        // Rotate manually at the end of window 1 (seq 0..=2 closed; window 2 starts at seq 3).
+        let agent1 = Agent::new(
+            FakeProvider::new(Vec::new()),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_mode(ContextMode::Rotate)
+        .with_recorder(rec1);
+        let rep = agent1.compact_now(&initial).await;
+        assert_eq!(rep.folded, 3);
+
+        // Append a paired assistant tool_call + tool result inside window 2 (seq 3 and 4),
+        // followed by a resume follow-up user turn (seq 5).
+        store
+            .append_messages(
+                "s-res",
+                3,
+                &[
+                    Message::assistant_tool_calls(None, vec![tc2]),
+                    Message::tool("w2-call", "window-2-live-output"),
+                    Message::user("continue after resume"),
+                ],
+            )
+            .unwrap();
+
+        let mut loaded = store.load_messages("s-res").unwrap();
+        assert_eq!(loaded.len(), 6);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider2 = FakeProvider::with_seen(
+            vec![vec![
+                StreamEvent::Content("resumed cleanly".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ]],
+            seen.clone(),
+        );
+        let rec2: Arc<dyn Recorder> = Arc::new(SqliteRecorder::new(
+            store.clone(),
+            "s-res",
+            loaded.len() as i64,
+        ));
+        let agent2 = Agent::new(
+            provider2,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_mode(ContextMode::Rotate)
+        .with_recorder(rec2)
+        .restore_from_store(&store, "s-res", &loaded);
+
+        let mut sink = NullSink;
+        let out = agent2.run(&mut loaded, &mut sink).await.unwrap();
+        assert_eq!(out.final_text, "resumed cleanly");
+
+        let req = seen.lock().unwrap();
+        // Window 1 tool output is NOT replayed verbatim.
+        assert!(
+            !req.iter()
+                .any(|m| m.content.as_deref() == Some("window-1-secret-output"))
+        );
+        // Window 2 assistant tool_call and its matching tool result ARE preserved intact in order!
+        let call_pos = req
+            .iter()
+            .position(|m| m.tool_calls.as_ref().is_some_and(|c| c[0].id == "w2-call"))
+            .expect("w2 assistant tool_call present");
+        let res_pos = req
+            .iter()
+            .position(|m| m.tool_call_id.as_deref() == Some("w2-call"))
+            .expect("w2 tool result present");
+        assert_eq!(res_pos, call_pos + 1);
+    }
+
+    #[tokio::test]
+    async fn summarize_mode_falls_back_to_compact_model_when_primary_errors() {
+        struct FallbackProvider {
+            models_called: Arc<Mutex<Vec<String>>>,
+        }
+        impl Provider for FallbackProvider {
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolSpec],
+                _tool_choice: ToolChoice,
+            ) -> Result<crate::provider::EventStream, crate::provider::ProviderError> {
+                self.models_called.lock().unwrap().push("primary".into());
+                Err(crate::provider::ProviderError::Status {
+                    status: 503,
+                    body: "primary overloaded".into(),
+                })
+            }
+
+            async fn chat_stream_with_model(
+                &self,
+                model: &str,
+                _messages: &[Message],
+                _tools: &[ToolSpec],
+                _tool_choice: ToolChoice,
+            ) -> Result<crate::provider::EventStream, crate::provider::ProviderError> {
+                self.models_called.lock().unwrap().push(model.to_string());
+                let events = vec![
+                    Ok(StreamEvent::Content(
+                        "## Objective\n- fallback summary ok".into(),
+                    )),
+                    Ok(StreamEvent::Finish(FinishReason::Stop)),
+                ];
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        let called = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            FallbackProvider {
+                models_called: called.clone(),
+            },
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_compact_model(Some("fallback-summarizer".into()));
+
+        let messages = vec![
+            Message::user("task"),
+            Message::assistant("long prior response ".repeat(60)),
+            Message::user("next step"),
+        ];
+        let report = agent.compact_now(&messages).await;
+        assert!(report.folded > 0, "fallback model should complete the fold");
+        assert_eq!(
+            *called.lock().unwrap(),
+            vec!["primary".to_string(), "fallback-summarizer".to_string()]
+        );
     }
 }
