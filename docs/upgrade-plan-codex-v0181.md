@@ -28,17 +28,17 @@ Current gap in `berserker`:
 - `src/tools/output.rs::bound_output()` truncates head-only (`.take(limits.max_lines)`), which drops tracebacks, test summaries, and final status lines at the bottom of long outputs.
 
 Implementation checklist:
-- [ ] Add a `HeadTailBuffer` helper in `src/tools/output.rs` splitting `max_lines` and `max_bytes` 50/50 between leading prefix ("head") and trailing suffix ("tail"), always respecting UTF-8 char boundaries.
-- [ ] Emit an explicit middle omission marker between head and tail: `[... omitted N lines / M bytes ...]` while retaining the existing full-output spill file path marker (`berserker-spill-<nanos>.txt`) at the end.
-- [ ] Keep short outputs (within both `max_lines` and `max_bytes`) 100% byte-for-byte unchanged.
-- [ ] Add a small `ErrorContextBudget` helper (`MAX_DETAIL_BYTES = 256`, `MAX_TOTAL_BYTES = 512`) in `src/tools/output.rs` for bounding verbose tool/provider error strings injected into context.
-- [ ] Update `src/tools/shell.rs` (if it performs separate pre-truncation) so all bounded command outputs flow consistently through head+tail preservation.
+- [x] Add a `HeadTailBuffer` helper in `src/tools/output.rs` splitting `max_lines` and `max_bytes` 50/50 between leading prefix ("head") and trailing suffix ("tail"), always respecting UTF-8 char boundaries.
+- [x] Emit an explicit middle omission marker between head and tail: `[... omitted N lines / M bytes ...]` while retaining the existing full-output spill file path marker (`berserker-spill-<nanos>.txt`) at the end.
+- [x] Keep short outputs (within both `max_lines` and `max_bytes`) 100% byte-for-byte unchanged.
+- [x] Add a small `ErrorContextBudget` helper (`MAX_DETAIL_BYTES = 256`, `MAX_TOTAL_BYTES = 512`) in `src/tools/output.rs` for bounding verbose tool/provider error strings injected into context.
+- [x] Update `src/tools/shell.rs` (if it performs separate pre-truncation) so all bounded command outputs flow consistently through head+tail preservation.
 
 Acceptance tests (`src/tools/output.rs`):
-- [ ] Short output returns verbatim with no spill file created.
-- [ ] 1,000-line output with `max_lines = 20` keeps lines `0..10` AND `990..1000`, includes the middle omission marker, and writes all 1,000 lines intact to the spill file.
-- [ ] Multi-byte UTF-8 input truncated on tight `max_bytes` never panics and stays valid UTF-8.
-- [ ] `ErrorContextBudget::take()` caps single details at 256 bytes and cumulative errors at 512 bytes.
+- [x] Short output returns verbatim with no spill file created.
+- [x] 1,000-line output with `max_lines = 20` keeps lines `0..10` AND `990..1000`, includes the middle omission marker, and writes all 1,000 lines intact to the spill file.
+- [x] Multi-byte UTF-8 input truncated on tight `max_bytes` never panics and stays valid UTF-8.
+- [x] `ErrorContextBudget::take()` caps single details at 256 bytes and cumulative errors at 512 bytes.
 
 ---
 

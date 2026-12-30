@@ -410,11 +410,12 @@ fn render_partial(stdout: &[u8], stderr: &[u8]) -> String {
         rendered.push_str(&stderr);
     }
     if rendered.len() > TIMEOUT_PARTIAL_BYTES {
-        let mut end = TIMEOUT_PARTIAL_BYTES;
-        while end > 0 && !rendered.is_char_boundary(end) {
-            end -= 1;
-        }
-        rendered.truncate(end);
+        let limits = super::output::OutputLimits {
+            max_lines: usize::MAX,
+            max_bytes: TIMEOUT_PARTIAL_BYTES,
+        };
+        rendered =
+            super::output::HeadTailBuffer::from_output(&rendered, &limits).render_with_marker();
         if !rendered.ends_with('\n') {
             rendered.push('\n');
         }
@@ -659,6 +660,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&scratch).unwrap(), "scratch");
         std::fs::remove_file(scratch).unwrap();
         std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn timeout_partial_output_preserves_head_and_tail() {
+        let head_marker = "HEAD_START_LINE\n";
+        let middle = "x".repeat(super::TIMEOUT_PARTIAL_BYTES * 2);
+        let tail_marker = "\nTAIL_BEFORE_HANG";
+        let stdout = format!("{head_marker}{middle}{tail_marker}");
+        let partial = super::render_partial(stdout.as_bytes(), b"");
+        assert!(partial.starts_with("HEAD_START_LINE\n"));
+        assert!(partial.contains("[... omitted "));
+        assert!(partial.contains("TAIL_BEFORE_HANG\n[partial output truncated at timeout]"));
     }
 
     fn unique_dir(label: &str) -> PathBuf {
