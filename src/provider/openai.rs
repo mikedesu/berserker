@@ -22,6 +22,29 @@ use super::{
 /// retryable failure. Retries happen only in this "safe window".
 const MAX_ATTEMPTS: u32 = 3;
 
+/// Policy controlling which historical assistant turns replay `reasoning_content`
+/// on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningReplay {
+    /// Replay `reasoning_content` on every assistant message (required by
+    /// DeepSeek thinking mode).
+    #[default]
+    All,
+    /// Qwen4 `preserve_thinking=false` semantics (`chat_template.jinja` line 176):
+    /// strip `reasoning_content` from assistant turns strictly before the last
+    /// task `user` turn (`idx < last_user_idx`), while preserving
+    /// `reasoning_content` on all assistant turns on and after the last task
+    /// `user` turn (`idx >= last_user_idx`).
+    ///
+    /// Keeps active multi-step tool-calling loops 100% KV-prefix-cached in
+    /// `llama-server` and prevents synthetic `<think></think>` (`2z`) zero-think
+    /// lock-in, while dropping settled reasoning once a new user prompt, resume
+    /// prompt, or window-rotation header arrives.
+    AfterLastUser,
+    /// Strip `reasoning_content` from every assistant message on the wire.
+    None,
+}
+
 pub struct OpenAiCompatible {
     base_url: String,
     model: String,
@@ -30,7 +53,7 @@ pub struct OpenAiCompatible {
     ledger: Option<SpendLedger>,
     session_id: Arc<StdMutex<Option<String>>>,
     reasoning_effort: Option<String>,
-    replay_reasoning: bool,
+    reasoning_replay: ReasoningReplay,
     preserve_tools_on_summary: bool,
     http: reqwest::Client,
 }
@@ -45,7 +68,7 @@ impl OpenAiCompatible {
             ledger: None,
             session_id: Arc::new(StdMutex::new(None)),
             reasoning_effort: None,
-            replay_reasoning: true,
+            reasoning_replay: ReasoningReplay::All,
             preserve_tools_on_summary: false,
             http: reqwest::Client::new(),
         }
@@ -73,13 +96,19 @@ impl OpenAiCompatible {
         self
     }
 
-    /// Control whether prior assistant `reasoning_content` is replayed on the
-    /// wire. DeepSeek thinking mode requires replay (`true`, default); local
-    /// `llama.cpp` / Qwen4 servers keep full traces in memory/SQLite while
-    /// omitting historical reasoning on the wire (`false`) to avoid KV bloat
-    /// and multi-turn self-poisoning inside single-prompt autonomous runs.
+    /// Configure wire `reasoning_content` replay (`All`, `AfterLastUser`, or `None`).
+    pub fn with_reasoning_replay_mode(mut self, mode: ReasoningReplay) -> Self {
+        self.reasoning_replay = mode;
+        self
+    }
+
+    /// Boolean shorthand (`true` => [`ReasoningReplay::All`], `false` => [`ReasoningReplay::None`]).
     pub fn with_reasoning_replay(mut self, replay: bool) -> Self {
-        self.replay_reasoning = replay;
+        self.reasoning_replay = if replay {
+            ReasoningReplay::All
+        } else {
+            ReasoningReplay::None
+        };
         self
     }
 
@@ -91,9 +120,14 @@ impl OpenAiCompatible {
         self
     }
 
-    /// Whether this client replays historical `reasoning_content` on the wire.
+    /// Active wire `reasoning_content` replay policy.
+    pub fn reasoning_replay_mode(&self) -> ReasoningReplay {
+        self.reasoning_replay
+    }
+
+    /// Whether this client replays historical `reasoning_content` across all turns.
     pub fn replays_reasoning(&self) -> bool {
-        self.replay_reasoning
+        self.reasoning_replay == ReasoningReplay::All
     }
 
     /// `{base_url}/chat/completions`, tolerant of a trailing slash.
@@ -161,7 +195,7 @@ impl OpenAiCompatible {
             reasoning_effort: self.reasoning_effort.as_deref(),
             messages: SerializedMessages {
                 messages,
-                replay_reasoning: self.replay_reasoning,
+                reasoning_replay: self.reasoning_replay,
             },
             stream: true,
             // Ask the provider to append a final usage chunk to the stream.
@@ -303,9 +337,17 @@ struct RequestBody<'a> {
     tool_choice: Option<&'static str>,
 }
 
+fn is_reasoning_boundary_user_turn(message: &Message) -> bool {
+    message.role == "user"
+        && !message
+            .content
+            .as_deref()
+            .is_some_and(|c| c.trim_start().starts_with("<runtime_state_update>"))
+}
+
 struct SerializedMessages<'a> {
     messages: &'a [Message],
-    replay_reasoning: bool,
+    reasoning_replay: ReasoningReplay,
 }
 
 impl Serialize for SerializedMessages<'_> {
@@ -313,9 +355,21 @@ impl Serialize for SerializedMessages<'_> {
     where
         S: serde::Serializer,
     {
+        let last_user_idx = self
+            .messages
+            .iter()
+            .rposition(is_reasoning_boundary_user_turn);
         self.messages
             .iter()
-            .map(|message| OpenAiMessage::from_message(message, self.replay_reasoning))
+            .enumerate()
+            .map(|(idx, message)| {
+                let include_reasoning = match self.reasoning_replay {
+                    ReasoningReplay::All => true,
+                    ReasoningReplay::AfterLastUser => last_user_idx.is_some_and(|lu| idx >= lu),
+                    ReasoningReplay::None => false,
+                };
+                OpenAiMessage::from_message(message, include_reasoning)
+            })
             .collect::<Vec<_>>()
             .serialize(serializer)
     }
@@ -427,7 +481,7 @@ mod tests {
             reasoning_effort: Some("max"),
             messages: SerializedMessages {
                 messages: &msgs,
-                replay_reasoning: true,
+                reasoning_replay: ReasoningReplay::All,
             },
             stream: true,
             stream_options: StreamOptions {
@@ -453,7 +507,7 @@ mod tests {
             reasoning_effort: None,
             messages: SerializedMessages {
                 messages: &msgs,
-                replay_reasoning: true,
+                reasoning_replay: ReasoningReplay::All,
             },
             stream: true,
             stream_options: StreamOptions {
@@ -475,7 +529,7 @@ mod tests {
             reasoning_effort: None,
             messages: SerializedMessages {
                 messages: &[],
-                replay_reasoning: true,
+                reasoning_replay: ReasoningReplay::All,
             },
             stream: true,
             stream_options: StreamOptions {
@@ -502,7 +556,7 @@ mod tests {
             reasoning_effort: None,
             messages: SerializedMessages {
                 messages: &[],
-                replay_reasoning: true,
+                reasoning_replay: ReasoningReplay::All,
             },
             stream: true,
             stream_options: StreamOptions {
@@ -519,10 +573,19 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_replays_reasoning_while_llama_strips_historical_reasoning_on_wire() {
+    fn deepseek_replays_reasoning_while_llama_preserves_after_last_user_only() {
         let messages = vec![
-            Message::assistant("working").with_reasoning(Some("trace".into())),
+            Message::system("sys"),
+            Message::user("first task"),
+            Message::assistant("t1 step").with_reasoning(Some("old-trace-1".into())),
             Message::tool("c1", "ok"),
+            Message::assistant("t1 done").with_reasoning(Some("old-trace-2".into())),
+            Message::user("second task"),
+            Message::assistant("t2 step 1").with_reasoning(Some("active-trace-1".into())),
+            Message::tool("c2", "ok"),
+            Message::user("<runtime_state_update>\nrate_per_sec: 2.00\n</runtime_state_update>"),
+            Message::assistant("t2 step 2").with_reasoning(Some("active-trace-2".into())),
+            Message::tool("c3", "ok"),
         ];
         let specs = vec![ToolSpec::function(
             "shell",
@@ -530,13 +593,13 @@ mod tests {
             serde_json::json!({"type": "object"}),
         )];
 
-        // DeepSeek keeps wire reasoning_content replay enabled.
+        // DeepSeek keeps wire reasoning_content replay enabled across every turn.
         let deepseek_body = RequestBody {
             model: "deepseek-flash",
             reasoning_effort: Some("max"),
             messages: SerializedMessages {
                 messages: &messages,
-                replay_reasoning: true,
+                reasoning_replay: ReasoningReplay::All,
             },
             stream: true,
             stream_options: StreamOptions {
@@ -546,16 +609,20 @@ mod tests {
             tool_choice: None,
         };
         let ds_val = serde_json::to_value(&deepseek_body).unwrap();
-        assert_eq!(ds_val["messages"][0]["reasoning_content"], "trace");
+        assert_eq!(ds_val["messages"][2]["reasoning_content"], "old-trace-1");
+        assert_eq!(ds_val["messages"][4]["reasoning_content"], "old-trace-2");
+        assert_eq!(ds_val["messages"][6]["reasoning_content"], "active-trace-1");
+        assert_eq!(ds_val["messages"][9]["reasoning_content"], "active-trace-2");
 
-        // llama.cpp strips historical reasoning_content on the wire while keeping
-        // native tools and preserving reasoning_content on the in-memory Message.
+        // llama.cpp / Qwen4 (`AfterLastUser`) strips settled reasoning strictly before
+        // `last_user` ("second task" at idx 5) while keeping active tool-loop reasoning
+        // on and after `last_user` (even across `<runtime_state_update>` blocks!).
         let llama_body = RequestBody {
-            model: "son-of-anton-v7",
+            model: "son-of-anton-v9",
             reasoning_effort: None,
             messages: SerializedMessages {
                 messages: &messages,
-                replay_reasoning: false,
+                reasoning_replay: ReasoningReplay::AfterLastUser,
             },
             stream: true,
             stream_options: StreamOptions {
@@ -565,13 +632,44 @@ mod tests {
             tool_choice: None,
         };
         let llama_val = serde_json::to_value(&llama_body).unwrap();
-        assert_eq!(llama_val["model"], "son-of-anton-v7");
-        assert!(llama_val["messages"][0].get("reasoning_content").is_none());
-        assert_eq!(llama_val["messages"][0]["content"], "working");
+        assert_eq!(llama_val["model"], "son-of-anton-v9");
+        assert!(llama_val["messages"][2].get("reasoning_content").is_none());
+        assert!(llama_val["messages"][4].get("reasoning_content").is_none());
+        assert_eq!(
+            llama_val["messages"][6]["reasoning_content"],
+            "active-trace-1"
+        );
+        assert_eq!(
+            llama_val["messages"][9]["reasoning_content"],
+            "active-trace-2"
+        );
         assert_eq!(llama_val["tools"][0]["function"]["name"], "shell");
         assert_eq!(llama_val["stream_options"]["include_usage"], true);
         assert!(llama_val.get("reasoning_effort").is_none());
-        assert_eq!(messages[0].reasoning_content.as_deref(), Some("trace"));
+        // In-memory messages retain full-fidelity reasoning across all turns.
+        assert_eq!(
+            messages[2].reasoning_content.as_deref(),
+            Some("old-trace-1")
+        );
+
+        // Explicit `None` strips reasoning across every assistant message.
+        let none_body = RequestBody {
+            model: "plain",
+            reasoning_effort: None,
+            messages: SerializedMessages {
+                messages: &messages,
+                reasoning_replay: ReasoningReplay::None,
+            },
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            tools: None,
+            tool_choice: None,
+        };
+        let none_val = serde_json::to_value(&none_body).unwrap();
+        assert!(none_val["messages"][6].get("reasoning_content").is_none());
+        assert!(none_val["messages"][9].get("reasoning_content").is_none());
     }
 
     #[test]
@@ -579,12 +677,17 @@ mod tests {
         let default_client =
             OpenAiCompatible::new("http://127.0.0.1:8081/v1".into(), "m".into(), None);
         assert!(default_client.replays_reasoning());
+        assert_eq!(default_client.reasoning_replay_mode(), ReasoningReplay::All);
         assert!(!default_client.preserve_tools_on_summary());
 
         let llama_client = default_client
-            .with_reasoning_replay(false)
+            .with_reasoning_replay_mode(ReasoningReplay::AfterLastUser)
             .with_preserve_tools_on_summary(true);
         assert!(!llama_client.replays_reasoning());
+        assert_eq!(
+            llama_client.reasoning_replay_mode(),
+            ReasoningReplay::AfterLastUser
+        );
         assert!(llama_client.preserve_tools_on_summary());
     }
 

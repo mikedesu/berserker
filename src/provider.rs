@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use bridge::{BridgeConfig, DEFAULT_EFFORT, EFFORT_LEVELS, MythosBridge, resolve_workspace_id};
-pub use openai::OpenAiCompatible;
+pub use openai::{OpenAiCompatible, ReasoningReplay};
 pub use profile::Profile;
 
 /// One chat message in the OpenAI format.

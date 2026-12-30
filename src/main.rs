@@ -41,8 +41,8 @@ use berserker::logging::{LogSink, TeeSink};
 use berserker::memory;
 use berserker::pricing;
 use berserker::provider::{
-    AnyProvider, BridgeConfig, Message, MythosBridge, OpenAiCompatible, Profile, Usage, llama,
-    resolve_workspace_id,
+    AnyProvider, BridgeConfig, Message, MythosBridge, OpenAiCompatible, Profile, ReasoningReplay,
+    Usage, llama, resolve_workspace_id,
 };
 use berserker::redact::{self, RedactStyle, RedactionChannel};
 use berserker::sandbox::{self, WriteSandbox};
@@ -614,7 +614,7 @@ fn build_provider(cfg: &Config) -> Result<AnyProvider> {
     let provider = match cfg.profile {
         Profile::Deepseek => provider.with_reasoning_effort(cfg.effort.clone()),
         Profile::Llama => provider
-            .with_reasoning_replay(false)
+            .with_reasoning_replay_mode(ReasoningReplay::AfterLastUser)
             .with_preserve_tools_on_summary(true),
         _ => provider,
     };
@@ -738,7 +738,7 @@ fn build_provider_for_store(cfg: &Config, store: &Store) -> Result<AnyProvider> 
     let provider = match cfg.profile {
         Profile::Deepseek => provider.with_reasoning_effort(cfg.effort.clone()),
         Profile::Llama => provider
-            .with_reasoning_replay(false)
+            .with_reasoning_replay_mode(ReasoningReplay::AfterLastUser)
             .with_preserve_tools_on_summary(true),
         _ => provider,
     }
@@ -5694,6 +5694,10 @@ mod tests {
             panic!("expected OpenAiCompatible for llama profile");
         };
         assert!(!llama_provider.replays_reasoning());
+        assert_eq!(
+            llama_provider.reasoning_replay_mode(),
+            ReasoningReplay::AfterLastUser
+        );
         assert!(llama_provider.preserve_tools_on_summary());
 
         let ds_cfg = Config::resolve(
@@ -5709,6 +5713,7 @@ mod tests {
             panic!("expected OpenAiCompatible for deepseek profile");
         };
         assert!(ds_provider.replays_reasoning());
+        assert_eq!(ds_provider.reasoning_replay_mode(), ReasoningReplay::All);
         assert!(!ds_provider.preserve_tools_on_summary());
     }
 
