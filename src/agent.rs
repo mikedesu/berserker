@@ -21,6 +21,7 @@ use futures_util::StreamExt;
 
 use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::context::{self, Budget, ContextMode};
+use crate::context_state::{WorldStateConfig, WorldStateSnapshot};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
     ContextSplit, FinishReason, FunctionCall, Message, Provider, ProviderHandoff, ResponseUsage,
@@ -414,8 +415,21 @@ pub struct Agent<P: Provider> {
     /// interactive `run` calls on stateless HTTP providers, so follow-up turns
     /// anchor on real provider usage instead of dropping back to `len/4`.
     context_anchor: Mutex<(Option<Usage>, usize)>,
+    /// Optional diff-only dynamic world-state tracker (Slice C4).
+    world_state: Option<WorldStateConfig>,
+    world_tracker: Mutex<WorldStateTracker>,
     /// Manual-compaction signals shared with the model-facing tools (Slice 7a-ii).
     signals: CompactSignals,
+}
+
+/// Append-only per-window world-state update blocks so the static system prompt
+/// and earlier conversation prefix stay 100% KV-cache invariant across turns.
+#[derive(Default)]
+struct WorldStateTracker {
+    last_snapshot: Option<WorldStateSnapshot>,
+    /// `(message_index_in_transcript, runtime_state_update_message)` entries for
+    /// the currently active context window (`>= covers`).
+    emitted: Vec<(usize, Message)>,
 }
 
 /// The settled-prefix fold or rotated window lead: messages `0..covers` are
@@ -523,6 +537,8 @@ impl<P: Provider> Agent<P> {
             keep: DEFAULT_KEEP_TOKENS,
             fold: Mutex::new(FoldState::default()),
             context_anchor: Mutex::new((None, 0)),
+            world_state: None,
+            world_tracker: Mutex::new(WorldStateTracker::default()),
             signals: CompactSignals::default(),
         }
     }
@@ -593,6 +609,13 @@ impl<P: Provider> Agent<P> {
         self.compact_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
+        self
+    }
+
+    /// Enable diff-only `<runtime_state_update>` tracking across turns without
+    /// mutating the static system prompt (Slice C4).
+    pub fn with_world_state(mut self, config: WorldStateConfig) -> Self {
+        self.world_state = Some(config);
         self
     }
 
@@ -698,6 +721,49 @@ impl<P: Provider> Agent<P> {
         f.covers = covers;
         f.lead = digest.into_iter().collect();
         self.clear_context_anchor();
+    }
+
+    fn sample_world_state_updates(
+        &self,
+        covers: usize,
+        messages: &[Message],
+    ) -> Vec<(usize, Message)> {
+        let Some(cfg) = &self.world_state else {
+            return Vec::new();
+        };
+        let snapshot = WorldStateSnapshot::new(
+            self.ctx.workdir.display().to_string(),
+            self.current_window_id(),
+            cfg.current_rate(),
+            cfg.read_only,
+            cfg.slayer,
+            self.budget.threshold(),
+            cfg.current_guidance(),
+        );
+        let mut tracker = self.world_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let window_changed = tracker
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|prev| prev.window_id != snapshot.window_id);
+        if window_changed {
+            tracker.emitted.clear();
+        } else {
+            tracker
+                .emitted
+                .retain(|(idx, _)| *idx >= covers && *idx <= messages.len());
+        }
+        if let Some(block) = snapshot.render_diff(tracker.last_snapshot.as_ref()) {
+            let at_idx = if tracker.last_snapshot.is_none() || window_changed {
+                covers
+            } else if messages.len() > covers && messages.last().is_some_and(|m| m.role == "user") {
+                messages.len() - 1
+            } else {
+                messages.len()
+            };
+            tracker.emitted.push((at_idx, Message::user(block)));
+            tracker.last_snapshot = Some(snapshot);
+        }
+        tracker.emitted.clone()
     }
 
     fn load_context_anchor(&self, messages_len: usize) -> (Option<Usage>, usize) {
@@ -1521,11 +1587,30 @@ impl<P: Provider> Agent<P> {
                 }
             }
 
-            // One attempt: system + lead + the raw messages since `covers`.
-            let mut full = Vec::with_capacity(messages.len() - covers + lead.len() + 1);
+            // One attempt: system + lead + the raw messages since `covers`
+            // (interleaved append-only with any `<runtime_state_update>` blocks so
+            // `system_message` and earlier prefixes stay 100% KV-cache invariant).
+            let tail_start = covers.min(messages.len());
+            let world_updates = if manages_own_context {
+                Vec::new()
+            } else {
+                self.sample_world_state_updates(tail_start, messages)
+            };
+            let mut full = Vec::with_capacity(
+                messages.len() - tail_start + lead.len() + world_updates.len() + 1,
+            );
             full.push(system_message.clone());
             full.extend(lead.iter().cloned());
-            full.extend_from_slice(&messages[covers.min(messages.len())..]);
+            let mut upd_iter = world_updates.into_iter().peekable();
+            for (idx, msg) in messages.iter().enumerate().skip(tail_start) {
+                while let Some((_, u_msg)) = upd_iter.next_if(|(at, _)| *at <= idx) {
+                    full.push(u_msg);
+                }
+                full.push(msg.clone());
+            }
+            for (_, u_msg) in upd_iter {
+                full.push(u_msg);
+            }
 
             // Tier-1 guarantee (when the window is known): never send over the
             // ceiling, even if a fold failed or the estimate lagged — drop oldest
@@ -5930,5 +6015,129 @@ mod tests {
             *called.lock().unwrap(),
             vec!["primary".to_string(), "fallback-summarizer".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn world_state_keeps_static_system_prompt_identical_across_ten_turns_with_mid_run_updates()
+     {
+        use crate::context::ContextMode;
+        use crate::context_state::WorldStateConfig;
+        use crate::tools::http::RateDial;
+
+        struct RecordingCallsProvider {
+            requests: Arc<Mutex<Vec<Vec<Message>>>>,
+        }
+        impl Provider for RecordingCallsProvider {
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolSpec],
+                _choice: ToolChoice,
+            ) -> Result<crate::provider::EventStream, crate::provider::ProviderError> {
+                let turn_idx = {
+                    let mut guard = self.requests.lock().unwrap();
+                    guard.push(messages.to_vec());
+                    guard.len()
+                };
+                let events = vec![
+                    Ok(StreamEvent::Content(format!("reply-{turn_idx}"))),
+                    Ok(StreamEvent::Finish(FinishReason::Stop)),
+                ];
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let dial = RateDial::new(6.0);
+        let guidance = Arc::new(Mutex::new(None::<String>));
+        let ws = WorldStateConfig::new(Some(dial.clone()), 6.0, false, true)
+            .with_guidance_handle(guidance.clone());
+
+        let agent = Agent::new(
+            RecordingCallsProvider {
+                requests: requests.clone(),
+            },
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_mode(ContextMode::Rotate)
+        .with_context_window(128_000)
+        .with_world_state(ws);
+
+        let mut messages = Vec::new();
+        let mut sink = NullSink;
+        for turn in 1..=10 {
+            if turn == 4 {
+                dial.set_rate(2.0);
+            }
+            if turn == 7 {
+                *guidance.lock().unwrap() = Some("WAF heat detected; pace carefully".into());
+            }
+            if turn == 9 {
+                let rep = agent.compact_now(&messages).await;
+                assert!(rep.folded > 0);
+            }
+            messages.push(Message::user(format!("operator turn {turn}")));
+            let out = agent.run(&mut messages, &mut sink).await.unwrap();
+            assert_eq!(out.final_text, format!("reply-{turn}"));
+        }
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 10);
+
+        let expected_system = captured[0][0].content.clone().expect("system prompt");
+        for (idx, req) in captured.iter().enumerate() {
+            assert_eq!(req[0].role, "system");
+            assert_eq!(
+                req[0].content.as_deref(),
+                Some(expected_system.as_str()),
+                "static system prompt bytes drifted on turn {}",
+                idx + 1
+            );
+        }
+
+        let count_updates = |req: &[Message]| -> Vec<String> {
+            req.iter()
+                .filter_map(|m| m.content.clone())
+                .filter(|c| c.starts_with("<runtime_state_update>"))
+                .collect()
+        };
+
+        // Turn 1: 1 full baseline. Turns 2 and 3 (steady state): still 1 update (zero new blocks!).
+        assert_eq!(count_updates(&captured[0]).len(), 1);
+        assert!(count_updates(&captured[0])[0].contains("rate_per_sec: 6"));
+        assert_eq!(count_updates(&captured[1]).len(), 1);
+        assert_eq!(count_updates(&captured[2]).len(), 1);
+
+        // Turn 4 (rate -> 2.0): diff-only second block containing ONLY rate_per_sec: 2.
+        let t4_updates = count_updates(&captured[3]);
+        assert_eq!(t4_updates.len(), 2);
+        assert_eq!(
+            t4_updates[1],
+            "<runtime_state_update>\nrate_per_sec: 2\n</runtime_state_update>"
+        );
+        // Turns 5 and 6 (steady state): still 2 updates.
+        assert_eq!(count_updates(&captured[4]).len(), 2);
+        assert_eq!(count_updates(&captured[5]).len(), 2);
+
+        // Turn 7 (guidance changed): 3rd block containing ONLY guidance.
+        let t7_updates = count_updates(&captured[6]);
+        assert_eq!(t7_updates.len(), 3);
+        assert_eq!(
+            t7_updates[2],
+            "<runtime_state_update>\nguidance: WAF heat detected; pace carefully\n</runtime_state_update>"
+        );
+        // Turn 8 (steady state): still 3 updates.
+        assert_eq!(count_updates(&captured[7]).len(), 3);
+
+        // Turn 9 (after window rotation): resets to 1 fresh full baseline with new window_id + rate 2!
+        let t9_updates = count_updates(&captured[8]);
+        assert_eq!(t9_updates.len(), 1);
+        assert!(t9_updates[0].contains("cwd:"));
+        assert!(t9_updates[0].contains("rate_per_sec: 2"));
+        assert!(t9_updates[0].contains("guidance: WAF heat detected; pace carefully"));
+        // Turn 10 (steady state in window 2): still 1 update!
+        assert_eq!(count_updates(&captured[9]).len(), 1);
     }
 }

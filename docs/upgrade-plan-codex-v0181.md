@@ -114,17 +114,17 @@ Current gap in `berserker`:
 - Runtime context changes mid-session (e.g. pacing rate changes via `set_rate`, window transitions, active budget thresholds) either do not refresh cleanly or risk invalidating the prompt prefix cache if rendered into the system prompt.
 
 Implementation checklist:
-- [ ] Add `src/context_state.rs` with a `WorldStateSnapshot` struct capturing mutable session metadata: `cwd`, `window_id`, `rate_per_sec`, `read_only`, `slayer`, `compact_threshold`, and optional `guidance` text.
-- [ ] Implement `WorldStateSnapshot::render_diff(prev: Option<&Self>) -> Option<String>`:
+- [x] Add `src/context_state.rs` with a `WorldStateSnapshot` struct capturing mutable session metadata: `cwd`, `window_id`, `rate_per_sec`, `read_only`, `slayer`, `compact_threshold`, and optional `guidance` text.
+- [x] Implement `WorldStateSnapshot::render_diff(prev: Option<&Self>) -> Option<String>`:
   - Returns `None` on steady-state turns when nothing changed (zero extra tokens!).
   - Returns a compact structured `<runtime_state_update>` block containing ONLY changed fields when a transition occurs.
   - Emits a full baseline after window rotation (Slice C2) or on turn 1.
-- [ ] Wire diff tracking into `Agent::run` (`src/agent.rs`) without mutating `system_message` (keeping the static system prompt hash 100% invariant for KV prefix cache reuse across providers).
+- [x] Wire diff tracking into `Agent::run` (`src/agent.rs`) without mutating `system_message` (keeping the static system prompt hash 100% invariant for KV prefix cache reuse across providers).
 
 Acceptance tests (`src/context_state.rs`, `src/agent.rs`):
-- [ ] Identical consecutive snapshots emit `None`.
-- [ ] Changing one field (e.g. `rate_per_sec`) emits only that field.
-- [ ] Static system prompt bytes remain identical across 10 turns with mid-run state updates.
+- [x] Identical consecutive snapshots emit `None`.
+- [x] Changing one field (e.g. `rate_per_sec`) emits only that field.
+- [x] Static system prompt bytes remain identical across 10 turns with mid-run state updates.
 
 ---
 

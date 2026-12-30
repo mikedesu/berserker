@@ -31,6 +31,7 @@ use berserker::agent::{
 use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
 use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
+use berserker::context_state::WorldStateConfig;
 use berserker::diagnostics::{
     self, CommandKind as DiagnosticCommand, Destination as DiagnosticDestination, ErrorKind,
     ErrorStage, StopKind as DiagnosticStop,
@@ -1671,6 +1672,7 @@ fn build_agent(
     let shell_sandbox_active = shell_sandbox.is_some();
     let mut registry = ToolRegistry::new();
     let block_outward = !cfg.kiroku_only && park.is_some();
+    let rate_dial = (!cfg.kiroku_only).then(|| RateDial::new(cfg.rate));
     if !cfg.kiroku_only {
         registry.register(Arc::new(ShellTool::new(shell_sandbox)));
         registry.register(Arc::new(ReadFileTool));
@@ -1683,16 +1685,18 @@ fn build_agent(
         registry.register(Arc::new(GrepTool));
         // A shared, mutable pacing dial: `http_fetch` reads it on each request; under
         // `--slayer` the `set_rate` tool (below) lets the agent retune it mid-run.
-        let rate_dial = RateDial::new(cfg.rate);
+        let dial = rate_dial
+            .clone()
+            .expect("rate_dial present when !kiroku_only");
         registry.register(Arc::new(HttpFetchTool::new(
             cfg.bb_header.clone(),
             cfg.bb_handle.clone(),
-            rate_dial.clone(),
+            dial.clone(),
         )));
         // Rate self-control (slayer only): the agent may raise/lower its own per-host
         // pacing (no hard cap — judgment-based). Off without `--slayer` (fixed `--rate`).
         if cfg.slayer {
-            registry.register(Arc::new(SetRateTool::new(rate_dial)));
+            registry.register(Arc::new(SetRateTool::new(dial)));
         }
         // `remember` is on by default (persist facts to the memory layer across runs);
         // `--no-remember` opts out, and read-only disables it (the memory write is a
@@ -1834,6 +1838,11 @@ fn build_agent(
         .with_context_mode(cfg.context_mode)
         .with_compact_model(cfg.compact_model.clone())
         .with_compact_signals(compact_signals);
+    if !cfg.kiroku_only {
+        agent = agent.with_world_state(WorldStateConfig::new(
+            rate_dial, cfg.rate, read_only, cfg.slayer,
+        ));
+    }
     if prompted {
         agent = agent.with_protocol(ToolProtocol::Prompted);
     }
