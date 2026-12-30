@@ -299,6 +299,15 @@ struct OperatorTerms {
     regex: Option<Regex>,
 }
 
+/// Exact literal managed secrets registered by [`crate::cred_broker::CredentialBroker`].
+/// Always scrubbed fail-closed regardless of length/entropy, and scrubbed by
+/// [`RedactionChannel::render`] even when livestream `--redacted` mode is off.
+#[derive(Default)]
+struct ManagedSecrets {
+    secrets: Vec<String>,
+    regex: Option<Regex>,
+}
+
 /// Compiled matchers for redacted mode. The simple whole-match detectors
 /// (`passes`: URL, email, JWT, key, IPv4) carry their [`Kind`]; `ipv6` and `host`
 /// get validated closures (neighbor/identifier rejection, code-file sparing);
@@ -317,6 +326,7 @@ pub struct Redactor {
     seeds: Option<Regex>,
     extra: Option<Regex>,
     operator: Mutex<OperatorTerms>,
+    managed_secrets: Mutex<ManagedSecrets>,
     /// The mask glyph repeated per char (default [`REDACT_GLYPH`] = `x`; themeable via
     /// `[theme].redacted_glyph`). One char; set by [`Redactor::with_glyph`].
     glyph: String,
@@ -361,9 +371,58 @@ impl Redactor {
         }
     }
 
+    /// Register exact secret values managed by the credential broker so any
+    /// echoed secret in tool responses or terminal output is scrubbed fail-closed
+    /// regardless of length or entropy.
+    pub fn register_secrets<I, S>(&self, secrets: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut ms = self
+            .managed_secrets
+            .lock()
+            .expect("managed secrets mutex poisoned");
+        let mut changed = false;
+        for secret in secrets {
+            let s = secret.as_ref();
+            if s.is_empty() {
+                continue;
+            }
+            if !ms.secrets.iter().any(|existing| existing == s) {
+                ms.secrets.push(s.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            ms.regex = build_managed_secrets_regex(&ms.secrets);
+        }
+    }
+
+    /// Mask only registered managed secrets (used when livestream `--redacted`
+    /// mode is off so brokered credentials still never leak to terminal output).
+    pub fn mask_managed_secrets(&self, s: &str) -> String {
+        if let Ok(ms) = self.managed_secrets.lock()
+            && let Some(re) = &ms.regex
+        {
+            let mut rep = MaskReplace { glyph: &self.glyph };
+            return re
+                .replace_all(s, |c: &Captures| rep.replace(Kind::Secret, &c[0]))
+                .into_owned();
+        }
+        s.to_string()
+    }
+
     /// Walk the detector passes in order, rewriting each match through `rep`.
     fn apply(&self, s: &str, rep: &mut dyn Replace) -> String {
         let mut out = s.to_string();
+        if let Ok(ms) = self.managed_secrets.lock()
+            && let Some(re) = &ms.regex
+        {
+            out = re
+                .replace_all(&out, |c: &Captures| rep.replace(Kind::Secret, &c[0]))
+                .into_owned();
+        }
         // Operator-input phrases first: mask a quoted prompt as one block *before*
         // the entity passes break it up. If a host inside a quote were masked first,
         // the surrounding prose the operator typed would stay exposed.
@@ -518,6 +577,24 @@ fn build_operator_regex(phrases: &[String]) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
+/// Exact-literal alternation of managed broker secrets (longest-first).
+fn build_managed_secrets_regex(secrets: &[String]) -> Option<Regex> {
+    if secrets.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&String> = secrets.iter().collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let pattern = format!(
+        "({})",
+        ordered
+            .iter()
+            .map(|s| regex::escape(s))
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    Regex::new(&pattern).ok()
+}
+
 /// Leet / homoglyph expansions for a lowercase letter (the letter itself is added
 /// by the caller; case is handled by the `(?i)` flag on the whole pattern).
 fn leet_extra(c: char) -> &'static str {
@@ -603,6 +680,7 @@ pub fn build(seeds: &BTreeSet<String>, extra_words: &[String]) -> Redactor {
         seeds: build_seed_regex(seeds),
         extra: build_extra_regex(extra_words),
         operator: Mutex::new(OperatorTerms::default()),
+        managed_secrets: Mutex::new(ManagedSecrets::default()),
         glyph: REDACT_GLYPH.to_string(),
     }
 }
@@ -751,12 +829,22 @@ impl RedactionChannel {
     pub fn note_operator_input(&self, text: &str) {
         self.redactor.add_operator_input(text);
     }
+    /// Register managed broker secrets on this channel so they are always scrubbed
+    /// fail-closed on the display/log surface (even when `--redacted` is off).
+    pub fn register_secrets<I, S>(&self, secrets: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.redactor.register_secrets(secrets);
+    }
     /// Render `s` for the presentation channel: redact when on, pass through when
-    /// off. Callers route **every** displayed/exported string through this and
+    /// off (still scrubbing any managed credential-broker secrets fail-closed).
+    /// Callers route **every** displayed/exported string through this and
     /// redact **before** any width-truncation.
     pub fn render(&self, s: &str) -> String {
         if !self.state.is_on() {
-            return s.to_string();
+            return self.redactor.mask_managed_secrets(s);
         }
         match self.style {
             RedactStyle::Mask => self.redactor.mask(s),

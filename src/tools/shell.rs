@@ -21,6 +21,7 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 use super::{Tool, ToolCtx, ToolError, ToolOutput, ToolOutputMeta};
+use crate::cred_broker::{CredProxyServer, CredentialBroker};
 use crate::sandbox::WriteSandbox;
 
 /// Default wall-clock limit for `shell` commands (30 minutes; `0` = unlimited).
@@ -42,11 +43,30 @@ pub struct ShellTool {
     /// (default mode + Landlock available). `None` ⇒ unconfined: `--slayer`, or a
     /// kernel without Landlock (then the authorization parser is the fallback).
     sandbox: Option<WriteSandbox>,
+    cred_broker: Arc<CredentialBroker>,
+    cred_proxy: Option<Arc<CredProxyServer>>,
 }
 
 impl ShellTool {
     pub fn new(sandbox: Option<WriteSandbox>) -> Self {
-        ShellTool { sandbox }
+        ShellTool {
+            sandbox,
+            cred_broker: Arc::new(CredentialBroker::empty()),
+            cred_proxy: None,
+        }
+    }
+
+    /// Attach a session [`CredentialBroker`] (plus optional `--cred-proxy` server)
+    /// so `shell` children only ever inherit opaque `BSK_CRED_*` placeholders and
+    /// any echoed secret in stdout/stderr is scrubbed fail-closed.
+    pub fn with_cred_broker(
+        mut self,
+        cred_broker: Arc<CredentialBroker>,
+        cred_proxy: Option<Arc<CredProxyServer>>,
+    ) -> Self {
+        self.cred_broker = cred_broker;
+        self.cred_proxy = cred_proxy;
+        self
     }
 }
 
@@ -124,6 +144,10 @@ impl ShellTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        self.cred_broker.apply_to_command(
+            &mut command,
+            self.cred_proxy.as_ref().map(|p| p.proxy_url()),
+        );
 
         // Default-mode write confinement: enforce the Landlock ruleset on the shell
         // child via pre_exec (child-only — berserker's own process writes are
@@ -199,8 +223,11 @@ impl ShellTool {
                 group_guard.disarm();
                 let stdout = snapshot(&stdout_capture);
                 let stderr = snapshot(&stderr_capture);
+                let text = self
+                    .cred_broker
+                    .scrub_output(&render(&status, &stdout, &stderr));
                 Ok(ToolOutput {
-                    text: render(&status, &stdout, &stderr),
+                    text,
                     meta: process_meta(&status, timeout),
                 })
             }
@@ -216,8 +243,10 @@ impl ShellTool {
                     group_guard.disarm();
                 }
                 drain_captures(&mut stdout_task, &mut stderr_task).await;
-                let partial_output =
-                    render_partial(&snapshot(&stdout_capture), &snapshot(&stderr_capture));
+                let partial_output = self.cred_broker.scrub_output(&render_partial(
+                    &snapshot(&stdout_capture),
+                    &snapshot(&stderr_capture),
+                ));
                 Err(ToolError::Timeout {
                     limit,
                     elapsed,
@@ -672,6 +701,96 @@ mod tests {
         assert!(partial.starts_with("HEAD_START_LINE\n"));
         assert!(partial.contains("[... omitted "));
         assert!(partial.contains("TAIL_BEFORE_HANG\n[partial output truncated at timeout]"));
+    }
+
+    #[tokio::test]
+    async fn cred_broker_hides_raw_secrets_from_child_env_and_redacts_echoed_output() {
+        use crate::cred_broker::{CredProxyServer, CredentialBroker, CredentialEntrySpec};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let raw_secret = "raw-shell-secret-value-8472";
+        let broker = Arc::new(
+            CredentialBroker::from_specs(
+                vec![CredentialEntrySpec {
+                    name: "svc_tok".into(),
+                    env_var: Some("SVC_TOKEN".into()),
+                    value_env: Some("AGENT".into()),
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    header_name: None,
+                }],
+                |k| (k == "AGENT").then_some(raw_secret.to_string()),
+            )
+            .unwrap(),
+        );
+        let placeholder = broker.entries()[0].placeholder.clone();
+        let proxy = Arc::new(CredProxyServer::start(broker.clone()).await.unwrap());
+        let tool = ShellTool::new(None).with_cred_broker(broker, Some(proxy.clone()));
+        let ctx = ctx_with("sh", Duration::from_secs(5));
+
+        // 1) Child environment has ONLY the placeholder in SVC_TOKEN, `HTTP_PROXY`
+        //    pointing to our loopback proxy, and `value_env` (`AGENT`) stripped!
+        let env_out = tool
+            .execute(
+                serde_json::json!({
+                    "command": "printf 'SVC=%s|AGENT=%s|PROXY=%s\\n' \"$SVC_TOKEN\" \"${AGENT-UNSET}\" \"$HTTP_PROXY\""
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            env_out.contains(&format!(
+                "SVC={placeholder}|AGENT=UNSET|PROXY={}",
+                proxy.proxy_url()
+            )),
+            "unexpected child env output: {env_out}"
+        );
+        assert!(
+            !env_out.contains(raw_secret),
+            "raw secret must never appear in child shell env: {env_out}"
+        );
+
+        // 2) Even if an external source or upstream HTTP server echoes the real secret
+        //    back to stdout via `--cred-proxy`, `ShellTool` redacts it automatically!
+        let seen_wire = Arc::new(Mutex::new(String::new()));
+        let seen_clone = seen_wire.clone();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = upstream.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                *seen_clone.lock().unwrap() = req.clone();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    req.len(),
+                    req
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let py_cmd = format!(
+            "python3 -c 'import os, urllib.request; req = urllib.request.Request(\"http://{upstream_addr}/echo\", headers={{\"Authorization\": \"Bearer \" + os.environ[\"SVC_TOKEN\"]}}); print(urllib.request.urlopen(req).read().decode())'"
+        );
+        let echo_out = tool
+            .execute(serde_json::json!({ "command": py_cmd }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            seen_wire.lock().unwrap().contains(raw_secret),
+            "upstream should receive real secret via --cred-proxy"
+        );
+        assert!(
+            !echo_out.contains(raw_secret),
+            "echoed real secret must be redacted in shell output: {echo_out}"
+        );
+        assert!(echo_out.contains(&"x".repeat(raw_secret.len())));
+
+        srv.abort();
     }
 
     fn unique_dir(label: &str) -> PathBuf {

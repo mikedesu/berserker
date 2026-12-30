@@ -8,6 +8,7 @@
 //! resort, and `~/.config/berserker/` + `config.toml` are git-ignored.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
@@ -15,6 +16,7 @@ use serde::Deserialize;
 
 use crate::agent::DEFAULT_MAX_TOOL_ROUNDS;
 use crate::context::ContextMode;
+use crate::cred_broker::{self, CredentialBroker};
 use crate::hooks::{DEFAULT_HOOK_TIMEOUT_SECS, HookSpec, HooksConfig};
 use crate::provider::{EFFORT_LEVELS, Profile};
 use crate::tools::shell::DEFAULT_TOOL_TIMEOUT_SECS;
@@ -117,6 +119,16 @@ pub struct Config {
     /// Declarative lifecycle hooks (`pre_compact`, `post_compact`, `session_end`).
     /// Automatically emptied under `--kiroku-only` or `--no-hooks`.
     pub hooks: HooksConfig,
+    /// Enable the session-local loopback HTTP credential-broker proxy (`--cred-proxy`
+    /// / `$BERSERKER_CRED_PROXY` / `[credentials].proxy`). Always `false` under
+    /// `--kiroku-only`.
+    pub cred_proxy: bool,
+    /// Optional explicit path override for `credentials.toml`
+    /// (`$BERSERKER_CREDENTIALS_FILE` / `[credentials].file`).
+    pub credentials_file: Option<PathBuf>,
+    /// Active session credential broker (populated by [`load`]; empty under
+    /// `--kiroku-only` or pure [`Config::resolve`]).
+    pub cred_broker: Arc<CredentialBroker>,
 }
 
 /// Resolved Kiroku settings. Lineage defaults to inference from `(model, profile)`
@@ -169,6 +181,8 @@ pub struct FileConfig {
     pub context: ContextFile,
     #[serde(default)]
     pub hooks: HooksFile,
+    #[serde(default)]
+    pub credentials: CredentialsConfigFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -274,6 +288,14 @@ pub struct HooksFile {
     pub session_end: Option<HookSpecOrList>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct CredentialsConfigFile {
+    /// Start the session-local loopback HTTP proxy (`127.0.0.1:0`).
+    pub proxy: Option<bool>,
+    /// Optional explicit path to `credentials.toml`.
+    pub file: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum HookSpecOrList {
@@ -366,6 +388,8 @@ pub struct Overrides {
     pub kiroku_only: bool,
     /// `--no-hooks`; disable all external lifecycle hooks.
     pub no_hooks: bool,
+    /// `--cred-proxy`; start the session-local loopback HTTP credential proxy.
+    pub cred_proxy: bool,
 }
 
 impl Config {
@@ -708,6 +732,25 @@ impl Config {
             }
         };
 
+        let cred_proxy = !kiroku_only
+            && (cli.cred_proxy
+                || get_env("BERSERKER_CRED_PROXY").is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                || file.credentials.proxy.unwrap_or(false));
+        let credentials_file = if kiroku_only {
+            None
+        } else {
+            get_env("BERSERKER_CREDENTIALS_FILE")
+                .or(file.credentials.file)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        };
+
         Ok(Config {
             profile,
             base_url,
@@ -739,6 +782,9 @@ impl Config {
             kiroku,
             kiroku_only,
             hooks,
+            cred_proxy,
+            credentials_file,
+            cred_broker: Arc::new(CredentialBroker::empty()),
         })
     }
 }
@@ -855,11 +901,20 @@ pub fn load(cli: Overrides) -> Result<Config> {
     let env_file = env_file_path()
         .map(|p| load_env_file(&p))
         .unwrap_or_default();
-    Config::resolve(
-        file,
-        |k| std::env::var(k).ok().or_else(|| env_file.get(k).cloned()),
-        cli,
-    )
+    let lookup_env = |k: &str| std::env::var(k).ok().or_else(|| env_file.get(k).cloned());
+    let mut cfg = Config::resolve(file, lookup_env, cli)?;
+    if !cfg.kiroku_only {
+        if let Some(ref explicit_path) = cfg.credentials_file {
+            cfg.cred_broker =
+                Arc::new(CredentialBroker::load_from_path(explicit_path, lookup_env)?);
+        } else if let Some(default_path) = cred_broker::default_credentials_path() {
+            cfg.cred_broker = Arc::new(CredentialBroker::load_optional_from_path(
+                &default_path,
+                lookup_env,
+            )?);
+        }
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -2029,5 +2084,48 @@ mod tests {
         )
         .unwrap();
         assert!(kiroku_only_cfg.hooks.is_empty());
+    }
+
+    #[test]
+    fn cred_proxy_resolves_and_disables_under_kiroku_only() {
+        let parsed: FileConfig = toml::from_str(
+            r#"
+            [credentials]
+            proxy = true
+            file = "/tmp/custom-creds.toml"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::resolve(parsed, |_| None, Overrides::default()).unwrap();
+        assert!(cfg.cred_proxy);
+        assert_eq!(
+            cfg.credentials_file.as_deref(),
+            Some(std::path::Path::new("/tmp/custom-creds.toml"))
+        );
+
+        let parsed_ko: FileConfig = toml::from_str(
+            r#"
+            [credentials]
+            proxy = true
+            file = "/tmp/custom-creds.toml"
+            "#,
+        )
+        .unwrap();
+        let ko_cfg = Config::resolve(
+            parsed_ko,
+            env_from(&[
+                ("BERSERKER_CRED_PROXY", "1"),
+                ("BERSERKER_CREDENTIALS_FILE", "/tmp/env-creds.toml"),
+            ]),
+            Overrides {
+                kiroku_only: true,
+                cred_proxy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!ko_cfg.cred_proxy);
+        assert!(ko_cfg.credentials_file.is_none());
+        assert!(ko_cfg.cred_broker.is_empty());
     }
 }

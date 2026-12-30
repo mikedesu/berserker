@@ -165,20 +165,20 @@ Current gap in `berserker`:
 - Subprocesses spawned by `shell` and headers passed to `http_fetch` operate directly on raw secret strings if provided in environment variables or arguments, exposing secrets to model transcripts and unintended outbound hosts.
 
 Implementation checklist:
-- [ ] Add `src/cred_broker.rs` reading optional managed credentials from `~/.config/berserker/credentials.toml` (enforcing the exact same fail-closed `0600` regular-file / non-symlink permission check used for `~/.config/berserker/env` in `src/config.rs`).
-- [ ] Credential entry schema: `name` (alphanumeric/underscore), `env_var` (or `value_env` referencing host env), `allowed_hosts: Vec<String>` (exact host or `*.domain` suffix match), optional `header_name`.
-- [ ] At session startup, generate a per-session opaque placeholder (`BSK_CRED_<NAME>_<16HEX>`) for each configured credential:
+- [x] Add `src/cred_broker.rs` reading optional managed credentials from `~/.config/berserker/credentials.toml` (enforcing the exact same fail-closed `0600` regular-file / non-symlink permission check used for `~/.config/berserker/env` in `src/config.rs`).
+- [x] Credential entry schema: `name` (alphanumeric/underscore), `env_var` (or `value_env` referencing host env), `allowed_hosts: Vec<String>` (exact host or `*.domain` suffix match), optional `header_name`.
+- [x] At session startup, generate a per-session opaque placeholder (`BSK_CRED_<NAME>_<16HEX>`) for each configured credential:
   - Expose ONLY the placeholder token to `shell` child environment variables (never the raw secret).
   - Register every real secret string automatically in `src/redact.rs` so echoed responses or terminal output are scrubbed fail-closed.
-- [ ] Integrate substitution in two paths:
+- [x] Integrate substitution in two paths:
   - `src/tools/http.rs` (`HttpFetchTool`): before sending an HTTP request, check if any header/URL/body contains a registered placeholder; substitute the real secret ONLY if the request host matches `allowed_hosts`, otherwise fail closed with a clear host-mismatch error before any network bytes leave the process.
   - Optional loopback HTTP proxy (`--cred-proxy`, bound to `127.0.0.1:0` with `HTTP_PROXY` exported to `shell` children) applying the exact same host-allowlist substitution for HTTP requests from shell scripts.
 
 Acceptance tests (`src/cred_broker.rs`, `src/tools/http.rs`):
-- [ ] Non-`0600` or symlinked `credentials.toml` is rejected fail-closed.
-- [ ] Placeholder substitutes cleanly on exact and wildcard `*.example.com` allowlisted hosts.
-- [ ] Placeholder on a non-allowlisted host (including lookalike suffixes like `evil-example.com` or `example.com.evil.test`) is rejected and real secret bytes never appear on the wire.
-- [ ] Real secret values are never present in child `shell` env and are automatically redacted if echoed in output.
+- [x] Non-`0600` or symlinked `credentials.toml` is rejected fail-closed.
+- [x] Placeholder substitutes cleanly on exact and wildcard `*.example.com` allowlisted hosts.
+- [x] Placeholder on a non-allowlisted host (including lookalike suffixes like `evil-example.com` or `example.com.evil.test`) is rejected and real secret bytes never appear on the wire.
+- [x] Real secret values are never present in child `shell` env and are automatically redacted if echoed in output.
 
 ---
 

@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{Tool, ToolCtx, ToolError};
+use crate::cred_broker::CredentialBroker;
 
 pub struct HttpFetchTool {
     client: reqwest::Client,
@@ -25,6 +26,7 @@ pub struct HttpFetchTool {
     handle: Option<String>,
     dial: RateDial,
     last_hit: Mutex<HashMap<String, Instant>>,
+    cred_broker: Arc<CredentialBroker>,
 }
 
 /// Minimum spacing between requests to one host for a given rate (requests per
@@ -93,7 +95,15 @@ impl HttpFetchTool {
             handle,
             dial,
             last_hit: Mutex::new(HashMap::new()),
+            cred_broker: Arc::new(CredentialBroker::empty()),
         }
+    }
+
+    /// Attach a session [`CredentialBroker`] for host-allowlisted placeholder
+    /// substitution and response secret scrubbing.
+    pub fn with_cred_broker(mut self, cred_broker: Arc<CredentialBroker>) -> Self {
+        self.cred_broker = cred_broker;
+        self
     }
 
     /// Sleep as needed so requests to `host` are at least `min_interval` apart,
@@ -163,30 +173,35 @@ impl Tool for HttpFetchTool {
         )
         .map_err(|_| ToolError::BadArgs("invalid HTTP method".into()))?;
 
+        // Fail-closed placeholder substitution BEFORE pacing or sending any
+        // network bytes onto the wire.
+        let subst = self
+            .cred_broker
+            .substitute_http_fetch(&args.url, args.headers.as_ref(), args.body.as_deref())
+            .map_err(|e| ToolError::Exec(self.cred_broker.scrub_output(&e.to_string())))?;
+
         self.rate_limit(&host).await;
 
-        let mut req = self.client.request(method, url);
+        let mut req = self.client.request(method, subst.url);
         // Model-supplied headers first, minus any attempt to set the self-ID
         // header itself, then our authoritative self-ID header when configured.
-        if let Some(headers) = args.headers {
-            for (k, v) in headers {
-                if k.eq_ignore_ascii_case(&self.header_name) {
-                    continue;
-                }
-                req = req.header(k, v);
+        for (k, v) in subst.headers {
+            if k.eq_ignore_ascii_case(&self.header_name) {
+                continue;
             }
+            req = req.header(k, v);
         }
         if let Some(handle) = self.handle.as_deref() {
             req = req.header(&self.header_name, handle);
         }
-        if let Some(body) = args.body {
+        if let Some(body) = subst.body {
             req = req.body(body);
         }
 
         let resp = req
             .send()
             .await
-            .map_err(|e| ToolError::Exec(e.to_string()))?;
+            .map_err(|e| ToolError::Exec(self.cred_broker.scrub_output(&e.to_string())))?;
         let status = resp.status();
         let ctype = resp
             .headers()
@@ -197,7 +212,7 @@ impl Tool for HttpFetchTool {
         let body = resp
             .text()
             .await
-            .map_err(|e| ToolError::Exec(e.to_string()))?;
+            .map_err(|e| ToolError::Exec(self.cred_broker.scrub_output(&e.to_string())))?;
 
         let mut out = format!("HTTP {}", status.as_u16());
         if let Some(reason) = status.canonical_reason() {
@@ -210,7 +225,7 @@ impl Tool for HttpFetchTool {
         }
         out.push_str("\n\n");
         out.push_str(&body);
-        Ok(out)
+        Ok(self.cred_broker.scrub_output(&out))
     }
 }
 
@@ -329,6 +344,7 @@ mod tests {
             handle: Some("h".into()),
             dial: RateDial::new(25.0), // 1/25s = 40ms spacing
             last_hit: Mutex::new(HashMap::new()),
+            cred_broker: Arc::new(CredentialBroker::empty()),
         };
         let start = Instant::now();
         tool.rate_limit("a.example").await; // first: no wait
@@ -377,5 +393,115 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::BadArgs(_)));
+    }
+
+    #[tokio::test]
+    async fn cred_broker_substitutes_allowlisted_host_scrubs_echo_and_blocks_disallowed_before_wire()
+     {
+        use crate::cred_broker::{CredentialBroker, CredentialEntrySpec};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let wire_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_clone = hits.clone();
+        let wire_clone = wire_requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let raw_req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                wire_clone.lock().unwrap().push(raw_req.clone());
+                // Echo back the incoming request so we also prove echoed secrets
+                // are scrubbed from http_fetch's returned body!
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    raw_req.len(),
+                    raw_req
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let broker = Arc::new(
+            CredentialBroker::from_specs(
+                vec![CredentialEntrySpec {
+                    name: "api_key".into(),
+                    env_var: Some("API_KEY".into()),
+                    value_env: None,
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    header_name: None,
+                }],
+                |_| Some("s3cr3t-wire-token-77".into()),
+            )
+            .unwrap(),
+        );
+        let placeholder = broker.entries()[0].placeholder.clone();
+        let tool = HttpFetchTool::new("X-Bug-Bounty".into(), None, RateDial::new(0.0))
+            .with_cred_broker(broker);
+
+        // 1) Non-allowlisted host (`localhost` when only `127.0.0.1` is allowlisted)
+        //    must fail closed BEFORE opening any TCP connection!
+        let err = tool
+            .execute(
+                serde_json::json!({
+                    "url": format!("http://localhost:{}/steal", addr.port()),
+                    "headers": { "Authorization": format!("Bearer {placeholder}") }
+                }),
+                &ctx(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not in allowed_hosts"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.to_string().contains("s3cr3t-wire-token-77"),
+            "error leaked secret: {err}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "non-allowlisted request must never connect on the wire"
+        );
+
+        // 2) Allowlisted host (`127.0.0.1`) receives the real secret on the wire,
+        //    while the echoed response body returned to the model is scrubbed!
+        let out = tool
+            .execute(
+                serde_json::json!({
+                    "url": format!("http://{addr}/echo"),
+                    "headers": { "Authorization": format!("Bearer {placeholder}") }
+                }),
+                &ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        {
+            let seen = wire_requests.lock().unwrap();
+            assert!(
+                seen[0].contains("Bearer s3cr3t-wire-token-77"),
+                "wire request missing real secret: {}",
+                seen[0]
+            );
+            assert!(!seen[0].contains(&placeholder));
+        }
+        assert!(
+            !out.contains("s3cr3t-wire-token-77"),
+            "echoed secret must be scrubbed from http_fetch output: {out}"
+        );
+        assert!(out.contains("Bearer xxxxxxxxxxxxxxxxxxxx"));
+
+        server.abort();
     }
 }

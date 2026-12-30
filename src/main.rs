@@ -32,6 +32,7 @@ use berserker::authorize::{Approver, DenyingApprover, EngagementPolicy};
 use berserker::autonomy::{self, Budget, BudgetHit, Terminal, Tracker};
 use berserker::config::{self, Config, Overrides};
 use berserker::context_state::WorldStateConfig;
+use berserker::cred_broker::CredProxyServer;
 use berserker::diagnostics::{
     self, CommandKind as DiagnosticCommand, Destination as DiagnosticDestination, ErrorKind,
     ErrorStage, StopKind as DiagnosticStop,
@@ -161,6 +162,7 @@ async fn run() -> Result<()> {
         kiroku_agent: cli.kiroku_agent,
         kiroku_only: cli.kiroku_only,
         no_hooks: cli.no_hooks,
+        cred_proxy: cli.cred_proxy,
     };
     let mut cfg = config::load(overrides)?;
     if cfg.profile != Profile::Mythos && cli.max_cost.is_some() {
@@ -844,6 +846,7 @@ fn make_channel(
     // theme is installed before this is called.
     let redactor = redact::build_for(&cfg.scope, &words)
         .with_glyph(&berserker::style::active().redacted_glyph);
+    cfg.cred_broker.register_with_redactor(&redactor);
     Ok(Arc::new(RedactionChannel::new(redactor, style, redacted)))
 }
 
@@ -1678,7 +1681,17 @@ fn build_agent(
     let block_outward = !cfg.kiroku_only && park.is_some();
     let rate_dial = (!cfg.kiroku_only).then(|| RateDial::new(cfg.rate));
     if !cfg.kiroku_only {
-        registry.register(Arc::new(ShellTool::new(shell_sandbox)));
+        let cred_proxy = if cfg.cred_proxy {
+            Some(Arc::new(
+                CredProxyServer::start_sync(cfg.cred_broker.clone())
+                    .context("starting --cred-proxy loopback HTTP proxy")?,
+            ))
+        } else {
+            None
+        };
+        registry.register(Arc::new(
+            ShellTool::new(shell_sandbox).with_cred_broker(cfg.cred_broker.clone(), cred_proxy),
+        ));
         registry.register(Arc::new(ReadFileTool));
         // Read-only mode drops the file-writing tools (observation / monitoring loops).
         // `shell` stays and can still write via redirects — a documented gap.
@@ -1692,11 +1705,10 @@ fn build_agent(
         let dial = rate_dial
             .clone()
             .expect("rate_dial present when !kiroku_only");
-        registry.register(Arc::new(HttpFetchTool::new(
-            cfg.bb_header.clone(),
-            cfg.bb_handle.clone(),
-            dial.clone(),
-        )));
+        registry.register(Arc::new(
+            HttpFetchTool::new(cfg.bb_header.clone(), cfg.bb_handle.clone(), dial.clone())
+                .with_cred_broker(cfg.cred_broker.clone()),
+        ));
         // Rate self-control (slayer only): the agent may raise/lower its own per-host
         // pacing (no hard cap — judgment-based). Off without `--slayer` (fixed `--rate`).
         if cfg.slayer {

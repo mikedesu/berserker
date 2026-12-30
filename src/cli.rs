@@ -281,6 +281,13 @@ pub struct Cli {
     #[arg(long = "no-hooks", global = true)]
     pub no_hooks: bool,
 
+    /// Start a session-local loopback HTTP proxy (`127.0.0.1:0`, exported as
+    /// `HTTP_PROXY` / `http_proxy` to `shell` children) that substitutes
+    /// managed credential placeholders (`~/.config/berserker/credentials.toml`)
+    /// only for allowlisted hosts.
+    #[arg(long = "cred-proxy", global = true)]
+    pub cred_proxy: bool,
+
     /// Maximum tool-bearing model responses per agent run (default 400; 0 =
     /// unlimited). A response containing a batch of calls consumes one round.
     #[arg(long = "max-tool-rounds", global = true, value_name = "N")]

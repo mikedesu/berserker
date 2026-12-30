@@ -13,6 +13,7 @@ pub mod autonomy;
 pub mod config;
 pub mod context;
 pub mod context_state;
+pub mod cred_broker;
 pub mod diagnostics;
 pub mod history;
 pub mod hooks;
