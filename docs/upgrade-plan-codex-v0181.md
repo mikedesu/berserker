@@ -139,18 +139,18 @@ Current gap in `berserker`:
 - Compaction and session lifecycle events have no external hook surface, forcing ad-hoc external scripts for post-compaction memory re-anchoring (e.g. Kiroku) or session telemetry.
 
 Implementation checklist:
-- [ ] Add `src/hooks.rs` supporting `[hooks]` configuration in `src/config.rs`:
+- [x] Add `src/hooks.rs` supporting `[hooks]` configuration in `src/config.rs`:
   - Events: `pre_compact`, `post_compact`, `session_end`.
   - Per-hook config: `command: Vec<String>`, `timeout_secs: u64` (default `10`), `fail_closed: bool` (default `false`).
-- [ ] Execute hooks asynchronously with strict timeout + process-group kill on timeout; pass structured JSON event metadata on stdin (`session_id`, `event`, `window_num`, `tokens_used`, `cwd`).
-- [ ] Parse optional JSON response on stdout: `{ "additional_context": "...", "abort": false }`. Inject `additional_context` as a bounded untrusted context note on `post_compact`; honor `abort: true` on `pre_compact` when configured.
-- [ ] Disable all external command hooks automatically when `cfg.kiroku_only == true` or `--no-hooks` CLI flag is passed.
+- [x] Execute hooks asynchronously with strict timeout + process-group kill on timeout; pass structured JSON event metadata on stdin (`session_id`, `event`, `window_num`, `tokens_used`, `cwd`).
+- [x] Parse optional JSON response on stdout: `{ "additional_context": "...", "abort": false }`. Inject `additional_context` as a bounded untrusted context note on `post_compact`; honor `abort: true` on `pre_compact` when configured.
+- [x] Disable all external command hooks automatically when `cfg.kiroku_only == true` or `--no-hooks` CLI flag is passed.
 
 Acceptance tests (`src/hooks.rs`, `src/agent.rs`, `src/cli.rs`):
-- [ ] `post_compact` hook receives valid JSON payload and its `additional_context` appears in the post-fold transcript.
-- [ ] Slow hook exceeding `timeout_secs` is terminated cleanly and fail-open allows the agent run to continue.
-- [ ] `fail_closed = true` aborts compaction cleanly when hook exits non-zero.
-- [ ] `--kiroku-only` and `--no-hooks` execute zero hooks.
+- [x] `post_compact` hook receives valid JSON payload and its `additional_context` appears in the post-fold transcript.
+- [x] Slow hook exceeding `timeout_secs` is terminated cleanly and fail-open allows the agent run to continue.
+- [x] `fail_closed = true` aborts compaction cleanly when hook exits non-zero.
+- [x] `--kiroku-only` and `--no-hooks` execute zero hooks.
 
 ---
 

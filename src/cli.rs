@@ -277,6 +277,10 @@ pub struct Cli {
     #[arg(long = "context-mode", global = true, value_name = "MODE")]
     pub context_mode: Option<String>,
 
+    /// Disable all configured external lifecycle hooks (`[hooks]`).
+    #[arg(long = "no-hooks", global = true)]
+    pub no_hooks: bool,
+
     /// Maximum tool-bearing model responses per agent run (default 400; 0 =
     /// unlimited). A response containing a batch of calls consumes one round.
     #[arg(long = "max-tool-rounds", global = true, value_name = "N")]
@@ -644,5 +648,11 @@ mod tests {
         let cli =
             Cli::try_parse_from(["berserker", "--context-mode", "rotate", "run", "task"]).unwrap();
         assert_eq!(cli.context_mode.as_deref(), Some("rotate"));
+    }
+
+    #[test]
+    fn no_hooks_parses_globally() {
+        let cli = Cli::try_parse_from(["berserker", "--no-hooks", "run", "task"]).unwrap();
+        assert!(cli.no_hooks);
     }
 }

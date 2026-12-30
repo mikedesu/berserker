@@ -22,6 +22,7 @@ use futures_util::StreamExt;
 use crate::authorize::{Approver, Authorizer, Effect, Invocation};
 use crate::context::{self, Budget, ContextMode};
 use crate::context_state::{WorldStateConfig, WorldStateSnapshot};
+use crate::hooks::{HookEvent, HookMetadata, HooksConfig};
 use crate::prompt::{SystemPrompt, sanitize_tool_output};
 use crate::provider::{
     ContextSplit, FinishReason, FunctionCall, Message, Provider, ProviderHandoff, ResponseUsage,
@@ -418,6 +419,9 @@ pub struct Agent<P: Provider> {
     /// Optional diff-only dynamic world-state tracker (Slice C4).
     world_state: Option<WorldStateConfig>,
     world_tracker: Mutex<WorldStateTracker>,
+    /// Declarative lifecycle hooks (`pre_compact`, `post_compact`, `session_end`, Slice C5).
+    hooks: HooksConfig,
+    session_id: Option<String>,
     /// Manual-compaction signals shared with the model-facing tools (Slice 7a-ii).
     signals: CompactSignals,
 }
@@ -539,6 +543,8 @@ impl<P: Provider> Agent<P> {
             context_anchor: Mutex::new((None, 0)),
             world_state: None,
             world_tracker: Mutex::new(WorldStateTracker::default()),
+            hooks: HooksConfig::default(),
+            session_id: None,
             signals: CompactSignals::default(),
         }
     }
@@ -617,6 +623,64 @@ impl<P: Provider> Agent<P> {
     pub fn with_world_state(mut self, config: WorldStateConfig) -> Self {
         self.world_state = Some(config);
         self
+    }
+
+    /// Attach declarative lifecycle hooks (`pre_compact`, `post_compact`, `session_end`).
+    pub fn with_hooks(mut self, hooks: HooksConfig) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Associate this agent with a persisted `session_id` for lifecycle hook payloads.
+    pub fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id;
+        self
+    }
+
+    fn hook_metadata(&self, tokens_used: u64) -> HookMetadata {
+        HookMetadata {
+            session_id: self.session_id.clone(),
+            window_num: self.current_window_num(),
+            tokens_used,
+            cwd: self.ctx.workdir.clone(),
+        }
+    }
+
+    async fn run_pre_compact_hooks(&self, tokens_used: u64) -> bool {
+        if self.hooks.pre_compact.is_empty() {
+            return false;
+        }
+        let outcome = self
+            .hooks
+            .run_event(HookEvent::PreCompact, &self.hook_metadata(tokens_used))
+            .await;
+        outcome.aborted
+    }
+
+    async fn run_post_compact_hooks(&self, tokens_used: u64) {
+        if self.hooks.post_compact.is_empty() {
+            return;
+        }
+        let outcome = self
+            .hooks
+            .run_event(HookEvent::PostCompact, &self.hook_metadata(tokens_used))
+            .await;
+        if let Some(note) = outcome.render_untrusted_context_note() {
+            let mut f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+            f.lead.push(Message::user(note));
+        }
+    }
+
+    /// Execute any configured `session_end` lifecycle hooks.
+    pub async fn fire_session_end(&self) {
+        if self.hooks.session_end.is_empty() {
+            return;
+        }
+        let used = self.signals.last_used.load(Ordering::Relaxed);
+        let _ = self
+            .hooks
+            .run_event(HookEvent::SessionEnd, &self.hook_metadata(used))
+            .await;
     }
 
     /// Active context-window UUID (tracked across `Rotate` transitions).
@@ -1260,9 +1324,6 @@ impl<P: Provider> Agent<P> {
         messages: &[Message],
         sink: Option<&mut dyn EventSink>,
     ) -> FoldReport {
-        if self.context_mode == ContextMode::Rotate {
-            return self.rotate_window(messages, sink);
-        }
         // Mirror run's system build (editable body + non-removable tails, plus the
         // prompted tool preamble) so the summary shares the run's framing.
         let specs = self.tools.specs();
@@ -1277,13 +1338,6 @@ impl<P: Provider> Agent<P> {
             )
         };
         let system_tokens = context::estimate(&system_text);
-        let system_message = Message::system(system_text);
-        let summary_tools: &[ToolSpec] = if native && self.provider.preserve_tools_on_summary() {
-            &specs
-        } else {
-            &[]
-        };
-
         let (covers, lead) = {
             let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
             (f.covers.min(messages.len()), f.lead.clone())
@@ -1291,6 +1345,42 @@ impl<P: Provider> Agent<P> {
         let digest = lead.last().cloned();
         let digest_tokens = lead.iter().map(context::estimate_message).sum::<u64>();
         let before = estimate_now(messages, covers, digest_tokens, None, 0, system_tokens);
+
+        if self.run_pre_compact_hooks(before).await {
+            return FoldReport {
+                folded: 0,
+                before,
+                after: before,
+                usage: Usage::default(),
+                cost_usd: None,
+                cost_cap_usd: None,
+                cost_warning_percent: None,
+                auth_required: false,
+            };
+        }
+
+        if self.context_mode == ContextMode::Rotate {
+            let mut report = self.rotate_window(messages, sink);
+            if report.folded > 0 {
+                self.run_post_compact_hooks(report.after).await;
+                let (c, lt) = {
+                    let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        f.covers.min(messages.len()),
+                        f.lead.iter().map(context::estimate_message).sum::<u64>(),
+                    )
+                };
+                report.after = estimate_now(messages, c, lt, None, 0, system_tokens);
+            }
+            return report;
+        }
+
+        let system_message = Message::system(system_text);
+        let summary_tools: &[ToolSpec] = if native && self.provider.preserve_tools_on_summary() {
+            &specs
+        } else {
+            &[]
+        };
 
         let attempt = self
             .try_fold(
@@ -1315,7 +1405,13 @@ impl<P: Provider> Agent<P> {
                 let wrapped = Message::user(wrapped_text);
                 let new_tokens = context::estimate_message(&wrapped);
                 self.store_fold(b, Some(wrapped));
-                let after = estimate_now(messages, b, new_tokens, None, 0, system_tokens);
+                let prelim_after = estimate_now(messages, b, new_tokens, None, 0, system_tokens);
+                self.run_post_compact_hooks(prelim_after).await;
+                let updated_lead_tokens = {
+                    let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
+                    f.lead.iter().map(context::estimate_message).sum::<u64>()
+                };
+                let after = estimate_now(messages, b, updated_lead_tokens, None, 0, system_tokens);
                 crate::diagnostics::emit(
                     crate::diagnostics::EventKind::Compaction,
                     crate::diagnostics::Fields::new().with_compaction(n, context::estimate(&text)),
@@ -1473,10 +1569,11 @@ impl<P: Provider> Agent<P> {
                 if !wrap_up {
                     let due = self.budget.is_active() && self.budget.is_due(used);
                     let requested = self.signals.requested.swap(false, Ordering::Relaxed);
-                    if due || requested {
+                    if (due || requested) && !self.run_pre_compact_hooks(used).await {
                         if self.context_mode == ContextMode::Rotate {
                             let report = self.rotate_window(messages, Some(&mut *sink));
                             if report.folded > 0 {
+                                self.run_post_compact_hooks(report.after).await;
                                 let reloaded = {
                                     let f = self.fold.lock().unwrap_or_else(|e| e.into_inner());
                                     (f.covers.min(messages.len()), f.lead.clone())
@@ -1552,12 +1649,25 @@ impl<P: Provider> Agent<P> {
                                     );
                                 }
                                 let wrapped = Message::user(wrapped_text);
-                                lead_tokens = context::estimate_message(&wrapped);
-                                lead = vec![wrapped.clone()];
                                 covers = b;
-                                // Thread the fold into the shared state so the next turn (and a
-                                // manual `/compact`) start from it, not this turn's locals.
                                 self.store_fold(covers, Some(wrapped));
+                                let prelim = estimate_now(
+                                    messages,
+                                    covers,
+                                    0,
+                                    None,
+                                    anchor_len,
+                                    system_tokens,
+                                );
+                                self.run_post_compact_hooks(prelim).await;
+                                lead = self
+                                    .fold
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .lead
+                                    .clone();
+                                lead_tokens =
+                                    lead.iter().map(context::estimate_message).sum::<u64>();
                                 last_usage = None; // folded request is smaller; re-anchor next turn
                                 sink.on_compaction(n, context::estimate(&text));
                                 crate::diagnostics::emit(
@@ -6139,5 +6249,90 @@ mod tests {
         assert!(t9_updates[0].contains("guidance: WAF heat detected; pace carefully"));
         // Turn 10 (steady state in window 2): still 1 update!
         assert_eq!(count_updates(&captured[9]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_compact_hook_injects_additional_context_and_fail_closed_pre_compact_aborts() {
+        use crate::context::ContextMode;
+        use crate::hooks::{HookSpec, HooksConfig};
+
+        let stdin_capture =
+            std::env::temp_dir().join(format!("bsk-agent-hook-{}.json", uuid::Uuid::new_v4()));
+        let post_cmd = format!(
+            "cat > '{}'; printf '%s' '{{\"additional_context\":\"HOOK_REANCHOR_MARKER_9911\"}}'",
+            stdin_capture.display()
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider::with_seen(
+            vec![vec![
+                StreamEvent::Content("done after hook".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ]],
+            seen.clone(),
+        );
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_mode(ContextMode::Rotate)
+        .with_session_id(Some("s-hook-e2e".into()))
+        .with_hooks(HooksConfig {
+            post_compact: vec![HookSpec::new(vec!["sh".into(), "-c".into(), post_cmd])],
+            ..Default::default()
+        });
+
+        let mut messages = vec![
+            Message::user("task"),
+            Message::assistant("window 1 work ".repeat(40)),
+            Message::user("continue"),
+        ];
+        let rep = agent.compact_now(&messages).await;
+        assert!(rep.folded > 0);
+
+        let mut sink = NullSink;
+        let out = agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(out.final_text, "done after hook");
+
+        {
+            let wire = seen.lock().unwrap();
+            assert!(
+                wire.iter().any(|m| m
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("HOOK_REANCHOR_MARKER_9911")),
+                "post_compact additional_context must appear in post-fold transcript"
+            );
+        }
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stdin_capture).unwrap()).unwrap();
+        assert_eq!(payload["session_id"], "s-hook-e2e");
+        assert_eq!(payload["event"], "post_compact");
+        assert_eq!(payload["window_num"], 2);
+        let _ = std::fs::remove_file(stdin_capture);
+
+        // Now verify fail_closed=true pre_compact exiting non-zero aborts compaction cleanly!
+        let agent_abort = Agent::new(
+            FakeProvider::new(Vec::new()),
+            ToolRegistry::new(),
+            Box::new(AllowAll),
+            test_ctx(),
+        )
+        .with_context_mode(ContextMode::Rotate)
+        .with_hooks(HooksConfig {
+            pre_compact: vec![
+                HookSpec::new(vec!["sh".into(), "-c".into(), "exit 1".into()])
+                    .with_fail_closed(true),
+            ],
+            ..Default::default()
+        });
+        let aborted_rep = agent_abort.compact_now(&messages).await;
+        assert_eq!(
+            aborted_rep.folded, 0,
+            "fail_closed pre_compact must abort fold"
+        );
+        assert_eq!(agent_abort.current_window_num(), 1);
     }
 }

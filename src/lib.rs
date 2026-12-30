@@ -15,6 +15,7 @@ pub mod context;
 pub mod context_state;
 pub mod diagnostics;
 pub mod history;
+pub mod hooks;
 pub mod logging;
 pub mod markdown;
 pub mod memory;

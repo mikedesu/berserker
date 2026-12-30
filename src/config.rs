@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::agent::DEFAULT_MAX_TOOL_ROUNDS;
 use crate::context::ContextMode;
+use crate::hooks::{DEFAULT_HOOK_TIMEOUT_SECS, HookSpec, HooksConfig};
 use crate::provider::{EFFORT_LEVELS, Profile};
 use crate::tools::shell::DEFAULT_TOOL_TIMEOUT_SECS;
 
@@ -113,6 +114,9 @@ pub struct Config {
     /// drops shell, filesystem, network, remember, skills, agent-bbs, Telegram,
     /// slayer mode, and working-directory project context pickup.
     pub kiroku_only: bool,
+    /// Declarative lifecycle hooks (`pre_compact`, `post_compact`, `session_end`).
+    /// Automatically emptied under `--kiroku-only` or `--no-hooks`.
+    pub hooks: HooksConfig,
 }
 
 /// Resolved Kiroku settings. Lineage defaults to inference from `(model, profile)`
@@ -163,6 +167,8 @@ pub struct FileConfig {
     pub agent: AgentFile,
     #[serde(default)]
     pub context: ContextFile,
+    #[serde(default)]
+    pub hooks: HooksFile,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -260,6 +266,52 @@ pub struct ContextFile {
     pub compact_model: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct HooksFile {
+    pub enabled: Option<bool>,
+    pub pre_compact: Option<HookSpecOrList>,
+    pub post_compact: Option<HookSpecOrList>,
+    pub session_end: Option<HookSpecOrList>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum HookSpecOrList {
+    One(HookSpecFile),
+    Many(Vec<HookSpecFile>),
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HookSpecFile {
+    #[serde(default)]
+    pub command: Vec<String>,
+    pub timeout_secs: Option<u64>,
+    pub fail_closed: Option<bool>,
+}
+
+fn resolve_hook_list(entry: Option<HookSpecOrList>) -> Result<Vec<HookSpec>> {
+    let raw = match entry {
+        None => return Ok(Vec::new()),
+        Some(HookSpecOrList::One(one)) => vec![one],
+        Some(HookSpecOrList::Many(many)) => many,
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for spec in raw {
+        if spec.command.is_empty() || spec.command[0].trim().is_empty() {
+            anyhow::bail!("hooks entry must specify a non-empty `command` array");
+        }
+        out.push(HookSpec {
+            command: spec.command,
+            timeout_secs: spec
+                .timeout_secs
+                .filter(|&s| s > 0)
+                .unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS),
+            fail_closed: spec.fail_closed.unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
 /// CLI overrides passed into resolution.
 #[derive(Debug, Default)]
 pub struct Overrides {
@@ -312,6 +364,8 @@ pub struct Overrides {
     pub kiroku_agent: Option<String>,
     /// `--kiroku-only`; mechanically restrict tools strictly to Kiroku memory.
     pub kiroku_only: bool,
+    /// `--no-hooks`; disable all external lifecycle hooks.
+    pub no_hooks: bool,
 }
 
 impl Config {
@@ -635,6 +689,25 @@ impl Config {
             Some(KirokuConfig { bin, agent_id })
         };
 
+        let hooks_disabled = kiroku_only
+            || cli.no_hooks
+            || file.hooks.enabled == Some(false)
+            || get_env("BERSERKER_NO_HOOKS").is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        let hooks = if hooks_disabled {
+            HooksConfig::default()
+        } else {
+            HooksConfig {
+                pre_compact: resolve_hook_list(file.hooks.pre_compact)?,
+                post_compact: resolve_hook_list(file.hooks.post_compact)?,
+                session_end: resolve_hook_list(file.hooks.session_end)?,
+            }
+        };
+
         Ok(Config {
             profile,
             base_url,
@@ -665,6 +738,7 @@ impl Config {
             project_context,
             kiroku,
             kiroku_only,
+            hooks,
         })
     }
 }
@@ -1907,5 +1981,53 @@ mod tests {
             },
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn hooks_parse_and_disable_under_no_hooks_or_kiroku_only() {
+        let toml_src = r#"
+            [hooks.pre_compact]
+            command = ["sh", "-c", "exit 0"]
+            fail_closed = true
+
+            [[hooks.post_compact]]
+            command = ["sh", "-c", "echo '{}'"]
+            timeout_secs = 5
+
+            [hooks.session_end]
+            command = ["sh", "-c", "true"]
+        "#;
+        let parsed: FileConfig = toml::from_str(toml_src).unwrap();
+        let cfg = Config::resolve(parsed, |_| None, Overrides::default()).unwrap();
+        assert_eq!(cfg.hooks.pre_compact.len(), 1);
+        assert!(cfg.hooks.pre_compact[0].fail_closed);
+        assert_eq!(cfg.hooks.pre_compact[0].timeout_secs, 10);
+        assert_eq!(cfg.hooks.post_compact.len(), 1);
+        assert_eq!(cfg.hooks.post_compact[0].timeout_secs, 5);
+        assert_eq!(cfg.hooks.session_end.len(), 1);
+
+        let parsed2: FileConfig = toml::from_str(toml_src).unwrap();
+        let no_hooks_cfg = Config::resolve(
+            parsed2,
+            |_| None,
+            Overrides {
+                no_hooks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(no_hooks_cfg.hooks.is_empty());
+
+        let parsed3: FileConfig = toml::from_str(toml_src).unwrap();
+        let kiroku_only_cfg = Config::resolve(
+            parsed3,
+            |_| None,
+            Overrides {
+                kiroku_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(kiroku_only_cfg.hooks.is_empty());
     }
 }

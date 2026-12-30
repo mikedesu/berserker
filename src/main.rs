@@ -160,6 +160,7 @@ async fn run() -> Result<()> {
         no_kiroku: cli.no_kiroku,
         kiroku_agent: cli.kiroku_agent,
         kiroku_only: cli.kiroku_only,
+        no_hooks: cli.no_hooks,
     };
     let mut cfg = config::load(overrides)?;
     if cfg.profile != Profile::Mythos && cli.max_cost.is_some() {
@@ -1084,6 +1085,7 @@ async fn run_agent_repl(
         messages.push(message);
         pending_turn = true;
     }
+    agent.fire_session_end().await;
     if let Some((_, id, _)) = &persist
         && !display.quiet
     {
@@ -1366,6 +1368,7 @@ async fn run_agent(
                 "[stopped] Mythos authentication required — run `bsk-mythos-auth` for the isolated profile, or `claude auth login --console` for the same CLAUDE_CONFIG_DIR, then retry"
             );
         }
+        agent.fire_session_end().await;
         report_usage(cfg, Some(summary.usage));
         return Ok(());
     }
@@ -1420,6 +1423,7 @@ async fn run_agent(
     }
 
     report_agent_stop(&outcome, cost_cap_usd, &run_notifier).await;
+    agent.fire_session_end().await;
     if let Some((_, id, _)) = &persist {
         eprintln!(
             "[session] {id} saved — resume with: {}",
@@ -1837,6 +1841,8 @@ fn build_agent(
         .with_compact_at(cfg.compact_at)
         .with_context_mode(cfg.context_mode)
         .with_compact_model(cfg.compact_model.clone())
+        .with_hooks(cfg.hooks.clone())
+        .with_session_id(session.as_ref().map(|(_, id)| id.clone()))
         .with_compact_signals(compact_signals);
     if !cfg.kiroku_only {
         agent = agent.with_world_state(WorldStateConfig::new(
@@ -2143,6 +2149,7 @@ async fn run_loop_with_store(
             !summary.terminal_notified,
         )
         .await;
+        agent.fire_session_end().await;
         report_usage(cfg, Some(summary.usage));
         return Ok(());
     }
@@ -2300,6 +2307,7 @@ async fn run_loop_with_store(
         true,
     )
     .await;
+    agent.fire_session_end().await;
     report_usage(cfg, Some(total));
     Ok(())
 }
@@ -2667,6 +2675,7 @@ async fn run_hunt_with_store(
             !summary.terminal_notified,
         )
         .await;
+        agent.fire_session_end().await;
         report_usage(cfg, Some(summary.usage));
         return Ok(());
     }
@@ -3001,6 +3010,7 @@ async fn run_hunt_with_store(
         true,
     )
     .await;
+    agent.fire_session_end().await;
     report_usage(cfg, Some(total));
     Ok(())
 }
