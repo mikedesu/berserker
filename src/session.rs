@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS windows (
   created    TEXT NOT NULL,
   PRIMARY KEY (session_id, window_num)
 );
+CREATE TABLE IF NOT EXISTS session_notes (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  key        TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  updated    TEXT NOT NULL,
+  PRIMARY KEY (session_id, key)
+);
 CREATE TABLE IF NOT EXISTS prompt_versions (
   version INTEGER PRIMARY KEY AUTOINCREMENT,
   body    TEXT NOT NULL,
@@ -216,6 +223,43 @@ pub struct WindowRecord {
     pub start_seq: i64,
     pub end_seq: i64,
     pub created: String,
+}
+
+/// Hard per-call character cap on [`Store::read_session_message`] (`history_read_item`).
+pub const MAX_HISTORY_READ_CHARS: usize = 12_000;
+/// Companion byte guard so multi-byte UTF-8 pages stay comfortably under the
+/// agent loop's 32 KB `OutputLimits` spill threshold.
+const MAX_HISTORY_READ_BYTES: usize = 24_000;
+
+/// One match returned by [`Store::search_session_messages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageSearchHit {
+    pub seq: i64,
+    pub window_num: i64,
+    pub role: String,
+    pub snippet: String,
+}
+
+/// Paged verbatim read of one stored session message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedMessageRead {
+    pub seq: i64,
+    pub window_num: i64,
+    pub role: String,
+    pub tool_call_id: Option<String>,
+    pub content: String,
+    pub offset: usize,
+    pub returned_chars: usize,
+    pub total_chars: usize,
+    pub next_offset: Option<usize>,
+}
+
+/// One persistent session-scoped scratchpad note (`session_notes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionNote {
+    pub key: String,
+    pub content: String,
+    pub updated: String,
 }
 
 /// One saved revision of the editable system-prompt body (`BERSERKER.md`).
@@ -1120,6 +1164,229 @@ impl Store {
             .optional()
     }
 
+    /// Alias for [`Self::list_windows`] used by `history_list_windows`.
+    pub fn list_session_windows(&self, session_id: &str) -> rusqlite::Result<Vec<WindowRecord>> {
+        self.list_windows(session_id)
+    }
+
+    /// Case-insensitive substring/token search across persisted messages in
+    /// `session_id`, optionally narrowed to `window_num`, returning up to `limit`
+    /// `(seq, window_num, role, snippet)` matches.
+    pub fn search_session_messages(
+        &self,
+        session_id: &str,
+        query: &str,
+        window_num: Option<i64>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<MessageSearchHit>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        let windows = self.list_windows(session_id)?;
+
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT seq, role, json FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            let (seq, role, json) = row?;
+            let wn = window_num_for_seq(&windows, seq);
+            if window_num.is_some_and(|want| want != wn) {
+                continue;
+            }
+            let text = render_searchable_message(&json);
+            let lower = text.to_lowercase();
+            let matched = lower.contains(&q)
+                || (!tokens.is_empty() && tokens.iter().all(|tok| lower.contains(tok)));
+            if matched {
+                let needle = if lower.contains(&q) {
+                    q.as_str()
+                } else {
+                    tokens[0]
+                };
+                hits.push(MessageSearchHit {
+                    seq,
+                    window_num: wn,
+                    role,
+                    snippet: make_search_snippet(&text, needle),
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Paged verbatim read of `messages(session_id, seq)`, bounded to
+    /// [`MAX_HISTORY_READ_CHARS`] (12,000 chars) and UTF-8 safe at any `offset`.
+    pub fn read_session_message(
+        &self,
+        session_id: &str,
+        seq: i64,
+        offset: usize,
+        max_chars: usize,
+    ) -> rusqlite::Result<Option<PagedMessageRead>> {
+        let windows = self.list_windows(session_id)?;
+        let row: Option<(String, String)> = self
+            .lock()
+            .query_row(
+                "SELECT role, json FROM messages WHERE session_id = ?1 AND seq = ?2",
+                params![session_id, seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((role, json)) = row else {
+            return Ok(None);
+        };
+        let (full_body, tool_call_id) = render_verbatim_message(&json);
+        let total_chars = full_body.chars().count();
+        let cap_chars = if max_chars == 0 {
+            MAX_HISTORY_READ_CHARS
+        } else {
+            max_chars.min(MAX_HISTORY_READ_CHARS)
+        };
+
+        let mut page = String::new();
+        let mut returned_chars = 0usize;
+        for ch in full_body.chars().skip(offset) {
+            if returned_chars >= cap_chars {
+                break;
+            }
+            if returned_chars > 0 && page.len() + ch.len_utf8() > MAX_HISTORY_READ_BYTES {
+                break;
+            }
+            page.push(ch);
+            returned_chars += 1;
+        }
+        let clamped_offset = offset.min(total_chars);
+        let next_offset = (clamped_offset + returned_chars < total_chars)
+            .then_some(clamped_offset + returned_chars);
+
+        Ok(Some(PagedMessageRead {
+            seq,
+            window_num: window_num_for_seq(&windows, seq),
+            role,
+            tool_call_id,
+            content: page,
+            offset: clamped_offset,
+            returned_chars,
+            total_chars,
+            next_offset,
+        }))
+    }
+
+    /// List persistent scratchpad notes for `session_id`, optionally filtered by `prefix`.
+    pub fn note_list(
+        &self,
+        session_id: &str,
+        prefix: Option<&str>,
+    ) -> rusqlite::Result<Vec<SessionNote>> {
+        let prefix = prefix.map(str::trim).unwrap_or("");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT key, content, updated FROM session_notes
+             WHERE session_id = ?1 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], note_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let note = row?;
+            if prefix.is_empty() || note.key.starts_with(prefix) {
+                out.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read one persistent scratchpad note by exact `(session_id, key)`.
+    pub fn note_read(&self, session_id: &str, key: &str) -> rusqlite::Result<Option<SessionNote>> {
+        self.lock()
+            .query_row(
+                "SELECT key, content, updated FROM session_notes
+                 WHERE session_id = ?1 AND key = ?2",
+                params![session_id, key],
+                note_from_row,
+            )
+            .optional()
+    }
+
+    /// Create or overwrite a persistent scratchpad note `(session_id, key)`.
+    pub fn note_write(&self, session_id: &str, key: &str, content: &str) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT OR REPLACE INTO session_notes (session_id, key, content, updated)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, key, content, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Append `content` to a persistent scratchpad note `(session_id, key)` (creating
+    /// it when absent), returning the new character count.
+    pub fn note_append(
+        &self,
+        session_id: &str,
+        key: &str,
+        content: &str,
+    ) -> rusqlite::Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT content FROM session_notes WHERE session_id = ?1 AND key = ?2",
+                params![session_id, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let combined = match existing {
+            Some(prev) if !prev.is_empty() => {
+                if prev.ends_with('\n') || content.starts_with('\n') || content.is_empty() {
+                    format!("{prev}{content}")
+                } else {
+                    format!("{prev}\n{content}")
+                }
+            }
+            _ => content.to_string(),
+        };
+        let char_count = combined.chars().count();
+        tx.execute(
+            "INSERT OR REPLACE INTO session_notes (session_id, key, content, updated)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, key, combined, now_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(char_count)
+    }
+
+    /// Case-insensitive substring/token search across scratchpad notes in `session_id`.
+    pub fn note_search(&self, session_id: &str, query: &str) -> rusqlite::Result<Vec<SessionNote>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        let all = self.note_list(session_id, None)?;
+        Ok(all
+            .into_iter()
+            .filter(|n| {
+                let hay = format!("{}\n{}", n.key, n.content).to_lowercase();
+                hay.contains(&q)
+                    || (!tokens.is_empty() && tokens.iter().all(|tok| hay.contains(tok)))
+            })
+            .collect())
+    }
+
     /// Record a new prompt-body version, unless it is identical to the latest
     /// one (dedup). Returns the new version number, or `None` if unchanged.
     pub fn snapshot_body(&self, body: &str, note: Option<&str>) -> rusqlite::Result<Option<i64>> {
@@ -1517,6 +1784,113 @@ fn window_from_row(row: &rusqlite::Row) -> rusqlite::Result<WindowRecord> {
     })
 }
 
+fn note_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionNote> {
+    Ok(SessionNote {
+        key: row.get(0)?,
+        content: row.get(1)?,
+        updated: row.get(2)?,
+    })
+}
+
+fn window_num_for_seq(windows: &[WindowRecord], seq: i64) -> i64 {
+    if windows.is_empty() {
+        return 1;
+    }
+    for w in windows {
+        if seq >= w.start_seq && (w.end_seq < 0 || seq <= w.end_seq) {
+            return w.window_num;
+        }
+    }
+    windows
+        .last()
+        .filter(|w| seq >= w.start_seq)
+        .map_or(1, |w| w.window_num)
+}
+
+fn render_searchable_message(json: &str) -> String {
+    let Ok(msg) = serde_json::from_str::<Message>(json) else {
+        return json.to_string();
+    };
+    let mut parts = Vec::new();
+    if let Some(c) = msg.content
+        && !c.is_empty()
+    {
+        parts.push(c);
+    }
+    if let Some(calls) = msg.tool_calls {
+        for call in calls {
+            parts.push(format!(
+                "{}({}) [id={}]",
+                call.function.name, call.function.arguments, call.id
+            ));
+        }
+    }
+    if let Some(id) = msg.tool_call_id {
+        parts.push(format!("[tool_call_id={id}]"));
+    }
+    if let Some(r) = msg.reasoning_content
+        && !r.is_empty()
+    {
+        parts.push(r);
+    }
+    parts.join("\n")
+}
+
+fn render_verbatim_message(json: &str) -> (String, Option<String>) {
+    let Ok(msg) = serde_json::from_str::<Message>(json) else {
+        return (json.to_string(), None);
+    };
+    let tool_call_id = msg.tool_call_id.clone();
+    let mut body = msg.content.unwrap_or_default();
+    if let Some(calls) = msg.tool_calls
+        && !calls.is_empty()
+    {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        for call in calls {
+            body.push_str(&format!(
+                "[tool_call id={} name={}] {}\n",
+                call.id, call.function.name, call.function.arguments
+            ));
+        }
+    }
+    (body, tool_call_id)
+}
+
+fn make_search_snippet(text: &str, needle_lower: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= 180 {
+        return flat;
+    }
+    let flat_lower = flat.to_lowercase();
+    let char_pos = flat_lower
+        .find(needle_lower)
+        .map(|byte_idx| flat_lower[..byte_idx].chars().count())
+        .unwrap_or(0);
+    let start = char_pos.saturating_sub(60);
+    let end = (start + 180).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("...");
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 fn meta_from_row(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
     let status: String = row.get("status")?;
     Ok(SessionMeta {
@@ -1591,6 +1965,13 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
            end_seq    INTEGER NOT NULL,
            created    TEXT NOT NULL,
            PRIMARY KEY (session_id, window_num)
+         );
+         CREATE TABLE IF NOT EXISTS session_notes (
+           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+           key        TEXT NOT NULL,
+           content    TEXT NOT NULL,
+           updated    TEXT NOT NULL,
+           PRIMARY KEY (session_id, key)
          );",
     )?;
     Ok(())

@@ -314,6 +314,22 @@ pub fn workspace_note(workdir: &Path, fresh_session: bool) -> String {
     lines.join("\n")
 }
 
+/// Concise 4-line guidance block appended to the run-note slot when the session
+/// history (`history_*`) and scratchpad (`note_*`) tools are active (Slice C3).
+pub fn history_notes_note(read_only: bool) -> String {
+    let note_ops = if read_only {
+        "`note_list`, `note_read`, and `note_search` inspect session scratchpad notes"
+    } else {
+        "`note_write`, `note_append`, `note_read`, `note_list`, and `note_search` persist scratchpad notes across context rotations"
+    };
+    format!(
+        "--- SESSION HISTORY & SCRATCHPAD ---\n\
+         1. Scratchpad: {note_ops}.\n\
+         2. Prior windows: all raw messages survive compaction/rotation in SQLite.\n\
+         3. Retrieval: use `history_list_windows`, `history_search`, and `history_read_item` (paged) to read exact prior outputs."
+    )
+}
+
 /// Strip control characters (except tab and newline) from ingested tool output,
 /// so a target can't smuggle ANSI escapes, terminal-control sequences, or hidden
 /// directives into the model's context or the operator's terminal.
@@ -608,5 +624,18 @@ mod tests {
         let missing = workspace_note(&dir, true);
         assert!(missing.contains("--- WORKSPACE ---"));
         assert!(!missing.contains("Top-level entries:"));
+    }
+
+    #[test]
+    fn history_notes_guidance_is_concise_four_lines() {
+        let rw = history_notes_note(false);
+        assert_eq!(rw.lines().count(), 4);
+        assert!(rw.contains("note_write"));
+        assert!(rw.contains("history_read_item"));
+
+        let ro = history_notes_note(true);
+        assert_eq!(ro.lines().count(), 4);
+        assert!(!ro.contains("note_write"));
+        assert!(ro.contains("note_read"));
     }
 }

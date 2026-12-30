@@ -56,6 +56,7 @@ use berserker::tools::compact::{CompactTool, ContextUsageTool};
 use berserker::tools::edit::EditFileTool;
 use berserker::tools::files::{ReadFileTool, WriteFileTool};
 use berserker::tools::grep::GrepTool;
+use berserker::tools::history_notes::register_history_notes_tools;
 use berserker::tools::http::{HttpFetchTool, RateDial, SetRateTool};
 use berserker::tools::kiroku::{
     KirokuClient, discover_kiroku_bin, kiroku_note, kiroku_only_note, register_kiroku_tools,
@@ -899,6 +900,9 @@ async fn run_agent_repl(
             approver: None,
             loop_note: None,
             park: None,
+            session: persist
+                .as_ref()
+                .map(|(store, id, _)| (store.clone(), id.clone())),
             skills: discovered,
             telegram,
             fresh_session,
@@ -1238,6 +1242,9 @@ async fn run_agent(
             approver: tui_approver,
             loop_note: None,
             park: None, // interactive run/resume: operator present, no PARK handoff
+            session: persist
+                .as_ref()
+                .map(|(store, id, _)| (store.clone(), id.clone())),
             skills: discovered.clone(),
             telegram,
             fresh_session,
@@ -1441,6 +1448,9 @@ struct AgentBuild {
     /// engagement policy's outward-action gate (autonomous VPN/region change) is on;
     /// `None` for interactive `run`/`resume`, where the operator is present.
     park: Option<ParkContext>,
+    /// Active persisted `(store, session_id)` for session-scoped `history_*` and
+    /// `note_*` tools (`None` for unpersisted one-shot invocations).
+    session: Option<(Store, String)>,
     /// Discovered SKILL.md skills (see [`discover_skills`]). When non-empty the
     /// `skill` meta-tool is registered. Discovered once per run by the caller and
     /// shared with the TUI (so the slash-command palette lists the same skills).
@@ -1628,6 +1638,7 @@ fn build_agent(
         approver,
         loop_note,
         park,
+        session,
         skills,
         telegram,
         fresh_session,
@@ -1699,6 +1710,19 @@ fn build_agent(
         // routed to PARK, and the agent has the `park` tool to record it.
         if let Some(pc) = park {
             registry.register(Arc::new(ParkTool::new(pc.store, pc.session_id)));
+        }
+
+        // Session-scoped history (`history_*`) and scratchpad notes (`note_*`) tools
+        // (Slice C3): registered whenever a persisted session store is active, omitting
+        // `note_write`/`note_append` under `--read-only` and excluded completely when
+        // `cfg.kiroku_only` is active.
+        if let Some((ref store, ref session_id)) = session {
+            register_history_notes_tools(
+                &mut registry,
+                store.clone(),
+                session_id.clone(),
+                read_only,
+            );
         }
 
         // Skill runbooks (SKILL.md): a reveal-on-invoke meta-tool over the operator's
@@ -1861,6 +1885,9 @@ fn build_agent(
         let mut parts: Vec<String> = Vec::new();
         if !cfg.kiroku_only {
             parts.push(berserker::prompt::workspace_note(&workdir, fresh_session));
+            if session.is_some() {
+                parts.push(berserker::prompt::history_notes_note(read_only));
+            }
         }
         if let Some(n) = loop_note {
             parts.push(n);
@@ -2057,6 +2084,7 @@ async fn run_loop_with_store(
                 store: store.clone(),
                 session_id: id.clone(),
             }),
+            session: Some((store.clone(), id.clone())),
             skills: discovered.clone(),
             telegram,
             fresh_session: true,
@@ -2576,6 +2604,7 @@ async fn run_hunt_with_store(
                 store: store.clone(),
                 session_id: id.clone(),
             }),
+            session: Some((store.clone(), id.clone())),
             skills: discovered.clone(),
             telegram,
             fresh_session: true,
@@ -4529,6 +4558,7 @@ mod tests {
                 approver: None,
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,
@@ -4536,6 +4566,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(agent.max_tool_rounds(), 83);
+    }
+
+    #[test]
+    fn session_agent_registers_history_and_notes_tools_respecting_read_only_and_kiroku_only() {
+        let cfg = mythos_test_config(None);
+        let store = Store::open_memory().unwrap();
+        store
+            .create_session("s-tools", "task", "m", "mythos")
+            .unwrap();
+
+        let (rw_agent, _) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                approver: None,
+                loop_note: None,
+                park: None,
+                session: Some((store.clone(), "s-tools".into())),
+                skills: Vec::new(),
+                telegram: None,
+                fresh_session: true,
+            },
+        )
+        .unwrap();
+        let rw_names = rw_agent.tool_names();
+        for expected in [
+            "history_list_windows",
+            "history_search",
+            "history_read_item",
+            "note_list",
+            "note_read",
+            "note_write",
+            "note_append",
+            "note_search",
+        ] {
+            assert!(
+                rw_names.iter().any(|n| n == expected),
+                "missing {expected} in read-write session agent: {rw_names:?}"
+            );
+        }
+
+        let (ro_agent, _) = build_agent(
+            fake_mythos_provider(&cfg, &store).unwrap(),
+            &cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: true,
+                stdin_approval: false,
+                approver: None,
+                loop_note: None,
+                park: None,
+                session: Some((store.clone(), "s-tools".into())),
+                skills: Vec::new(),
+                telegram: None,
+                fresh_session: true,
+            },
+        )
+        .unwrap();
+        let ro_names = ro_agent.tool_names();
+        assert!(ro_names.iter().any(|n| n == "history_search"));
+        assert!(ro_names.iter().any(|n| n == "note_read"));
+        assert!(!ro_names.iter().any(|n| n == "note_write"));
+        assert!(!ro_names.iter().any(|n| n == "note_append"));
+
+        // Under --kiroku-only, even an active session must register zero history_* or note_* tools.
+        let dir = std::env::temp_dir().join(format!("berserker-ko-c3-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_kiroku = dir.join("kiroku");
+        std::fs::write(&fake_kiroku, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut ko_cfg = mythos_test_config(None);
+        ko_cfg.kiroku_only = true;
+        ko_cfg.kiroku = Some(config::KirokuConfig {
+            bin: Some(fake_kiroku.display().to_string()),
+            agent_id: Some("deepseek".into()),
+        });
+        let (ko_agent, _) = build_agent(
+            fake_mythos_provider(&ko_cfg, &store).unwrap(),
+            &ko_cfg,
+            AgentBuild {
+                prompted: false,
+                remember: false,
+                read_only: false,
+                stdin_approval: false,
+                approver: None,
+                loop_note: None,
+                park: None,
+                session: Some((store.clone(), "s-tools".into())),
+                skills: Vec::new(),
+                telegram: None,
+                fresh_session: true,
+            },
+        )
+        .unwrap();
+        for name in ko_agent.tool_names() {
+            assert!(
+                !name.starts_with("history_") && !name.starts_with("note_"),
+                "unexpected history/note tool {name} under --kiroku-only"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4563,6 +4698,7 @@ mod tests {
                 approver: None,
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,
@@ -4612,6 +4748,7 @@ mod tests {
                 approver: None,
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,
@@ -4637,6 +4774,7 @@ mod tests {
                 approver: None,
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,
@@ -4710,6 +4848,7 @@ mod tests {
                 approver: Some(Box::new(CountingYes(approvals.clone()))),
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,
@@ -4746,6 +4885,7 @@ mod tests {
                 approver: None,
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,
@@ -4818,6 +4958,7 @@ mod tests {
                 approver: None,
                 loop_note: None,
                 park: None,
+                session: None,
                 skills: Vec::new(),
                 telegram: None,
                 fresh_session: true,

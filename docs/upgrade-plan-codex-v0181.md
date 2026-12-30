@@ -84,23 +84,23 @@ Current gap in `berserker`:
 - Raw messages exist in SQLite `sessions.db`, but the model has no tool to search or read earlier context windows after compaction/rotation, nor a structured session-scoped scratchpad that persists across window rotations.
 
 Implementation checklist:
-- [ ] Add `session_notes` table via additive migration in `src/session.rs`: `(session_id TEXT NOT NULL, key TEXT NOT NULL, content TEXT NOT NULL, updated TEXT NOT NULL, PRIMARY KEY (session_id, key))`.
-- [ ] Add `Store` query helpers in `src/session.rs`:
+- [x] Add `session_notes` table via additive migration in `src/session.rs`: `(session_id TEXT NOT NULL, key TEXT NOT NULL, content TEXT NOT NULL, updated TEXT NOT NULL, PRIMARY KEY (session_id, key))`.
+- [x] Add `Store` query helpers in `src/session.rs`:
   - `list_session_windows(session_id)`
   - `search_session_messages(session_id, query, window_num: Option<i64>, limit: usize)` (case-insensitive substring/token match over `messages.json`, returning `(seq, window_num, role, snippet)`; optional FTS5 index if desired, keeping migration zero-risk).
   - `read_session_message(session_id, seq, offset: usize, max_chars: usize)` (paged verbatim read, bounded to `12_000` chars per call).
   - `note_list(session_id, prefix)`, `note_read(session_id, key)`, `note_write(session_id, key, content)`, `note_append(session_id, key, content)`, `note_search(session_id, query)`.
-- [ ] Implement `src/tools/history_notes.rs` registering 8 compact tools backed by `Arc<Store>` + `session_id`:
+- [x] Implement `src/tools/history_notes.rs` registering 8 compact tools backed by `Arc<Store>` + `session_id`:
   - Read-only history group: `history_list_windows`, `history_search`, `history_read_item`.
   - Scratchpad notes group: `note_list`, `note_read`, `note_write`, `note_append`, `note_search` (`note_write`/`note_append` omitted under `--read-only`).
-- [ ] Register these tools in `src/main.rs` whenever a persisted session store is active, and exclude them when `cfg.kiroku_only == true` (preserving `--kiroku-only` lockdown).
-- [ ] Add a concise 4-line guidance block in `src/prompt.rs` (only when these tools are registered) explaining that `note_*` persists across context rotations and `history_*` retrieves exact prior window items.
+- [x] Register these tools in `src/main.rs` whenever a persisted session store is active, and exclude them when `cfg.kiroku_only == true` (preserving `--kiroku-only` lockdown).
+- [x] Add a concise 4-line guidance block in `src/prompt.rs` (only when these tools are registered) explaining that `note_*` persists across context rotations and `history_*` retrieves exact prior window items.
 
 Acceptance tests (`src/tools/history_notes.rs`, `src/session.rs`, `src/main.rs`):
-- [ ] End-to-end test: write note in window 1, rotate to window 2, read note back verbatim, and retrieve a window-1 tool output via `history_search` + `history_read_item`.
-- [ ] Paging on `history_read_item` handles multi-byte UTF-8 safely and caps response size.
-- [ ] Cross-session isolation: session B cannot read or search messages or notes belonging to session A.
-- [ ] `--kiroku-only` registers zero `history_*` or `note_*` tools; `--read-only` omits `note_write`/`note_append`.
+- [x] End-to-end test: write note in window 1, rotate to window 2, read note back verbatim, and retrieve a window-1 tool output via `history_search` + `history_read_item`.
+- [x] Paging on `history_read_item` handles multi-byte UTF-8 safely and caps response size.
+- [x] Cross-session isolation: session B cannot read or search messages or notes belonging to session A.
+- [x] `--kiroku-only` registers zero `history_*` or `note_*` tools; `--read-only` omits `note_write`/`note_append`.
 
 ---
 

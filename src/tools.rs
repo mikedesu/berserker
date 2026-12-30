@@ -12,6 +12,7 @@ pub mod compact;
 pub mod edit;
 pub mod files;
 pub mod grep;
+pub mod history_notes;
 pub mod http;
 pub mod kiroku;
 pub mod output;
