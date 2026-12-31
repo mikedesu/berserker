@@ -60,8 +60,20 @@ const LOOP_GUARD_P1_LIMIT: usize = 3;
 /// the mechanical loop guard intercepts the next repeat without executing it.
 const LOOP_GUARD_P2_CYCLES: usize = 3;
 
+/// Minimum trimmed characters for a reasoning block to count toward the
+/// verbatim reasoning copy-loop guard (avoids false positives on tiny thoughts).
+const LOOP_GUARD_REASONING_MIN_CHARS: usize = 40;
+
+/// Consecutive tool-bearing turns emitting the exact same normalized reasoning
+/// block before the mechanical loop guard intercepts execution and inserts a
+/// `user` reset boundary so `ReasoningReplay::AfterLastUser` clears the stale
+/// copy-induction attractor from the wire.
+const LOOP_GUARD_REASONING_LIMIT: usize = 2;
+
 const LOOP_GUARD_P1_DENIAL: &str = "[loop guard] identical tool call repeated 3 times in a row with unchanged output. No tool was executed; change arguments, try a different approach, or stop.";
 const LOOP_GUARD_P2_DENIAL: &str = "[loop guard] alternating between the same 2 tool calls for 3 cycles with unchanged output. No tool was executed; vary your approach, check state, or stop.";
+const LOOP_GUARD_REASONING_DENIAL: &str = "[loop guard] identical reasoning block repeated 2 turns in a row. No tool was executed; reassess the latest results, change your hypothesis, or move on.";
+const LOOP_GUARD_REASONING_RESET: &str = "[loop guard] Your previous 2 turns emitted the exact same reasoning text verbatim. Stop repeating that thought, inspect the latest evidence, and try a genuinely different approach or move on.";
 
 /// Maximum visible characters in the single-line shell command attached to a
 /// policy denial. Display sinks redact the full command before applying this cap.
@@ -2212,18 +2224,30 @@ impl<P: Provider> Agent<P> {
                 // Keep the entire native exchange private until tools finish.
                 // Cancellation therefore leaves neither memory nor SQLite with a
                 // pending assistant tool id.
-                let mut exchange = Vec::with_capacity(turn.tool_calls.len() + 1);
+                let reasoning_fp = reasoning_fingerprint(turn.reasoning.as_deref());
+                let mut exchange = Vec::with_capacity(turn.tool_calls.len() + 2);
                 exchange.push(turn.to_message());
                 let call_fp = batch_fingerprint(&turn.tool_calls);
-                if let Some(notice) = loop_guard.check(call_fp) {
+                if let Some((notice, reset_reasoning)) = loop_guard.check_turn(call_fp, reasoning_fp)
+                {
                     exchange.extend(self.deny_loop_guard_tool_calls(
                         &turn.tool_calls,
                         notice,
                         sink,
                     ));
+                    if reset_reasoning {
+                        // Insert a user-role boundary so `ReasoningReplay::AfterLastUser`
+                        // drops the stale duplicate `<think>` copies off the wire without
+                        // introducing `<think></think>` zero-think turns after `last_user`.
+                        exchange.push(Message::user(LOOP_GUARD_REASONING_RESET));
+                        loop_guard.reset_reasoning();
+                    } else {
+                        loop_guard.record_reasoning(reasoning_fp);
+                    }
                 } else {
                     let (tool_msgs, res_fp) = self.run_tool_calls(&turn.tool_calls, sink).await;
                     loop_guard.record_executed(call_fp, res_fp);
+                    loop_guard.record_reasoning(reasoning_fp);
                     exchange.extend(tool_msgs);
                 }
                 crate::diagnostics::emit(
@@ -2260,13 +2284,21 @@ impl<P: Provider> Agent<P> {
                                 .with_tool_batch([diagnostic_name.as_str()], [call.id.as_str()]),
                         );
                         let call_fp = batch_fingerprint(std::slice::from_ref(&call));
-                        let (text, ok) = if let Some(notice) = loop_guard.check(call_fp) {
+                        let reasoning_fp = reasoning_fingerprint(turn.reasoning.as_deref());
+                        let (text, ok) = if let Some((notice, reset_reasoning)) =
+                            loop_guard.check_turn(call_fp, reasoning_fp)
+                        {
                             sink.on_tool_call(&call.function.name, &call.function.arguments);
                             sink.on_blocked(&call.function.name, "loop guard");
                             self.emit_tool_result(
                                 &call,
                                 &CallResolution::denied("loop guard".into()),
                             );
+                            if reset_reasoning {
+                                loop_guard.reset_reasoning();
+                            } else {
+                                loop_guard.record_reasoning(reasoning_fp);
+                            }
                             (notice.to_string(), false)
                         } else {
                             let outcome = match self.decide(&call, sink).await {
@@ -2278,6 +2310,7 @@ impl<P: Provider> Agent<P> {
                                 self.format_result(outcome.outcome, &std::env::temp_dir());
                             let res_fp = single_result_fingerprint(ok, &text);
                             loop_guard.record_executed(call_fp, res_fp);
+                            loop_guard.record_reasoning(reasoning_fp);
                             (text, ok)
                         };
                         sink.on_tool_result(&call.function.name, &text, ok);
@@ -2956,13 +2989,38 @@ fn single_result_fingerprint(ok: bool, text: &str) -> u64 {
     h.finish()
 }
 
+fn reasoning_fingerprint(reasoning: Option<&str>) -> Option<u64> {
+    let trimmed = reasoning?.trim();
+    if trimmed.chars().count() < LOOP_GUARD_REASONING_MIN_CHARS {
+        return None;
+    }
+    let mut h = Fnv64::new();
+    let mut in_ws = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                h.write_byte(b' ');
+                in_ws = true;
+            }
+        } else {
+            let mut buf = [0u8; 4];
+            h.write_bytes(ch.encode_utf8(&mut buf).as_bytes());
+            in_ws = false;
+        }
+    }
+    Some(h.finish())
+}
+
 /// Mechanical, non-coaching repeat-loop detector tracking recent executed
-/// `(call_fingerprint, result_fingerprint)` pairs. Legitimate polling loops
-/// whose results change never trigger; dead P1 (`A, A, A`) and P2
-/// (`A, B, A, B, A, B`) cycles with identical outputs are intercepted before
-/// the next wasted execution.
+/// `(call_fingerprint, result_fingerprint)` pairs plus consecutive verbatim
+/// reasoning fingerprints. Legitimate polling loops whose results change never
+/// trigger; dead P1 (`A, A, A`), P2 (`A, B, A, B, A, B`) cycles with identical
+/// outputs, and 2-turn verbatim reasoning copy-induction loops (even when tool
+/// arguments vary slightly) are intercepted before the next wasted execution.
 struct LoopGuard {
     history: VecDeque<(u64, u64)>,
+    last_reasoning_fp: Option<u64>,
+    reasoning_streak: usize,
 }
 
 impl LoopGuard {
@@ -2971,6 +3029,8 @@ impl LoopGuard {
     fn new() -> Self {
         Self {
             history: VecDeque::with_capacity(Self::MAX_HISTORY),
+            last_reasoning_fp: None,
+            reasoning_streak: 0,
         }
     }
 
@@ -3006,11 +3066,55 @@ impl LoopGuard {
         None
     }
 
+    fn check_reasoning(&self, reasoning_fp: Option<u64>) -> Option<&'static str> {
+        let fp = reasoning_fp?;
+        if self.last_reasoning_fp == Some(fp)
+            && self.reasoning_streak + 1 >= LOOP_GUARD_REASONING_LIMIT
+        {
+            return Some(LOOP_GUARD_REASONING_DENIAL);
+        }
+        None
+    }
+
+    /// Check both tool-repeat (P1/P2) and verbatim reasoning copy-loops.
+    /// Returns `(denial_notice, should_emit_reasoning_reset_boundary)`.
+    fn check_turn(&self, call_fp: u64, reasoning_fp: Option<u64>) -> Option<(&'static str, bool)> {
+        let reasoning_tripped = self.check_reasoning(reasoning_fp).is_some();
+        if let Some(notice) = self.check(call_fp) {
+            return Some((notice, reasoning_tripped));
+        }
+        if reasoning_tripped {
+            return Some((LOOP_GUARD_REASONING_DENIAL, true));
+        }
+        None
+    }
+
     fn record_executed(&mut self, call_fp: u64, res_fp: u64) {
         if self.history.len() == Self::MAX_HISTORY {
             self.history.pop_front();
         }
         self.history.push_back((call_fp, res_fp));
+    }
+
+    fn record_reasoning(&mut self, reasoning_fp: Option<u64>) {
+        match reasoning_fp {
+            Some(fp) if self.last_reasoning_fp == Some(fp) => {
+                self.reasoning_streak += 1;
+            }
+            Some(fp) => {
+                self.last_reasoning_fp = Some(fp);
+                self.reasoning_streak = 1;
+            }
+            None => {
+                self.last_reasoning_fp = None;
+                self.reasoning_streak = 0;
+            }
+        }
+    }
+
+    fn reset_reasoning(&mut self) {
+        self.last_reasoning_fp = None;
+        self.reasoning_streak = 0;
     }
 }
 
@@ -5840,6 +5944,136 @@ mod tests {
             .find(|m| m.tool_call_id.as_deref() == Some("c4"))
             .expect("c4 tool error recorded");
         assert_eq!(c4_msg.content.as_deref(), Some(super::LOOP_GUARD_P1_DENIAL));
+    }
+
+    #[test]
+    fn loop_guard_blocks_verbatim_reasoning_repeat_even_when_tool_args_vary() {
+        let mut g = super::LoopGuard::new();
+        let repeated = super::reasoning_fingerprint(Some(
+            "The WAF is blocking everything, so I need to figure out what is actually triggering it.",
+        ));
+        let fresh = super::reasoning_fingerprint(Some(
+            "Now inspecting the response headers and trying a completely different endpoint instead.",
+        ));
+        assert!(repeated.is_some());
+        assert!(fresh.is_some());
+
+        // Turn 1 runs; turn 2 emitting the exact same >=40c reasoning trips immediately.
+        assert_eq!(g.check_turn(1, repeated), None);
+        g.record_executed(1, 101);
+        g.record_reasoning(repeated);
+
+        assert_eq!(
+            g.check_turn(2, repeated),
+            Some((super::LOOP_GUARD_REASONING_DENIAL, true))
+        );
+
+        // After reset (or switching to a fresh thought), streak clears cleanly.
+        g.reset_reasoning();
+        assert_eq!(g.check_turn(3, repeated), None);
+        g.record_reasoning(repeated);
+        assert_eq!(g.check_turn(4, fresh), None);
+        g.record_reasoning(fresh);
+        assert_eq!(g.check_turn(5, repeated), None);
+    }
+
+    #[test]
+    fn loop_guard_ignores_short_filler_reasoning() {
+        assert_eq!(super::reasoning_fingerprint(None), None);
+        assert_eq!(super::reasoning_fingerprint(Some("   Let me check.  ")), None);
+
+        let a = super::reasoning_fingerprint(Some(
+            "The WAF is blocking everything,\nso I need to figure out why.",
+        ));
+        let b = super::reasoning_fingerprint(Some(
+            "  The WAF is blocking everything,   so I need to figure out why. ",
+        ));
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test]
+    async fn agent_native_loop_guard_breaks_reasoning_copy_loop_with_user_reset_boundary() {
+        struct CountingTool {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl Tool for CountingTool {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn description(&self) -> &str {
+                "test probe"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(
+                &self,
+                args: serde_json::Value,
+                _ctx: &ToolCtx,
+            ) -> Result<String, ToolError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let target = args.get("x").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(format!("echo:{target}"))
+            }
+        }
+
+        let stuck_thought = "The WAF is blocking everything, so I need to figure out what is triggering it.";
+        let fresh_thought = "Switching strategy completely after loop guard reset to inspect /current.";
+        let make_call = |id: &str, x: &str, thought: &str| {
+            vec![
+                StreamEvent::Reasoning(thought.into()),
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some(id.into()),
+                    name: Some("probe".into()),
+                    arguments: format!(r#"{{"x":"{x}"}}"#),
+                },
+                StreamEvent::Finish(FinishReason::ToolCalls),
+            ]
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(CountingTool {
+            calls: Arc::clone(&calls),
+        }));
+
+        // Varying tool args ("1", "2") with verbatim identical reasoning ->
+        // turn 1 executes, turn 2 is intercepted and emits a user reset boundary,
+        // turn 3 pivots to fresh reasoning and executes cleanly.
+        let provider = FakeProvider::new(vec![
+            make_call("c1", "1", stuck_thought),
+            make_call("c2", "2", stuck_thought),
+            make_call("c3", "3", fresh_thought),
+            vec![
+                StreamEvent::Content("recovered".into()),
+                StreamEvent::Finish(FinishReason::Stop),
+            ],
+        ]);
+        let agent = Agent::new(provider, reg, Box::new(AllowAll), test_ctx());
+        let mut messages = vec![Message::user("go")];
+        let mut sink = NullSink;
+        let out = agent.run(&mut messages, &mut sink).await.unwrap();
+        assert_eq!(out.final_text, "recovered");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "turn 1 and pivoted turn 3 execute; 2nd verbatim reasoning turn must be blocked"
+        );
+        let c2_idx = messages
+            .iter()
+            .position(|m| m.tool_call_id.as_deref() == Some("c2"))
+            .expect("c2 tool error recorded");
+        assert_eq!(
+            messages[c2_idx].content.as_deref(),
+            Some(super::LOOP_GUARD_REASONING_DENIAL)
+        );
+        assert_eq!(messages[c2_idx + 1].role, "user");
+        assert_eq!(
+            messages[c2_idx + 1].content.as_deref(),
+            Some(super::LOOP_GUARD_REASONING_RESET)
+        );
     }
 
     #[tokio::test]
