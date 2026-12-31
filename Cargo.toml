@@ -1,6 +1,6 @@
 [package]
 name = "berserker"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "evildojo autonomous bug-bounty harness — provider-agnostic, DeepSeek-first"
 license = "AGPL-3.0-only"

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/berserker-banner.png" alt="BERSERKER: Autonomous Security Harness (Rust, EvilDojo)" width="100%">
+</p>
+
 # berserker
 
 A from-scratch, Rust, provider-agnostic agentic harness purpose-built for
@@ -82,9 +86,12 @@ berserker --llama --model qwen4-sec-v7 --context-window 1048576
 The llama profile uses native OpenAI-format tools, parallel calls, and streamed reasoning
 by default. Use `--prompted` only for a custom chat template without native tool support.
 Reasoning budgets stay under the llama-server launcher's control; Berserker does not send
-`reasoning_effort` to this profile. Historical `reasoning_content` is kept locally in the
-TUI, `--log`, and SQLite `sessions.db` while omitted on the wire to prevent KV bloat and
-multi-turn hesitation drift. Compaction keeps the active tool schema alongside
+`reasoning_effort` to this profile. Wire `reasoning_content` follows `AfterLastUser`
+semantics (matching Qwen4 `preserve_thinking=false`): reasoning on active tool turns on
+and after the last user prompt stays on the wire so `llama.cpp` preserves KV prefix
+caching and avoids zero-think collapse, while settled reasoning before earlier user turns
+or window-rotation boundaries is dropped cleanly (local TUI, `--log`, and SQLite
+`sessions.db` always keep full history). Compaction keeps the active tool schema alongside
 `tool_choice: "none"` and folds from the live tail so `llama.cpp` preserves its token-0
 `<tools>` prefix and hybrid GDN state. Bare `berserker --llama` sessions auto-persist and
 can be resumed with `berserker --llama resume <id>`. No API key is required unless the
@@ -368,6 +375,35 @@ Nothing is created for you.
   `theme.toml`, not `config.toml`).
 
 API keys come from the environment only.
+
+## Long-Run Context, Resilience & Credential Broker
+
+Built for multi-hour autonomous hunts and long local-LLM sessions without losing state
+or breaking KV prefix caches:
+
+- **Lossless window rotation (`--context-mode rotate`):** Zero-LLM context rotation backed
+  by SQLite `windows`. When context reaches `--compact-at`, Berserker archives the closed
+  window untouched in SQLite and opens a fresh window with pinned/retained turns plus
+  queryable **`history_list_windows`**, **`history_search`**, and **`history_read_item`**
+  tools, alongside persistent **`note_list` / `note_read` / `note_write` / `note_append` /
+  `note_search`** scratchpad notes that survive across rotations.
+- **Symmetric head+tail output bounding:** Long tool outputs preserve both the opening
+  headers and the trailing tracebacks/summaries (50/50 split) instead of head-only
+  truncation.
+- **Diff-only world-state updates:** Mutable runtime context (working directory, scope,
+  active rate limits) is injected only when changed, leaving the static token-0 system
+  prompt and tool schema byte-identical for provider and `llama.cpp` KV prefix caching.
+- **Mechanical loop guard (`LoopGuard`):** Intercepts stuck `P1` (`A, A, A`) and `P2`
+  (`A, B, A, B, A, B`) unchanged tool cycles AND 2-turn verbatim reasoning copy-induction
+  loops (even when command arguments vary slightly), appending a `user` reset boundary on
+  verbatim reasoning loops so `AfterLastUser` clears the stale copy attractor off the wire.
+- **Declarative lifecycle hooks (`[hooks]`):** Run external scripts on `pre_compact`,
+  `post_compact`, and `session_end` events (disable per run with `--no-hooks`).
+- **Placeholder credential broker (`--cred-proxy`):** Store secrets in mode-`0600`
+  `~/.config/berserker/credentials.toml` as named placeholders scoped to allowlisted hosts;
+  the model only ever sees placeholders, while `http_fetch` and the optional loopback
+  `--cred-proxy` (`HTTP_PROXY` for `shell` children) inject real values only on allowlisted
+  destinations and scrub them from responses and logs.
 
 ## Kiroku Multi-Lineage Memory
 

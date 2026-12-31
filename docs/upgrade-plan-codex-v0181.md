@@ -1,7 +1,7 @@
 # berserker Upgrade Plan: Codex v0.181.0 Architecture Parity
 
-Target repo: `/home/darkmage/src/mikedesu/berserker` (HEAD `881cd49`, Rust edition 2024, single crate, AGPL-3.0)
-Reference baseline: `/home/darkmage/src/codex/codex-rs` (`main @ cfbdbdcc4a`, `rust-v0.181.0-alpha.34`, Dec 2026)
+Target repo: `berserker` (HEAD `881cd49`, Rust edition 2024, single crate, AGPL-3.0)
+Reference baseline: upstream `codex-rs` (`main @ cfbdbdcc4a`, `rust-v0.181.0-alpha.34`, Dec 2026)
 Status: Ready for independent agent implementation (6 self-contained slices)
 
 ## Engineering Rules for the Implementing Agent
@@ -196,6 +196,6 @@ Acceptance tests (`src/cred_broker.rs`, `src/tools/http.rs`):
 5. Slice C6 (Placeholder Credential Broker) -> defense-in-depth secret isolation for `http_fetch` and `shell`.
 
 Per-slice verification command (must exit 0 before committing each slice):
-```zsh
-cd /home/darkmage/src/mikedesu/berserker && make check
+```sh
+make check
 ```

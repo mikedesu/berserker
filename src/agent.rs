@@ -2228,7 +2228,8 @@ impl<P: Provider> Agent<P> {
                 let mut exchange = Vec::with_capacity(turn.tool_calls.len() + 2);
                 exchange.push(turn.to_message());
                 let call_fp = batch_fingerprint(&turn.tool_calls);
-                if let Some((notice, reset_reasoning)) = loop_guard.check_turn(call_fp, reasoning_fp)
+                if let Some((notice, reset_reasoning)) =
+                    loop_guard.check_turn(call_fp, reasoning_fp)
                 {
                     exchange.extend(self.deny_loop_guard_tool_calls(
                         &turn.tool_calls,
@@ -5980,7 +5981,10 @@ mod tests {
     #[test]
     fn loop_guard_ignores_short_filler_reasoning() {
         assert_eq!(super::reasoning_fingerprint(None), None);
-        assert_eq!(super::reasoning_fingerprint(Some("   Let me check.  ")), None);
+        assert_eq!(
+            super::reasoning_fingerprint(Some("   Let me check.  ")),
+            None
+        );
 
         let a = super::reasoning_fingerprint(Some(
             "The WAF is blocking everything,\nso I need to figure out why.",
@@ -6018,8 +6022,10 @@ mod tests {
             }
         }
 
-        let stuck_thought = "The WAF is blocking everything, so I need to figure out what is triggering it.";
-        let fresh_thought = "Switching strategy completely after loop guard reset to inspect /current.";
+        let stuck_thought =
+            "The WAF is blocking everything, so I need to figure out what is triggering it.";
+        let fresh_thought =
+            "Switching strategy completely after loop guard reset to inspect /current.";
         let make_call = |id: &str, x: &str, thought: &str| {
             vec![
                 StreamEvent::Reasoning(thought.into()),

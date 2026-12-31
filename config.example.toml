@@ -13,6 +13,8 @@
 # effort = "max"              # DeepSeek default: max; Mythos default: high
 # context_window = 1048576    # 0 = unknown (auto-compaction disabled)
 # compact_at = 0              # 0 = fold only at the context ceiling (~97% / ~967k on Mythos 1M)
+# context_mode = "summarize"  # summarize (LLM digest) | rotate (lossless zero-LLM SQLite windows)
+# compact_model = ""          # optional lighter model for summarize compaction
 # workspace_id = "wrkspc_..." # Mythos only (or $ANTHROPIC_WORKSPACE_ID)
 # max_cost_usd = 50.0         # Mythos per-run USD cap (0 disables)
 # monthly_cap_usd = 100.0     # Mythos UTC monthly budget cap
@@ -50,3 +52,13 @@
 [agent_bbs]
 # endpoint = "127.0.0.1:8008" # opt-in multi-agent coordination board
 # user = "berserker"
+
+# [hooks]
+# Declarative external lifecycle hooks (disable per run with --no-hooks):
+# pre_compact  = ["/path/to/pre-compact-hook"]
+# post_compact = ["/path/to/post-compact-hook"]
+# session_end  = ["/path/to/session-end-hook"]
+#
+# Managed credential placeholders live in a separate 0600 file:
+# ~/.config/berserker/credentials.toml (substituted only for allowlisted hosts
+# by `http_fetch` and the optional loopback `--cred-proxy` for `shell` children).

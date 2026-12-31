@@ -1,6 +1,6 @@
 # berserker Upgrade Plan: 2027 Long-Run Resilience & Local-LLM Harness Slices
 
-Target repo: `/home/darkmage/src/mikedesu/berserker` (baseline HEAD `5811097`, Rust edition 2024, single crate, AGPL-3.0)
+Target repo: `berserker` (baseline HEAD `5811097`, Rust edition 2024, single crate, AGPL-3.0)
 Status: Planned (6 clean-room slices R1 to R6 following completed Codex v0.181 slices C1 to C6, `783f8e4` `AfterLastUser` replay, and `5811097` 2-turn verbatim reasoning loop guard)
 
 ## Engineering Rules for the Implementing Agent
