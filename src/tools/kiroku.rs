@@ -71,6 +71,8 @@ pub fn resolve_kiroku_agent_id(model: &str, profile: &str, explicit: Option<&str
             return "argon".to_string();
         } else if has_model_token(&m, "hydrogen") {
             return "hydrogen".to_string();
+        } else if has_model_token(&m, "titanium") {
+            return "titanium".to_string();
         } else if m.contains("gemini") {
             return "gemini".to_string();
         } else if has_model_token(&m, "fable") {
@@ -105,6 +107,27 @@ pub fn resolve_kiroku_agent_id(model: &str, profile: &str, explicit: Option<&str
             return "anton".to_string();
         } else if m.contains("qwen") {
             return "qwen".to_string();
+        } else if has_model_token(&m, "glm") || m.contains("chatglm") || m.contains("zhipu") {
+            return "glm".to_string();
+        } else if has_model_token(&m, "kimi") || m.contains("moonshot") {
+            return "kimi".to_string();
+        } else if m.contains("mistral")
+            || m.contains("devstral")
+            || m.contains("codestral")
+            || m.contains("mixtral")
+            || m.contains("ministral")
+        {
+            return "mistral".to_string();
+        } else if m.contains("minimax") {
+            return "minimax".to_string();
+        } else if has_model_token(&m, "gemma") {
+            return "gemma".to_string();
+        } else if m.contains("nemotron") {
+            return "nemotron".to_string();
+        } else if m.contains("cohere") || m.contains("command-r") || m.contains("command-a") {
+            return "cohere".to_string();
+        } else if has_model_token(&m, "phi") {
+            return "phi".to_string();
         } else if m.contains("llama") {
             return "llama".to_string();
         } else if m.contains("inkling") {
@@ -919,6 +942,39 @@ mod tests {
             resolve_kiroku_agent_id("qwen4-35b-a3b", "llama", None),
             "qwen"
         );
+        assert_eq!(
+            resolve_kiroku_agent_id("gemini-titanium-high", "openai", None),
+            "titanium"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("glm-5.3-flash", "openai", None),
+            "glm"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("moonshotai/kimi-k3.1-pro", "openai", None),
+            "kimi"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("devstral-small-2505", "llama", None),
+            "mistral"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("minimax-m1-80k", "openai", None),
+            "minimax"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("gemma-3-27b", "llama", None),
+            "gemma"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("nvidia/llama-3.3-nemotron-super-49b", "openai", None),
+            "nemotron"
+        );
+        assert_eq!(
+            resolve_kiroku_agent_id("command-a-03-2025", "openai", None),
+            "cohere"
+        );
+        assert_eq!(resolve_kiroku_agent_id("phi-4", "llama", None), "phi");
         assert_eq!(resolve_kiroku_agent_id("auto", "llama", None), "llama");
         assert_eq!(
             resolve_kiroku_agent_id("deepseek-flash", "deepseek", Some("CustomLineage")),
