@@ -131,11 +131,40 @@ impl ShellTool {
             None => Some(ctx.default_timeout),
         };
 
-        let mut command = Command::new(&ctx.shell);
+        #[cfg(target_os = "macos")]
+        let mut command = if let Some(sandbox) = &self.sandbox {
+            if !crate::sandbox::seatbelt_available() {
+                return Err(ToolError::Exec(
+                    "shell sandbox became unavailable after startup".into(),
+                ));
+            }
+            let profile = sandbox
+                .seatbelt_profile()
+                .map_err(|e| ToolError::Exec(format!("shell sandbox setup failed: {e}")))?;
+            let mut cmd = Command::new(crate::sandbox::SEATBELT_EXEC);
+            cmd.arg("-p")
+                .arg(profile)
+                .arg("--")
+                .arg(&ctx.shell)
+                .arg("-c")
+                .arg(&args.command);
+            cmd
+        } else {
+            let mut cmd = Command::new(&ctx.shell);
+            cmd.arg("-c").arg(&args.command);
+            cmd
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let mut command = {
+            let mut cmd = Command::new(&ctx.shell);
+            cmd.arg("-c").arg(&args.command);
+            cmd
+        };
+
         command
-            .arg("-c")
-            .arg(&args.command)
             .current_dir(&ctx.workdir)
+            .env("PWD", &ctx.workdir)
             .env("AGENT", "1")
             .kill_on_drop(true)
             // Isolate the shell and all ordinary descendants from Berserker's
@@ -149,12 +178,10 @@ impl ShellTool {
             self.cred_proxy.as_ref().map(|p| p.proxy_url()),
         );
 
-        // Default-mode write confinement: enforce the Landlock ruleset on the shell
-        // child via pre_exec (child-only — berserker's own process writes are
-        // untouched). The ruleset is built here in the parent; the child's pre_exec
-        // only runs the alloc-free restrict syscall, which is fork-safe. Fail-closed:
-        // if confinement was requested but can't be enforced, the spawn fails rather
-        // than running unconfined.
+        // Default-mode write confinement on Linux: enforce the Landlock ruleset on
+        // the shell child via pre_exec (child-only — berserker's own process writes
+        // are untouched). On macOS, Seatbelt (`/usr/bin/sandbox-exec`) is wired above.
+        #[cfg(not(target_os = "macos"))]
         if let Some(sandbox) = &self.sandbox {
             match sandbox.restrictor() {
                 Ok(Some(restrictor)) => {
@@ -608,10 +635,10 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_blocks_out_of_area_writes() {
-        // End-to-end Landlock enforcement: a confined shell child may write inside its
-        // workspace but not outside it. Only meaningful where Landlock is available;
-        // skipped otherwise. Confines the child only — never the test process.
-        if !crate::sandbox::landlock_available() {
+        // End-to-end kernel sandbox enforcement (Landlock on Linux, Seatbelt on
+        // macOS): a confined shell child may write inside its workspace but not
+        // outside it. Confines the child only — never the test process.
+        if !crate::sandbox::kernel_sandbox_available() {
             return;
         }
         let base = std::env::temp_dir();
@@ -630,7 +657,7 @@ mod tests {
         let ok = ws.join("ok.txt");
         let denied = outside.join("denied.txt");
         let cmd = format!(
-            "echo hi > {} ; echo hi > {} 2>/dev/null ; true",
+            "echo hi > '{}' ; echo hi > '{}' 2>/dev/null ; true",
             ok.display(),
             denied.display()
         );
@@ -641,10 +668,101 @@ mod tests {
         assert!(ok.exists(), "in-sandbox write should succeed");
         assert!(
             !denied.exists(),
-            "out-of-sandbox write must be blocked by Landlock"
+            "out-of-sandbox write must be blocked by kernel sandbox"
         );
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_blocks_interpreter_write_outside_workspace_and_allows_tmp_and_dev_fd() {
+        if !crate::sandbox::seatbelt_available() {
+            return;
+        }
+        let ws = unique_dir("seatbelt-ws");
+        let outside = unique_dir("seatbelt-out");
+        let allowed_tmp = PathBuf::from(format!(
+            "/tmp/bsk-seatbelt-tmp-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&allowed_tmp).unwrap();
+        // Grant only `ws` and the dedicated `/tmp/...` subdir (never all of `/tmp`)
+        // so `outside` stays unconfined-free even when `TMPDIR=/tmp`.
+        let sb = crate::sandbox::WriteSandbox::new(&ws, &[], std::slice::from_ref(&allowed_tmp));
+        let ctx = ToolCtx {
+            workdir: ws.clone(),
+            shell: "/bin/sh".into(),
+            default_timeout: Duration::from_secs(5),
+        };
+        let tmp_ok = allowed_tmp.join("ok.txt");
+        let denied = outside.join("py-escape.txt");
+        let cmd = format!(
+            "printf ok > '{}' && echo stderr-ok > /dev/stderr && (python3 -c \"open(r'{}', 'w').write('no')\" 2>/dev/null; true)",
+            tmp_ok.display(),
+            denied.display()
+        );
+        let out = ShellTool::new(Some(sb))
+            .execute(serde_json::json!({ "command": cmd }), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            tmp_ok.exists(),
+            "/tmp subdir write should succeed via /private/tmp"
+        );
+        assert!(
+            out.contains("stderr-ok"),
+            "redirect to /dev/stderr should work under Seatbelt /dev/fd rule: {out}"
+        );
+        assert!(
+            !denied.exists(),
+            "python3 write outside writable roots must be blocked by Seatbelt"
+        );
+        let _ = std::fs::remove_dir_all(&allowed_tmp);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_timeout_kills_and_reaps_sandboxed_process_group() {
+        if !crate::sandbox::seatbelt_available() {
+            return;
+        }
+        let ws = unique_dir("seatbelt-timeout");
+        std::fs::create_dir_all(&ws).unwrap();
+        let pid_file = ws.join("child.pid");
+        let sb = crate::sandbox::WriteSandbox::new(&ws, &[], &[]);
+        let ctx = ToolCtx {
+            workdir: ws.clone(),
+            shell: "/bin/sh".into(),
+            default_timeout: Duration::from_secs(1),
+        };
+        let cmd = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let err = ShellTool::new(Some(sb))
+            .execute(
+                serde_json::json!({ "command": cmd, "timeout_secs": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(raw_pid) = raw.trim().parse::<i32>()
+            && let Some(pid) = Pid::from_raw(raw_pid)
+        {
+            assert!(
+                test_kill_process(pid).is_err(),
+                "sandboxed descendant sleep (pid {raw_pid}) should be dead after timeout"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]

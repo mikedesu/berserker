@@ -49,10 +49,17 @@ install-bridge:
 	uv sync --project "$(BRIDGE_DEST)" --frozen --no-dev
 
 install-auth-helper:
-	install -Dm755 scripts/$(AUTH_HELPER) "$(PREFIX)/bin/$(AUTH_HELPER)"
+	install -d "$(PREFIX)/bin"
+	install -m755 scripts/$(AUTH_HELPER) "$(PREFIX)/bin/$(AUTH_HELPER)"
 
 install: release install-bridge install-auth-helper
-	install -Dm755 target/release/$(BIN) "$(PREFIX)/bin/$(BIN)"
+	install -d "$(PREFIX)/bin"
+	@target_dir="$$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"; \
+	if [ -z "$${target_dir}" ] || [ ! -f "$${target_dir}/release/$(BIN)" ]; then \
+		echo "error: release binary not found under $${target_dir:-<unknown>}/release/$(BIN)" >&2; \
+		exit 1; \
+	fi; \
+	install -m755 "$${target_dir}/release/$(BIN)" "$(PREFIX)/bin/$(BIN)"
 	ln -sf $(BIN) "$(PREFIX)/bin/$(ALIAS)"
 
 clean:

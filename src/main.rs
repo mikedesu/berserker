@@ -1659,19 +1659,19 @@ fn build_agent(
         .context("canonicalizing the working directory")?;
     let allow_roots = sandbox::resolve_allow_roots(&workdir, &cfg.allow_write);
     let temp_roots = sandbox::default_temp_roots();
-    // Shell write confinement (default mode): Landlock confines the shell child's
-    // writes to the writable area (project + --allow-write + temp), kernel-enforced —
-    // airtight where the 5i parser leaks. Off under --slayer; off with a warning when
-    // the kernel lacks Landlock (then the authorization parser is the best-effort
-    // fallback). Reads are never restricted. Under `--kiroku-only`, `shell` is not
-    // registered at all, so no sandbox is needed.
+    // Shell write confinement (default mode): Landlock (Linux) or Seatbelt (macOS)
+    // confines the shell child's writes to the writable area (project + --allow-write
+    // + temp), kernel-enforced — airtight where the 5i parser leaks. Off under
+    // --slayer; off with a warning when no kernel sandbox is available (then the
+    // authorization parser is the best-effort fallback). Reads are never restricted.
+    // Under `--kiroku-only`, `shell` is not registered at all, so no sandbox is needed.
     let shell_sandbox = if cfg.kiroku_only || cfg.slayer {
         None
-    } else if sandbox::landlock_available() {
+    } else if sandbox::kernel_sandbox_available() {
         Some(WriteSandbox::new(&workdir, &allow_roots, &temp_roots))
     } else {
         eprintln!(
-            "[sandbox] kernel Landlock unavailable — shell writes fall back to the \
+            "[sandbox] kernel write sandbox unavailable — shell writes fall back to the \
              best-effort parser (not kernel-enforced); reads unaffected."
         );
         None
@@ -1824,7 +1824,16 @@ fn build_agent(
 
     let ctx = ToolCtx {
         workdir: workdir.clone(),
-        shell: std::env::var("SHELL").unwrap_or_else(|_| "zsh".into()),
+        shell: std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "/bin/zsh".into()
+                } else {
+                    "sh".into()
+                }
+            }),
         default_timeout: Duration::from_secs(cfg.tool_timeout_secs),
     };
     if cfg.slayer {
@@ -3228,29 +3237,22 @@ fn open_store() -> Result<Store> {
 /// `$BERSERKER_DATA_DIR/sessions.db` if set, else the XDG data dir
 /// (`~/.local/share/berserker/sessions.db`).
 fn sessions_db_path() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("BERSERKER_DATA_DIR") {
-        return Ok(PathBuf::from(dir).join("sessions.db"));
-    }
-    let dirs = directories::ProjectDirs::from("", "evildojo", "berserker")
-        .context("resolving the data directory")?;
-    Ok(dirs.data_dir().join("sessions.db"))
+    let dir = berserker::config::data_dir().context("resolving the data directory")?;
+    Ok(dir.join("sessions.db"))
 }
 
 /// The TUI's persistent input-history file, beside the session DB
 /// (`$BERSERKER_DATA_DIR` or the XDG data dir). `None` if the data dir can't be
 /// resolved — history then stays in-memory for the session (never fatal).
 fn input_history_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("BERSERKER_DATA_DIR") {
-        return Some(PathBuf::from(dir).join("input_history.jsonl"));
-    }
-    directories::ProjectDirs::from("", "evildojo", "berserker")
-        .map(|d| d.data_dir().join("input_history.jsonl"))
+    berserker::config::data_dir().map(|d| d.join("input_history.jsonl"))
 }
 
 /// Print all saved sessions (most recently updated first) to stdout.
 /// `berserker sandbox` — the shell write-sandbox diagnostic (no model call). Shows
-/// whether kernel Landlock is usable here and the exact writable set the `shell` tool
-/// would enforce in default mode for the current directory.
+/// whether a kernel write sandbox (Landlock on Linux, Seatbelt on macOS) is usable
+/// here and the exact writable set the `shell` tool would enforce in default mode
+/// for the current directory.
 fn print_sandbox(cfg: &Config) -> Result<()> {
     let workspace = std::env::current_dir()
         .context("resolving the working directory")?
@@ -3259,12 +3261,14 @@ fn print_sandbox(cfg: &Config) -> Result<()> {
     let allow_roots = sandbox::resolve_allow_roots(&workspace, &cfg.allow_write);
     let temp_roots = sandbox::default_temp_roots();
     let sb = WriteSandbox::new(&workspace, &allow_roots, &temp_roots);
-    println!("shell write-sandbox (Landlock)");
-    if sandbox::landlock_available() {
-        println!("  kernel landlock: AVAILABLE — shell writes are kernel-confined in default mode");
+    println!("shell write-sandbox");
+    if let Some(backend) = sandbox::kernel_sandbox_backend() {
+        println!(
+            "  kernel sandbox: {backend} AVAILABLE — shell writes are kernel-confined in default mode"
+        );
     } else {
         println!(
-            "  kernel landlock: UNAVAILABLE — default mode falls back to the best-effort parser"
+            "  kernel sandbox: UNAVAILABLE — default mode falls back to the best-effort parser (no kernel confinement)"
         );
     }
     println!("  --slayer: confinement OFF (writes anywhere; catastrophic seatbelt only)");
@@ -3272,7 +3276,13 @@ fn print_sandbox(cfg: &Config) -> Result<()> {
     for p in sb.writable_paths() {
         println!("    rw  {}", p.display());
     }
-    println!("  everything else: read-only (reads are never restricted)");
+    if sandbox::kernel_sandbox_available() {
+        println!("  everything else: read-only (reads are never restricted)");
+    } else {
+        println!(
+            "  everything else: parser-guarded only (unmodelled writers are not kernel-confined; reads unrestricted)"
+        );
+    }
     Ok(())
 }
 

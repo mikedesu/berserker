@@ -28,8 +28,9 @@ Two capabilities are the reason this project exists:
 Requires a stable Rust toolchain (edition 2024), [`uv`](https://docs.astral.sh/uv/),
 and Python 3.10+. `jq` is used by the isolated Mythos credential-refresh helper.
 `ripgrep` (`rg`) is used by the
-`grep` tool. Optional: a Linux kernel with **Landlock** (6.1+) for kernel-enforced
-shell write-confinement — without it berserker falls back to a best-effort parser.
+`grep` tool. Optional: a Linux kernel with **Landlock** (6.1+) or macOS **Seatbelt**
+(`/usr/bin/sandbox-exec`) for kernel-enforced shell write-confinement — without either,
+berserker falls back to a best-effort parser.
 
 ```sh
 make install          # binary + locked Mythos bridge environment
@@ -317,7 +318,7 @@ summary.
 | `prompt log\|show\|diff\|save\|revert\|path` | Versioned editable system-prompt body (`BERSERKER.md`). |
 | `schedule add\|list\|rm\|run` | Arm one-shot (`--at`), interval (`--every`), or 5-field UTC cron (`--cron`) jobs for `hunt`/`loop`/`run`, and run the foreground scheduler daemon (`--tick`). |
 | `spend [--session <id>] [--all]` | Show the offline spend ledger (current UTC month by default). |
-| `sandbox` | Diagnose the shell write-sandbox (Landlock availability + writable set). |
+| `sandbox` | Diagnose the shell write-sandbox (Landlock/Seatbelt availability + writable set). |
 
 Budgets for `loop`/`hunt`: `--max-iterations`, `--max-wall 30m`, `--deadline <RFC3339>`,
 `--interval <secs>`.
@@ -428,7 +429,7 @@ design** — ordinary local tool use runs without nagging. The load-bearing rule
   the system scratch roots (`$TMPDIR`, `/tmp`, and `/mnt/tmp`); else you're asked
   (interactive) or it's denied and the agent
   pivots (unattended). Enforced for both the file tools **and** `shell`, kernel-level via
-  **Landlock** where available. `--slayer` drops confinement (write anywhere, no prompt).
+  **Landlock** (Linux) or **Seatbelt** (macOS) where available. `--slayer` drops confinement (write anywhere, no prompt).
 - **Catastrophic-write floor** — always on, both modes: refuses writes to `/etc /boot
   /bin /sbin /lib* /usr/{bin,sbin,lib*} /proc /sys` and real device nodes.
   The shell fast-path lexes quotes, escapes, separators, redirects, active command/process

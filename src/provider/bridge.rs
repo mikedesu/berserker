@@ -591,6 +591,10 @@ const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_RUNTIME_DIR",
     "CLAUDE_CONFIG_DIR",
+    // macOS Keychain session + CoreFoundation text encoding for Claude CLI / Python UTF-8 stdio.
+    "SECURITYSESSIONID",
+    "__CF_USER_TEXT_ENCODING",
+    "PYTHONUTF8",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
@@ -637,8 +641,25 @@ fn discover_bridge_dir(explicit: Option<&Path>) -> Result<PathBuf, ProviderError
     }
 
     let executable = std::env::current_exe().ok();
-    let data_dir = directories::BaseDirs::new().map(|dirs| dirs.data_dir().to_path_buf());
-    let candidates = bridge_candidates(executable.as_deref(), data_dir.as_deref());
+    let app_data_dir = crate::config::data_dir();
+    let base_data_dir = directories::BaseDirs::new().map(|dirs| dirs.data_dir().to_path_buf());
+    let mut candidates = bridge_candidates(executable.as_deref(), base_data_dir.as_deref());
+    if let Some(dir) = app_data_dir {
+        let xdg_bridge = dir.join("bridge");
+        if !candidates.contains(&xdg_bridge) {
+            // Prefer explicit $BERSERKER_DATA_DIR / XDG ~/.local/share/berserker/bridge
+            // ahead of the generic BaseDirs data dir (which is ~/Library/Application Support on macOS).
+            let insert_at = candidates
+                .iter()
+                .position(|c| {
+                    base_data_dir
+                        .as_ref()
+                        .is_some_and(|b| c == &b.join("berserker/bridge"))
+                })
+                .unwrap_or_else(|| candidates.len().saturating_sub(1));
+            candidates.insert(insert_at, xdg_bridge);
+        }
+    }
 
     candidates
         .into_iter()

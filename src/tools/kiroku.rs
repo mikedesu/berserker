@@ -119,9 +119,28 @@ pub fn resolve_kiroku_agent_id(model: &str, profile: &str, explicit: Option<&str
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Locate the `kiroku` binary on disk: explicit override, `$PATH`, then
-/// `~/.local/bin/kiroku`. Returns `None` when Kiroku is not installed so
-/// berserker skips registration cleanly.
+/// standard user/Homebrew locations (`~/.local/bin/kiroku`, `~/.cargo/bin/kiroku`,
+/// `/opt/homebrew/bin/kiroku`, `/usr/local/bin/kiroku`). Returns `None` when
+/// Kiroku is not installed so berserker skips registration cleanly.
 pub fn discover_kiroku_bin(configured: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         let p = expand_tilde(raw);
@@ -134,11 +153,20 @@ pub fn discover_kiroku_bin(configured: Option<&str>) -> Option<PathBuf> {
         return Some(p);
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let candidate = PathBuf::from(home)
-            .join(".local")
-            .join("bin")
-            .join("kiroku");
-        if candidate.is_file() {
+        let home = PathBuf::from(home);
+        for rel in [[".local", "bin", "kiroku"], [".cargo", "bin", "kiroku"]] {
+            let mut candidate = home.clone();
+            for part in rel {
+                candidate.push(part);
+            }
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for system_candidate in ["/opt/homebrew/bin/kiroku", "/usr/local/bin/kiroku"] {
+        let candidate = PathBuf::from(system_candidate);
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -157,12 +185,12 @@ fn expand_tilde(raw: &str) -> PathBuf {
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     if p.components().count() > 1 {
-        return p.is_file().then(|| p.to_path_buf());
+        return is_executable_file(p).then(|| p.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(name);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }

@@ -1177,11 +1177,8 @@ fn open_automatic(
 }
 
 fn default_debug_dir() -> PathBuf {
-    if let Some(project) = directories::ProjectDirs::from("", "evildojo", "berserker") {
-        if let Some(state) = project.state_dir() {
-            return state.join("debug");
-        }
-        return project.data_local_dir().join("state").join("debug");
+    if let Some(state) = crate::config::state_dir() {
+        return state.join("debug");
     }
     std::env::temp_dir().join("berserker-state").join("debug")
 }

@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::sandbox::default_temp_roots;
+use crate::sandbox::{canonicalize_existing, default_temp_roots, resolve_real_path};
 use crate::tools::files::resolve;
 
 /// What the authorizer decided for one tool call.
@@ -197,7 +197,18 @@ impl EngagementPolicy {
     /// silently. The caller passes absolute paths (relative ones should be resolved
     /// against the workspace root first).
     pub fn allow_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        self.allow_roots = roots.iter().map(|r| normalize(r)).collect();
+        let mut out = Vec::new();
+        for r in roots {
+            let norm = normalize(&r);
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+            let canon = normalize(&canonicalize_existing(&r));
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+        self.allow_roots = out;
         self
     }
 
@@ -218,25 +229,38 @@ impl EngagementPolicy {
     }
 
     fn authorize_write(&self, path: &str) -> Decision {
-        let target = normalize(&resolve(&self.workspace_root, path));
-        self.decide_write(&target)
+        let raw = resolve(&self.workspace_root, path);
+        self.decide_write_raw(&raw)
     }
 
-    /// Decide one write to an already-normalized absolute `target`. Shared by the
-    /// `write_file`/`edit_file` tools **and** by each write target parsed out of a
-    /// `shell` command, so "write" means the same thing however it happens. Order:
-    /// catastrophic floor (always) → slayer (write anywhere) → writable area →
-    /// session whitelist → `Ask`.
-    fn decide_write(&self, target: &Path) -> Decision {
-        // Catastrophic-write floor: a protected system path is refused outright, in
-        // every mode (default, whitelist, slayer alike). Checked first so nothing
-        // downstream — not even `--slayer` — can grant it.
-        if let Some(reason) = catastrophic_write(target) {
+    /// Decide one write from a raw absolute `raw` path (before lexical `normalize`),
+    /// resolving symlinks component-by-component so `link/..` and dangling symlinks
+    /// cannot bypass write confinement or the catastrophic-write floor.
+    fn decide_write_raw(&self, raw: &Path) -> Decision {
+        let lexical = normalize(raw);
+        let has_parent_dir = raw.components().any(|c| matches!(c, Component::ParentDir));
+
+        // Lexical catastrophic-write floor first.
+        if let Some(reason) = catastrophic_write_single(&lexical) {
             return Decision::deny(format!("refused catastrophic write: {reason}"));
         }
-        // A `/dev` path that cleared the floor is a harmless pseudo-device
-        // (`/dev/null`, `/dev/stdout`, …) — always writable (e.g. `cmd > /dev/null`).
-        if target.starts_with("/dev") {
+
+        // Safe `/dev` pseudo-devices (`/dev/null`, `/dev/fd/3`, `/dev/stdout`, …)
+        // with no `..` traversal are always allowed without chasing OS-internal
+        // symlink targets such as Linux `/dev/fd -> /proc/self/fd`.
+        if !has_parent_dir && lexical.starts_with("/dev") {
+            return Decision::allow();
+        }
+
+        // Component-by-component real path resolution (follows intermediate symlinks
+        // before `..` AND dangling final symlinks; fails closed on symlink loops).
+        let Some(real) = resolve_real_path(raw) else {
+            return Decision::deny("refused write: symlink loop in target path");
+        };
+        if let Some(reason) = catastrophic_write_single(&real) {
+            return Decision::deny(format!("refused catastrophic write: {reason}"));
+        }
+        if real.starts_with("/dev") {
             return Decision::allow();
         }
         // Slayer: no write confinement — the agent may write anywhere (floor passed).
@@ -244,26 +268,30 @@ impl EngagementPolicy {
             return Decision::allow();
         }
         // Default mode: confined to the workspace, a declared `--allow-write` root,
-        // or the system temp dir.
-        if self.in_writable_area(target) {
+        // or the system temp dir (checked against the resolved real path).
+        if self.in_writable_area(&real) {
             return Decision::allow();
         }
         // Previously operator-approved this exact path this session.
-        if self.write_whitelist.lock().unwrap().contains(target) {
+        let whitelist = self.write_whitelist.lock().unwrap();
+        if whitelist.contains(&real) || (real == lexical && whitelist.contains(&lexical)) {
             return Decision::allow();
         }
+        drop(whitelist);
         Decision::ask(
             format!(
                 "the model wants to write OUTSIDE the writable area: {}",
-                target.display()
+                real.display()
             ),
-            target.to_string_lossy().into_owned(),
+            real.to_string_lossy().into_owned(),
         )
     }
 
-    /// Is `target` inside the workspace, a declared `--allow-write` root, or temp?
+    /// Is resolved `target` inside the workspace, a declared `--allow-write` root, or temp?
     fn in_writable_area(&self, target: &Path) -> bool {
+        let ws_canon = normalize(&canonicalize_existing(&self.workspace_root));
         target.starts_with(&self.workspace_root)
+            || target.starts_with(&ws_canon)
             || self.allow_roots.iter().any(|r| target.starts_with(r))
             || self.temp_roots.iter().any(|r| target.starts_with(r))
     }
@@ -309,29 +337,24 @@ impl Authorizer for EngagementPolicy {
                 // unavailable — Landlock (Slice 5j) is the real, airtight enforcement. Coarse
                 // by design; the catastrophic floor applies here too.
                 let mut strongest = Decision::allow();
+                let tmpdir = env_tmpdir();
                 for write in shell.write_targets {
                     let raw = write.path;
-                    let expanded = match &home {
-                        Some(h) => expand_home(&raw, h),
-                        None => raw,
-                    };
+                    let expanded = expand_known_vars(&raw, home.as_deref(), tmpdir.as_deref());
                     let expanded_path = Path::new(&expanded);
                     if expanded_path.is_absolute() {
-                        strongest = stronger_decision(
-                            strongest,
-                            self.decide_write(&normalize(expanded_path)),
-                        );
+                        strongest =
+                            stronger_decision(strongest, self.decide_write_raw(expanded_path));
                         continue;
                     }
 
                     for cwd in write.cwds {
                         let decision = match cwd {
                             ShellCwd::Known(cwd) => {
-                                self.decide_write(&normalize(&resolve(&cwd, &expanded)))
+                                self.decide_write_raw(&resolve(&cwd, &expanded))
                             }
                             ShellCwd::Conditional(cwd) => {
-                                let decision =
-                                    self.decide_write(&normalize(&resolve(&cwd, &expanded)));
+                                let decision = self.decide_write_raw(&resolve(&cwd, &expanded));
                                 if decision.effect == Effect::Ask && self.shell_sandbox_active {
                                     // This resolution exists only if an earlier
                                     // literal `cd` failed. Keep the branch for the
@@ -344,7 +367,7 @@ impl Authorizer for EngagementPolicy {
                                 }
                             }
                             ShellCwd::Unknown if self.slayer || self.shell_sandbox_active => {
-                                // In default mode Landlock owns this genuinely dynamic
+                                // In default mode Landlock/Seatbelt owns this genuinely dynamic
                                 // case. Slayer intentionally has no area boundary; its
                                 // catastrophic floor remains best-effort for dynamic paths.
                                 Decision::allow()
@@ -431,12 +454,81 @@ pub fn catastrophic(command: &str) -> Option<String> {
 /// blocked. This is a floor: it holds even under `--slayer` and an approved
 /// per-file whitelist entry (both are checked *after* it).
 pub fn catastrophic_write(target: &Path) -> Option<String> {
+    let lexical = normalize(target);
+    if let Some(reason) = catastrophic_write_single(&lexical) {
+        return Some(reason);
+    }
+    let has_parent_dir = target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    // Safe `/dev` pseudo-devices (`/dev/null`, `/dev/fd/3`, `/dev/stdout`, …)
+    // cleared the check above; do not chase Linux `/dev/fd -> /proc/self/fd`.
+    if !has_parent_dir && lexical.starts_with("/dev") {
+        return None;
+    }
+    let Some(real) = resolve_real_path(target) else {
+        return Some("symlink loop in target path".into());
+    };
+    if real != lexical {
+        return catastrophic_write_single(&real);
+    }
+    None
+}
+
+fn path_starts_with_protected(target: &Path, root: &str) -> bool {
+    let matches = |p: &Path, r: &str| {
+        #[cfg(target_os = "macos")]
+        {
+            if p.starts_with(r) {
+                return true;
+            }
+            // APFS is case-insensitive by default, so `/Etc/hosts` and `/SYSTEM/...`
+            // resolve to the same protected OS paths as `/etc/hosts` and `/System/...`.
+            let t = p.to_string_lossy().to_ascii_lowercase();
+            let r_low = r.to_ascii_lowercase();
+            t == r_low || t.starts_with(&format!("{r_low}/"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            p.starts_with(r)
+        }
+    };
+
+    // On macOS APFS, `/System/Volumes/Data/...` is the writable Data volume
+    // (where `/home`, `/Users`, etc. live via firmlinks), not the sealed OS
+    // `/System` tree. Strip the Data-volume mount prefix so `/System` never
+    // false-positives on `/home`, while `/System/Volumes/Data/private/etc/...`
+    // is still caught by the `/private/etc` rule.
+    #[cfg(target_os = "macos")]
+    if matches(target, "/System/Volumes/Data") {
+        let stripped: PathBuf = std::iter::once(Component::RootDir)
+            .chain(target.components().skip(4))
+            .collect();
+        return matches(&stripped, root);
+    }
+
+    matches(target, root)
+}
+
+fn catastrophic_write_single(target: &Path) -> Option<String> {
     // `/dev` is protected, but the harmless pseudo-devices are fine — writing to
     // `/dev/null` (or redirecting there) is normal and non-destructive.
     if let Ok(under) = target.strip_prefix("/dev") {
         const SAFE_DEVS: &[&str] = &[
-            "null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "fd",
-            "pts", "ptmx",
+            "null",
+            "zero",
+            "full",
+            "random",
+            "urandom",
+            "stdin",
+            "stdout",
+            "stderr",
+            "tty",
+            "fd",
+            "pts",
+            "ptmx",
+            "dtracehelper",
+            "autofs_nowait",
         ];
         return match under.components().next() {
             None => Some("protected system path /dev".into()),
@@ -455,6 +547,11 @@ pub fn catastrophic_write(target: &Path) -> Option<String> {
         "/proc",
         "/sys",
         "/etc",
+        "/private/etc",
+        "/System",
+        "/Library/LaunchDaemons",
+        "/Library/LaunchAgents",
+        "/private/var/db",
         "/bin",
         "/sbin",
         "/lib",
@@ -468,7 +565,7 @@ pub fn catastrophic_write(target: &Path) -> Option<String> {
     ];
     PROTECTED
         .iter()
-        .find(|root| target.starts_with(root))
+        .find(|root| path_starts_with_protected(target, root))
         .map(|root| format!("protected system path {root}"))
 }
 
@@ -516,6 +613,13 @@ pub fn outward_action(command: &str) -> Option<String> {
     // `nmcli ... vpn up` / `nmcli connection up <vpn>` via NetworkManager.
     if bin == "nmcli" && tokens.contains(&"vpn") {
         return Some("VPN/region change (nmcli vpn)".into());
+    }
+    // macOS SystemConfiguration VPN control (`scutil --nc start|stop <service>`).
+    if bin == "scutil"
+        && tokens.contains(&"--nc")
+        && tokens.iter().any(|t| matches!(*t, "start" | "stop"))
+    {
+        return Some("VPN/region change (scutil --nc)".into());
     }
     None
 }
@@ -1080,9 +1184,23 @@ fn cd_operand(words: &[String]) -> Option<CdOperand> {
     }
 }
 
+fn env_tmpdir() -> Option<PathBuf> {
+    std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn shell_path_is_dynamic(path: &str) -> bool {
-    let home_only = path == "$HOME" || path.starts_with("$HOME/");
-    (!home_only && path.contains('$'))
+    let rest = if path == "$HOME" || path == "$TMPDIR" {
+        ""
+    } else if let Some(r) = path.strip_prefix("$HOME/") {
+        r
+    } else if let Some(r) = path.strip_prefix("$TMPDIR/") {
+        r
+    } else {
+        path
+    };
+    rest.contains('$')
         || path.contains('`')
         || path.contains("$()")
         || path.contains(['*', '?', '['])
@@ -1095,17 +1213,30 @@ fn resolve_cd(cwd: &ShellCwd, operand: &CdOperand, home: Option<&Path>) -> Shell
         CdOperand::Home => {
             return home.map_or(ShellCwd::Unknown, |path| ShellCwd::Known(normalize(path)));
         }
-        CdOperand::Path(path) => match home {
-            Some(home) => expand_home(path, home),
-            None if path == "~"
-                || path == "$HOME"
-                || path.starts_with("~/")
-                || path.starts_with("$HOME/") =>
-            {
-                return ShellCwd::Unknown;
+        CdOperand::Path(path) => {
+            if path == "$TMPDIR" || path.starts_with("$TMPDIR/") {
+                let Some(tmp) = env_tmpdir() else {
+                    return ShellCwd::Unknown;
+                };
+                if let Some(rest) = path.strip_prefix("$TMPDIR/") {
+                    tmp.join(rest).to_string_lossy().into_owned()
+                } else {
+                    tmp.to_string_lossy().into_owned()
+                }
+            } else {
+                match home {
+                    Some(home) => expand_home(path, home),
+                    None if path == "~"
+                        || path == "$HOME"
+                        || path.starts_with("~/")
+                        || path.starts_with("$HOME/") =>
+                    {
+                        return ShellCwd::Unknown;
+                    }
+                    None => path.clone(),
+                }
             }
-            None => path.clone(),
-        },
+        }
     };
     let path = Path::new(&path);
     if path.is_absolute() {
@@ -1352,6 +1483,16 @@ fn catastrophic_lexical_command(words: &[String]) -> Option<String> {
                     | "/root/"
                     | "/home"
                     | "/home/"
+                    | "/Users"
+                    | "/Users/"
+                    | "/var/root"
+                    | "/var/root/"
+                    | "/private/var/root"
+                    | "/private/var/root/"
+                    | "/System"
+                    | "/System/"
+                    | "/System/Volumes/Data"
+                    | "/System/Volumes/Data/"
             );
         }
 
@@ -1360,8 +1501,32 @@ fn catastrophic_lexical_command(words: &[String]) -> Option<String> {
         }
     }
 
-    if bin.starts_with("mkfs") {
-        return Some("filesystem format (mkfs)".into());
+    if bin.starts_with("mkfs") || bin == "newfs" || bin.starts_with("newfs_") {
+        return Some("filesystem format (mkfs/newfs)".into());
+    }
+
+    if bin == "diskutil" {
+        let sub = args
+            .first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sub2 = args
+            .get(1)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            sub.as_str(),
+            "erasedisk"
+                | "erasevolume"
+                | "partitiondisk"
+                | "zerodisk"
+                | "randomdisk"
+                | "secureerase"
+                | "reformat"
+        ) || (sub == "apfs" && matches!(sub2.as_str(), "deletecontainer" | "deletevolume"))
+        {
+            return Some(format!("destructive diskutil operation ({sub})"));
+        }
     }
 
     // dd writing to a real device node — the harmless pseudo-devices are fine.
@@ -1968,6 +2133,25 @@ fn expand_home(path: &str, home: &Path) -> String {
     }
     if path == "~" || path == "$HOME" {
         return home.to_string_lossy().into_owned();
+    }
+    path.to_string()
+}
+
+fn expand_known_vars(path: &str, home: Option<&Path>, tmpdir: Option<&Path>) -> String {
+    if let Some(home) = home
+        && (path == "~" || path == "$HOME" || path.starts_with("~/") || path.starts_with("$HOME/"))
+    {
+        return expand_home(path, home);
+    }
+    if let Some(tmp) = tmpdir {
+        if let Some(rest) = path.strip_prefix("$TMPDIR/")
+            && !rest.contains('$')
+        {
+            return tmp.join(rest).to_string_lossy().into_owned();
+        }
+        if path == "$TMPDIR" {
+            return tmp.to_string_lossy().into_owned();
+        }
     }
     path.to_string()
 }
@@ -2845,6 +3029,188 @@ PY"#,
                 args: &json!({ "url": url }),
             });
             assert_eq!(d.effect, Effect::Allow, "http_fetch must allow: {url}");
+        }
+    }
+
+    #[test]
+    fn macos_catastrophic_paths_commands_and_vpn_are_blocked() {
+        let slayer = EngagementPolicy::new(PathBuf::from("/work/proj"))
+            .slayer(true)
+            .blocking_outward(true);
+
+        for protected in [
+            "/private/etc/hosts",
+            "/System/Library/CoreServices/SystemVersion.plist",
+            "/Library/LaunchDaemons/com.evil.plist",
+            "/private/var/db/dslocal/nodes/Default/users/root.plist",
+        ] {
+            let d = slayer.authorize(&Invocation {
+                tool: "write_file",
+                args: &json!({ "path": protected }),
+            });
+            assert_eq!(
+                d.effect,
+                Effect::Deny,
+                "must refuse protected path even in slayer: {protected}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            for ci in ["/Etc/hosts", "/PRIVATE/ETC/sudoers", "/system/Library/x"] {
+                let d = slayer.authorize(&Invocation {
+                    tool: "write_file",
+                    args: &json!({ "path": ci }),
+                });
+                assert_eq!(
+                    d.effect,
+                    Effect::Deny,
+                    "case-insensitive macOS protected path must be denied: {ci}"
+                );
+            }
+        }
+
+        for cmd in [
+            "rm -rf /Users",
+            "rm -rf /System",
+            "rm -rf /System/Volumes/Data",
+            "rm -rf /var/root",
+            "diskutil eraseDisk APFS Untitled disk2",
+            "diskutil erasedisk APFS Untitled disk2",
+            "diskutil apfs deletevolume disk3s1",
+            "newfs /dev/disk2",
+            "newfs_apfs /dev/disk2",
+            "scutil --nc start WorkVPN",
+            "scutil --nc stop WorkVPN",
+        ] {
+            let d = slayer.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": cmd }),
+            });
+            assert_eq!(d.effect, Effect::Deny, "must deny macOS command: {cmd}");
+        }
+        // Harmless read-only scutil / diskutil commands stay allowed.
+        for ok in ["scutil --nc list", "diskutil list", "diskutil info /"] {
+            let d = slayer.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": ok }),
+            });
+            assert_eq!(d.effect, Effect::Allow, "must allow harmless command: {ok}");
+        }
+    }
+
+    #[test]
+    fn safe_dev_fd_pseudo_devices_stay_allowed() {
+        let p = EngagementPolicy::new(PathBuf::from("/work/proj"));
+        for dev in ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/fd/3"] {
+            assert!(
+                catastrophic_write(Path::new(dev)).is_none(),
+                "must allow safe pseudo-device: {dev}"
+            );
+            let d = p.authorize(&Invocation {
+                tool: "shell",
+                args: &json!({ "command": format!("echo hi > {dev}") }),
+            });
+            assert_eq!(d.effect, Effect::Allow, "must allow redirect to {dev}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_symlink_escapes_dotdot_and_dangling_are_caught() {
+        let base = std::env::temp_dir().join(format!("bsk_sym_test_{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("dangling-new.plist"), ws.join("dangling"))
+            .unwrap();
+        std::os::unix::fs::symlink("/etc", ws.join("etc_link")).unwrap();
+        std::os::unix::fs::symlink("/private/etc/bsk-nonexistent", ws.join("dangling_etc"))
+            .unwrap();
+
+        let mut p = EngagementPolicy::new(ws.canonicalize().unwrap());
+        p.temp_roots.clear();
+
+        // Direct symlink to outside dir.
+        let d1 = p.authorize(&Invocation {
+            tool: "write_file",
+            args: &json!({ "path": "escape/pwn.txt" }),
+        });
+        assert_eq!(d1.effect, Effect::Ask, "direct symlink escape must Ask");
+
+        // `link/..` traversal after symlink (H1).
+        let d2 = p.authorize(&Invocation {
+            tool: "write_file",
+            args: &json!({ "path": "escape/../outside/dotdot.txt" }),
+        });
+        assert_eq!(
+            d2.effect,
+            Effect::Ask,
+            "symlink followed by `..` must not collapse lexically"
+        );
+
+        // Dangling final symlink pointing outside workspace (H2).
+        let d3 = p.authorize(&Invocation {
+            tool: "write_file",
+            args: &json!({ "path": "dangling" }),
+        });
+        assert_eq!(
+            d3.effect,
+            Effect::Ask,
+            "dangling symlink outside workspace must Ask"
+        );
+
+        // Catastrophic floor holds against BOTH `etc_link/../etc/hosts` AND dangling `/private/etc/...` even in slayer!
+        let slayer = EngagementPolicy::new(ws.canonicalize().unwrap()).slayer(true);
+        let d4 = slayer.authorize(&Invocation {
+            tool: "write_file",
+            args: &json!({ "path": "etc_link/../etc/hosts" }),
+        });
+        assert_eq!(
+            d4.effect,
+            Effect::Deny,
+            "symlink + `..` into /etc must hit catastrophic floor"
+        );
+        let d5 = slayer.authorize(&Invocation {
+            tool: "write_file",
+            args: &json!({ "path": "dangling_etc" }),
+        });
+        assert_eq!(
+            d5.effect,
+            Effect::Deny,
+            "dangling symlink into /private/etc must hit catastrophic floor"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cd_tmpdir_tracks_when_set_and_rejects_dynamic_suffixes() {
+        assert!(shell_path_is_dynamic("$TMPDIR/$DEST"));
+        assert!(shell_path_is_dynamic("$HOME/$DEST"));
+        assert!(!shell_path_is_dynamic("$TMPDIR"));
+        assert!(!shell_path_is_dynamic("$TMPDIR/sub"));
+
+        let p = EngagementPolicy::new(PathBuf::from("/work/proj"));
+        // Dynamic suffix must Ask (not silently allow) when kernel sandbox is off.
+        let dyn_d = p.authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": "cd \"$TMPDIR/$DEST\" && echo hi > scratch.txt" }),
+        });
+        assert_eq!(dyn_d.effect, Effect::Ask);
+
+        // Plain `cd "$TMPDIR"` tracks when TMPDIR is set, or asks safely when unset.
+        let d = p.authorize(&Invocation {
+            tool: "shell",
+            args: &json!({ "command": "cd \"$TMPDIR\" && echo hi > scratch.txt" }),
+        });
+        if env_tmpdir().is_some() {
+            assert_eq!(d.effect, Effect::Allow);
+        } else {
+            assert_eq!(d.effect, Effect::Ask);
         }
     }
 }
