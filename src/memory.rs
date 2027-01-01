@@ -33,13 +33,9 @@ pub struct Loaded {
 }
 
 /// berserker's config directory: `$BERSERKER_CONFIG_DIR` if set, else the XDG
-/// config dir (`~/.config/berserker`). Matches [`crate::config`]'s base dir.
+/// config dir (`~/.config/berserker`). Matches [`crate::config::config_dir`].
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("BERSERKER_CONFIG_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    directories::ProjectDirs::from("", "evildojo", "berserker")
-        .map(|d| d.config_dir().to_path_buf())
+    crate::config::config_dir()
 }
 
 /// Path to the editable system-prompt body file (`<config>/BERSERKER.md`).

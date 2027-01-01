@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use directories::ProjectDirs;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -328,14 +327,14 @@ pub struct CredentialBroker {
 }
 
 /// Default path to `credentials.toml`: `$BERSERKER_CREDENTIALS_FILE` if set,
-/// otherwise `~/.config/berserker/credentials.toml`.
+/// otherwise `<config_dir>/credentials.toml` (`~/.config/berserker/credentials.toml`).
 pub fn default_credentials_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BERSERKER_CREDENTIALS_FILE")
         && !p.is_empty()
     {
         return Some(PathBuf::from(p));
     }
-    ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().join("credentials.toml"))
+    crate::config::config_dir().map(|d| d.join("credentials.toml"))
 }
 
 fn is_valid_identifier(s: &str) -> bool {
@@ -369,7 +368,7 @@ fn read_private_regular_file(path: &Path) -> Result<String> {
         let mode = sym_meta.permissions().mode();
         if (mode & 0o077) != 0 {
             bail!(
-                "credentials file {} has overly broad permissions {:04o} (must be 0600; run: chmod 600 {})",
+                "credentials file {} has overly broad permissions {:04o} (must be 0600; run: chmod 600 '{}')",
                 path.display(),
                 mode & 0o777,
                 path.display()

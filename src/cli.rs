@@ -385,12 +385,13 @@ pub enum Commands {
     },
     /// List persisted sessions (most recently updated first).
     Sessions,
-    /// Show the `shell` write-sandbox status (Landlock) and the writable set here.
+    /// Show the `shell` write-sandbox status (Landlock on Linux, Seatbelt on macOS) and the writable set here.
     ///
     /// Diagnostic only — no model call. In default mode the `shell` tool confines
-    /// writes (kernel-enforced via Landlock when available) to the project dir +
-    /// `--allow-write` dirs + system scratch roots; `--slayer` disables confinement.
-    /// Prints whether Landlock is active on this kernel and which paths are writable.
+    /// writes (kernel-enforced via Landlock on Linux or Seatbelt on macOS when available)
+    /// to the project dir + `--allow-write` dirs + system scratch roots; `--slayer`
+    /// disables confinement. Prints whether kernel confinement is active and which
+    /// paths are writable.
     Sandbox,
     /// List findings recorded during hunts (optionally scoped to one session).
     ///

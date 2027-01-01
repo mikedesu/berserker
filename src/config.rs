@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+#[cfg(not(unix))]
 use directories::ProjectDirs;
 use serde::Deserialize;
 
@@ -796,23 +797,93 @@ fn push_unique(acc: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
-/// Path to the config file: `$BERSERKER_CONFIG` if set, else
-/// `~/.config/berserker/config.toml`.
-pub fn config_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("BERSERKER_CONFIG") {
+#[cfg(unix)]
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn xdg_dir(env_key: &str, home_fallback: &[&str]) -> Option<PathBuf> {
+    // Per the XDG Base Directory Specification, relative $XDG_*_HOME values are
+    // ignored so config/data/state paths cannot be hijacked via an untrusted cwd.
+    if let Some(base) = non_empty_env_path(env_key).filter(|p| p.is_absolute()) {
+        return Some(base.join("berserker"));
+    }
+    let mut path = non_empty_env_path("HOME")?;
+    for part in home_fallback {
+        path.push(part);
+    }
+    path.push("berserker");
+    Some(path)
+}
+
+/// Base config directory: `$BERSERKER_CONFIG_DIR` if set, else `$XDG_CONFIG_HOME/berserker`
+/// or `~/.config/berserker` on Unix (keeping macOS and Linux aligned with documented paths).
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BERSERKER_CONFIG_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().join("config.toml"))
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_CONFIG_HOME", &[".config"])
+    }
+    #[cfg(not(unix))]
+    {
+        ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().to_path_buf())
+    }
+}
+
+/// Base data directory: `$BERSERKER_DATA_DIR` if set, else `$XDG_DATA_HOME/berserker`
+/// or `~/.local/share/berserker` on Unix.
+pub fn data_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BERSERKER_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_DATA_HOME", &[".local", "share"])
+    }
+    #[cfg(not(unix))]
+    {
+        ProjectDirs::from("", "evildojo", "berserker").map(|d| d.data_dir().to_path_buf())
+    }
+}
+
+/// Base state directory: `$XDG_STATE_HOME/berserker` or `~/.local/state/berserker` on Unix.
+pub fn state_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        xdg_dir("XDG_STATE_HOME", &[".local", "state"])
+    }
+    #[cfg(not(unix))]
+    {
+        ProjectDirs::from("", "evildojo", "berserker").map(|d| {
+            d.state_dir()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| d.data_local_dir().join("state"))
+        })
+    }
+}
+
+/// Path to the config file: `$BERSERKER_CONFIG` if set, else
+/// `<config_dir>/config.toml` (`~/.config/berserker/config.toml`).
+pub fn config_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BERSERKER_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    config_dir().map(|d| d.join("config.toml"))
 }
 
 /// Path to the optional `0600` dotenv secrets file for headless/daemon runs:
-/// `$BERSERKER_ENV_FILE` if set, else `~/.config/berserker/env`.
+/// `$BERSERKER_ENV_FILE` if set, else `<config_dir>/env` (`~/.config/berserker/env`).
 /// Live process environment variables always take precedence over entries here.
 pub fn env_file_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("BERSERKER_ENV_FILE") {
+    if let Some(p) = std::env::var_os("BERSERKER_ENV_FILE").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    ProjectDirs::from("", "evildojo", "berserker").map(|d| d.config_dir().join("env"))
+    config_dir().map(|d| d.join("env"))
 }
 
 /// Parse a minimal `KEY=VALUE` (or `export KEY=VALUE`) dotenv body into a map.
@@ -869,7 +940,7 @@ fn load_env_file(path: &std::path::Path) -> std::collections::HashMap<String, St
         use std::os::unix::fs::PermissionsExt;
         if (meta.permissions().mode() & 0o077) != 0 {
             eprintln!(
-                "[config] ignoring env file {} with overly broad permissions (run: chmod 600 {})",
+                "[config] ignoring env file {} with overly broad permissions (run: chmod 600 '{}')",
                 path.display(),
                 path.display()
             );
